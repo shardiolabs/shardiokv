@@ -1,0 +1,15 @@
+[package]
+name = "shardiokv-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Canonical chunk addressing, isolation, codec traits, and wire-protocol types for Shardio KV."
+
+[dependencies]
+blake3.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json = "1.0"

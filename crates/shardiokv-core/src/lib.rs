@@ -1,0 +1,16 @@
+//! Core addressing, isolation, codec traits, and wire-protocol types for
+//! Shardio KV (`shardiokv`).
+
+pub mod codec;
+pub mod key;
+pub mod wire;
+
+pub use codec::{CodecError, EncodedChunk, KvCodec, PassthroughCodec};
+pub use key::{
+    ChannelKind, ChunkKey, ChunkKeyInput, CodecId, KeyError, KvLayoutFingerprint,
+    MAX_CACHE_SALT_BYTES, RetentionMode, SCHEMA_VERSION, chain_prefix_hash,
+};
+pub use wire::{
+    PROTOCOL_VERSION, PoolKind, PurgeScope, ShardioKvMetrics, TransferSpec, WireRequest,
+    WireResponse,
+};
