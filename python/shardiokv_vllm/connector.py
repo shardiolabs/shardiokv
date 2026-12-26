@@ -1067,6 +1067,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         channel: str = "AttentionKv",
         **kwargs: Any,
     ) -> Any:
+        if not self._standalone and self._pool is None and self._registered_kv_caches:
+            # vLLM sleep/wake (torch-memory-saver) calls unregister_kv_caches() on sleep
+            # and resumes GPU KV allocations in-place on wake without re-invoking register_kv_caches().
+            self.register_kv_caches(self._registered_kv_caches)
         assert self._pool is not None, "register_kv_caches() must be called first"
         if self._standalone:
             assert request_id is not None and layer_group_id is not None and token_ids is not None
@@ -1383,6 +1387,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         channel: str = "AttentionKv",
         **kwargs: Any,
     ) -> Any:
+        if not self._standalone and self._pool is None and self._registered_kv_caches:
+            # vLLM sleep/wake (torch-memory-saver) calls unregister_kv_caches() on sleep
+            # and resumes GPU KV allocations in-place on wake without re-invoking register_kv_caches().
+            self.register_kv_caches(self._registered_kv_caches)
         assert self._pool is not None, "register_kv_caches() must be called first"
         if self._standalone:
             assert layer_group_id is not None and tensor_bytes is not None and token_ids is not None
