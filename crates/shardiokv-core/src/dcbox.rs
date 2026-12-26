@@ -655,7 +655,10 @@ mod tests {
             let q: Vec<f32> = (0..dim).map(|_| lcg_f32(&mut rng)).collect();
             let exact = index.select_candidates_exhaustive(&q, 4, 0).unwrap();
             let (fast, evals) = index.select_candidates_with_stats(&q, 4, 0).unwrap();
-            assert_eq!(fast, exact, "2-level Super-Box UB must match exhaustive scan identically");
+            assert_eq!(
+                fast, exact,
+                "2-level Super-Box UB must match exhaustive scan identically"
+            );
             total_leaves_eval += evals;
         }
         // Verify genuine branch-and-bound leaf pruning happened

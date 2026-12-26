@@ -170,6 +170,8 @@ pub enum WireResponse {
         active_codec: CodecId,
         l1_capacity_bytes: u64,
         l2_enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        calib_digest: Option<Digest32>,
     },
     Ok,
     ExistsResult {

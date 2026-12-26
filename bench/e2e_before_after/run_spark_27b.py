@@ -34,8 +34,8 @@ os.environ["PYTHONPATH"] = f"{REPO_ROOT / 'python'}:{os.environ.get('PYTHONPATH'
 
 from shardiokv_vllm.client import ShardioKvClient
 
-MODEL_DIR = "/home/edurdias/.cache/huggingface/hub/models--RadixArk--Qwen3.8-27B-NVFP4-BF16-LMHead/snapshots/009632fef96dd349150baa780c984e62e70e91fe"
 MODEL_LABEL = "RadixArk/Qwen3.8-27B-NVFP4-BF16-LMHead"
+MODEL_DIR = os.environ.get("SHARDIOKV_BENCH_MODEL", MODEL_LABEL)
 DAEMON_BIN = REPO_ROOT / "target" / "release" / "shardiokv-daemon"
 
 

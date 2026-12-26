@@ -9,3 +9,7 @@ __pycache__/
 *.bin
 *.skvcalib
 bench/m0_codec_bench/cache/
+
+build/
+*.egg-info/
+cpp/shardiokv_llamacpp/shardiokv-llamacpp-slot

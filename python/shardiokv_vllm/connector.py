@@ -456,6 +456,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             layout=self.layout,
             preferred_codec=self.preferred_codec,
         )
+        raw_calib = self.hello_ack.get("calib_digest")
+        self.calib_digest: bytes = (
+            bytes(raw_calib) if isinstance(raw_calib, list) and len(raw_calib) == 32 else b"\x00" * 32
+        )
+        self._fail_open_warnings = 0
 
         self._pool_id = 1
         self._pool: Optional[MemfdPool] = None
@@ -702,6 +707,17 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
     def _chunk_channel(self, chunk_idx: int) -> str:
         return self._chunk_channel_for_group(chunk_idx, self._primary_attn_group)
 
+    def _warn_fail_open(self, op: str, exc: Exception) -> None:
+        self._fail_open_warnings += 1
+        if self._fail_open_warnings <= 8 or (self._fail_open_warnings % 64) == 0:
+            import sys
+
+            print(
+                f"[shardiokv] fail-open on {op} (#{self._fail_open_warnings}): {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
     def _chunk_keys_for_request(
         self,
         token_ids: Sequence[int],
@@ -718,6 +734,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         for idx in range(n_full):
             ch = channel if channel is not None else self._chunk_channel_for_group(idx, grp)
             codec = "Passthrough" if ch != "AttentionKv" else self.preferred_codec
+            calib_d = self.calib_digest if (ch == "AttentionKv" and codec == "KvtcPerLayer") else b"\x00" * 32
             prefix = token_ids[: (idx + 1) * self.chunk_tokens]
             keys.append(
                 derive_chunk_key(
@@ -728,6 +745,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     layer_group_id=layer_group_id,
                     token_ids=prefix,
                     cache_salt=cache_salt,
+                    calib_digest=calib_d,
                     chunk_token_offset=idx * self.chunk_tokens,
                 )
             )
@@ -760,14 +778,20 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             return 0, False
 
         # 1. Probe primary full-attention layer for longest contiguous prefix.
-        keys = self._chunk_keys_for_request(
-            token_ids,
-            cache_salt=salt,
-            layer_group_id=self._probe_layer_id,
-            max_chunks=max_chunks,
-            grp=self._probe_group,
-        )
-        present = self.client.batch_exists(keys)
+        try:
+            keys = self._chunk_keys_for_request(
+                token_ids,
+                cache_salt=salt,
+                layer_group_id=self._probe_layer_id,
+                max_chunks=max_chunks,
+                grp=self._probe_group,
+            )
+            present = self.client.batch_exists(keys)
+        except Exception as exc:
+            if self._standalone:
+                raise
+            self._warn_fail_open("get_num_new_matched_tokens", exc)
+            return 0, False
         attn_matched = 0
         for hit in present:
             if hit:
@@ -1125,170 +1149,174 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             if req.load_chunks <= 0:
                 continue
 
-            # 1. Load ALL attention groups (full-attention, SWA, FP8/NVFP4, MLA) skipping null blocks.
-            for grp in active_groups:
-                if grp.pool is None or grp.group_id >= len(req.group_block_ids):
-                    continue
-                grp_blocks = req.group_block_ids[grp.group_id]
-                cb = grp.chunk_blocks
-                max_batch_chunks = max(1, grp.pool.num_slots // cb)
-                # Filter to chunks whose allocated GPU block IDs are all non-null (critical for SWA!).
-                valid_cis: List[int] = []
-                for ci in range(req.load_chunks):
-                    end_b = (ci + 1) * cb
-                    if end_b > len(grp_blocks):
-                        break
-                    blk_slice = grp_blocks[ci * cb : end_b]
-                    if all(b != 0 for b in blk_slice):
-                        valid_cis.append(ci)
-                if not valid_cis:
-                    continue
-
-                for layer_name, kv_cache_layer in self._iter_group_layers(grp):
-                    lid = self._attn_layer_id(layer_name, grp)
-                    all_keys = self._chunk_keys_for_request(
-                        req.token_ids,
-                        cache_salt=req.cache_salt,
-                        layer_group_id=lid,
-                        max_chunks=req.load_chunks,
-                        grp=grp,
-                    )
-                    for start_i in range(0, len(valid_cis), max_batch_chunks):
-                        batch_cis = valid_cis[start_i : start_i + max_batch_chunks]
-                        batch_n = len(batch_cis)
-                        transfers = []
-                        dst_blocks: List[int] = []
-                        for bi, ci in enumerate(batch_cis):
-                            s0 = bi * cb
-                            dst_blocks.extend(grp_blocks[ci * cb : (ci + 1) * cb])
-                            transfers.append(
-                                {
-                                    "key": all_keys[ci],
-                                    "channel": self._chunk_channel_for_group(ci, grp),
-                                    "pool_id": grp.pool_id,
-                                    "slot_ids": list(range(s0, s0 + cb)),
-                                    "layer_group_id": lid,
-                                    "rope_offset": ci * self.chunk_tokens,
-                                    "cache_salt": list(req.cache_salt),
-                                    "model_digest": list(self.model_digest),
-                                }
-                            )
-                        op_id = self.client.start_load(request_id=req.req_id, transfers=transfers)
-                        self.client.wait_layer(op_id, lid)
-                        total_bytes = batch_n * cb * grp.slot_bytes
-                        raw_joined = bytes(grp.pool.mm[:total_bytes])
-                        if grp.use_compressed:
-                            kv_cpu = self._unpack_chunks_k_then_v(
-                                raw_joined, batch_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, grp=grp
-                            )
-                        else:
-                            kv_cpu = self._unpack_chunks_raw(
-                                raw_joined, batch_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype
-                            )
-                        self._scatter_attn_blocks_gpu(kv_cache_layer, dst_blocks, kv_cpu)
-
-            # 2. Load ALL hybrid Mamba/GDN/PLE recurrent state groups 100% LOSSLESS (O(1) boundary checkpoint!).
-            if self._mamba_groups and self._mamba_pool is not None:
-                last_ci = req.load_chunks - 1
-                for m_gid, m_bs, m_lnames in self._mamba_groups:
-                    if m_gid >= len(req.group_block_ids) or m_bs <= 0:
+            try:
+                # 1. Load ALL attention groups (full-attention, SWA, FP8/NVFP4, MLA) skipping null blocks.
+                for grp in active_groups:
+                    if grp.pool is None or grp.group_id >= len(req.group_block_ids):
                         continue
-                    mamba_blocks = req.group_block_ids[m_gid]
-                    mcb = max(1, self.chunk_tokens // m_bs)
-                    mb_idx = (last_ci + 1) * mcb - 1
-                    if mb_idx >= len(mamba_blocks):
+                    grp_blocks = req.group_block_ids[grp.group_id]
+                    cb = grp.chunk_blocks
+                    max_batch_chunks = max(1, grp.pool.num_slots // cb)
+                    # Filter to chunks whose allocated GPU block IDs are all non-null (critical for SWA!).
+                    valid_cis: List[int] = []
+                    for ci in range(req.load_chunks):
+                        end_b = (ci + 1) * cb
+                        if end_b > len(grp_blocks):
+                            break
+                        blk_slice = grp_blocks[ci * cb : end_b]
+                        if all(b != 0 for b in blk_slice):
+                            valid_cis.append(ci)
+                    if not valid_cis:
                         continue
-                    dst_block = mamba_blocks[mb_idx]
-                    dst_blocks = []
-                    if dst_block != 0:
-                        dst_blocks.append(dst_block)
-                    if mb_idx + 1 < len(mamba_blocks) and mamba_blocks[mb_idx + 1] != 0:
-                        if mamba_blocks[mb_idx + 1] not in dst_blocks:
-                            dst_blocks.append(mamba_blocks[mb_idx + 1])
-                    if mamba_blocks and mamba_blocks[-1] != 0 and mamba_blocks[-1] not in dst_blocks:
-                        dst_blocks.append(mamba_blocks[-1])
-                    if os.environ.get("SHARDIOKV_DEBUG") and m_gid == self._mamba_groups[0][0]:
-                        print(
-                            f"[SHARDIOKV_DBG load_mamba] gid={m_gid} mamba_blocks={mamba_blocks} "
-                            f"mb_idx={mb_idx} dst_blocks={dst_blocks}",
-                            flush=True,
+
+                    for layer_name, kv_cache_layer in self._iter_group_layers(grp):
+                        lid = self._attn_layer_id(layer_name, grp)
+                        all_keys = self._chunk_keys_for_request(
+                            req.token_ids,
+                            cache_salt=req.cache_salt,
+                            layer_group_id=lid,
+                            max_chunks=req.load_chunks,
+                            grp=grp,
                         )
-                    if not dst_blocks:
-                        continue
-                    for lname in m_lnames:
+                        for start_i in range(0, len(valid_cis), max_batch_chunks):
+                            batch_cis = valid_cis[start_i : start_i + max_batch_chunks]
+                            batch_n = len(batch_cis)
+                            transfers = []
+                            dst_blocks: List[int] = []
+                            for bi, ci in enumerate(batch_cis):
+                                s0 = bi * cb
+                                dst_blocks.extend(grp_blocks[ci * cb : (ci + 1) * cb])
+                                transfers.append(
+                                    {
+                                        "key": all_keys[ci],
+                                        "channel": self._chunk_channel_for_group(ci, grp),
+                                        "pool_id": grp.pool_id,
+                                        "slot_ids": list(range(s0, s0 + cb)),
+                                        "layer_group_id": lid,
+                                        "rope_offset": ci * self.chunk_tokens,
+                                        "cache_salt": list(req.cache_salt),
+                                        "model_digest": list(self.model_digest),
+                                    }
+                                )
+                            op_id = self.client.start_load(request_id=req.req_id, transfers=transfers)
+                            self.client.wait_layer(op_id, lid)
+                            total_bytes = batch_n * cb * grp.slot_bytes
+                            raw_joined = bytes(grp.pool.mm[:total_bytes])
+                            if grp.use_compressed:
+                                kv_cpu = self._unpack_chunks_k_then_v(
+                                    raw_joined, batch_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, grp=grp
+                                )
+                            else:
+                                kv_cpu = self._unpack_chunks_raw(
+                                    raw_joined, batch_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype
+                                )
+                            self._scatter_attn_blocks_gpu(kv_cache_layer, dst_blocks, kv_cpu)
+
+                # 2. Load ALL hybrid Mamba/GDN/PLE recurrent state groups 100% LOSSLESS (O(1) boundary checkpoint!).
+                if self._mamba_groups and self._mamba_pool is not None:
+                    last_ci = req.load_chunks - 1
+                    for m_gid, m_bs, m_lnames in self._mamba_groups:
+                        if m_gid >= len(req.group_block_ids) or m_bs <= 0:
+                            continue
+                        mamba_blocks = req.group_block_ids[m_gid]
+                        mcb = max(1, self.chunk_tokens // m_bs)
+                        mb_idx = (last_ci + 1) * mcb - 1
+                        if mb_idx >= len(mamba_blocks):
+                            continue
+                        dst_block = mamba_blocks[mb_idx]
+                        dst_blocks = []
+                        if dst_block != 0:
+                            dst_blocks.append(dst_block)
+                        if mb_idx + 1 < len(mamba_blocks) and mamba_blocks[mb_idx + 1] != 0:
+                            if mamba_blocks[mb_idx + 1] not in dst_blocks:
+                                dst_blocks.append(mamba_blocks[mb_idx + 1])
+                        if mamba_blocks and mamba_blocks[-1] != 0 and mamba_blocks[-1] not in dst_blocks:
+                            dst_blocks.append(mamba_blocks[-1])
+                        if os.environ.get("SHARDIOKV_DEBUG") and m_gid == self._mamba_groups[0][0]:
+                            print(
+                                f"[SHARDIOKV_DBG load_mamba] gid={m_gid} mamba_blocks={mamba_blocks} "
+                                f"mb_idx={mb_idx} dst_blocks={dst_blocks}",
+                                flush=True,
+                            )
+                        if not dst_blocks:
+                            continue
+                        for lname in m_lnames:
+                            layer_cache = self._registered_kv_caches.get(lname)
+                            if layer_cache is None:
+                                continue
+                            lid = self._recurrent_layer_id(lname)
+                            m_key = derive_chunk_key(
+                                model_digest=self.model_digest,
+                                layout_digest=self.layout_digest,
+                                channel_kind="RecurrentState",
+                                codec_id="Passthrough",
+                                layer_group_id=lid,
+                                token_ids=req.token_ids[: (last_ci + 1) * self.chunk_tokens],
+                                cache_salt=req.cache_salt,
+                                chunk_token_offset=last_ci * self.chunk_tokens,
+                            )
+                            op_id = self.client.start_load(
+                                request_id=req.req_id,
+                                transfers=[
+                                    {
+                                        "key": m_key,
+                                        "channel": "RecurrentState",
+                                        "pool_id": self._mamba_pool_id,
+                                        "slot_ids": [0],
+                                        "layer_group_id": lid,
+                                        "rope_offset": last_ci * self.chunk_tokens,
+                                        "cache_salt": list(req.cache_salt),
+                                        "model_digest": list(self.model_digest),
+                                    }
+                                ],
+                            )
+                            self.client.wait_layer(op_id, lid)
+                            raw_block = self._mamba_pool.read_slot(0)
+                            self._unpack_recurrent_blocks(layer_cache, dst_blocks, [raw_block] * len(dst_blocks))
+
+                # 3. Load QSA Indexer compressed_key_cache layers 100% LOSSLESS (all cached prefix blocks).
+                if self._indexer_layer_names and self._aux_pool is not None:
+                    idx_blocks = req.group_block_ids[self._indexer_group_id]
+                    cb = self._chunk_blocks
+                    aux_cap = max(1, self._aux_pool.num_slots)
+                    for lname in self._indexer_layer_names:
                         layer_cache = self._registered_kv_caches.get(lname)
                         if layer_cache is None:
                             continue
-                        lid = self._recurrent_layer_id(lname)
-                        m_key = derive_chunk_key(
-                            model_digest=self.model_digest,
-                            layout_digest=self.layout_digest,
-                            channel_kind="RecurrentState",
-                            codec_id="Passthrough",
-                            layer_group_id=lid,
-                            token_ids=req.token_ids[: (last_ci + 1) * self.chunk_tokens],
+                        lid = 10000 + self._layer_id(lname)
+                        idx_keys = self._chunk_keys_for_request(
+                            req.token_ids,
                             cache_salt=req.cache_salt,
-                            chunk_token_offset=last_ci * self.chunk_tokens,
+                            layer_group_id=lid,
+                            channel="RecurrentState",
+                            max_chunks=req.load_chunks,
                         )
-                        op_id = self.client.start_load(
-                            request_id=req.req_id,
-                            transfers=[
-                                {
-                                    "key": m_key,
-                                    "channel": "RecurrentState",
-                                    "pool_id": self._mamba_pool_id,
-                                    "slot_ids": [0],
-                                    "layer_group_id": lid,
-                                    "rope_offset": last_ci * self.chunk_tokens,
-                                    "cache_salt": list(req.cache_salt),
-                                    "model_digest": list(self.model_digest),
-                                }
-                            ],
-                        )
-                        self.client.wait_layer(op_id, lid)
-                        raw_block = self._mamba_pool.read_slot(0)
-                        self._unpack_recurrent_blocks(layer_cache, dst_blocks, [raw_block] * len(dst_blocks))
-
-            # 3. Load QSA Indexer compressed_key_cache layers 100% LOSSLESS (all cached prefix blocks).
-            if self._indexer_layer_names and self._aux_pool is not None:
-                idx_blocks = req.group_block_ids[self._indexer_group_id]
-                cb = self._chunk_blocks
-                aux_cap = max(1, self._aux_pool.num_slots)
-                for lname in self._indexer_layer_names:
-                    layer_cache = self._registered_kv_caches.get(lname)
-                    if layer_cache is None:
-                        continue
-                    lid = 10000 + self._layer_id(lname)
-                    idx_keys = self._chunk_keys_for_request(
-                        req.token_ids,
-                        cache_salt=req.cache_salt,
-                        layer_group_id=lid,
-                        channel="RecurrentState",
-                        max_chunks=req.load_chunks,
-                    )
-                    for start_ci in range(0, len(idx_keys), aux_cap):
-                        end_ci = min(len(idx_keys), start_ci + aux_cap)
-                        transfers = []
-                        dst_b = []
-                        for bi, ci in enumerate(range(start_ci, end_ci)):
-                            blk_id = idx_blocks[ci * cb]
-                            dst_b.append(blk_id)
-                            transfers.append(
-                                {
-                                    "key": idx_keys[ci],
-                                    "channel": "RecurrentState",
-                                    "pool_id": self._aux_pool_id,
-                                    "slot_ids": [bi],
-                                    "layer_group_id": lid,
-                                    "rope_offset": ci * self.chunk_tokens,
-                                    "cache_salt": list(req.cache_salt),
-                                    "model_digest": list(self.model_digest),
-                                }
-                            )
-                        op_id = self.client.start_load(request_id=req.req_id, transfers=transfers)
-                        self.client.wait_layer(op_id, lid)
-                        raw_blocks = [self._aux_pool.read_slot(bi) for bi in range(len(transfers))]
-                        self._unpack_recurrent_blocks(layer_cache, dst_b, raw_blocks)
+                        for start_ci in range(0, len(idx_keys), aux_cap):
+                            end_ci = min(len(idx_keys), start_ci + aux_cap)
+                            transfers = []
+                            dst_b = []
+                            for bi, ci in enumerate(range(start_ci, end_ci)):
+                                blk_id = idx_blocks[ci * cb]
+                                dst_b.append(blk_id)
+                                transfers.append(
+                                    {
+                                        "key": idx_keys[ci],
+                                        "channel": "RecurrentState",
+                                        "pool_id": self._aux_pool_id,
+                                        "slot_ids": [bi],
+                                        "layer_group_id": lid,
+                                        "rope_offset": ci * self.chunk_tokens,
+                                        "cache_salt": list(req.cache_salt),
+                                        "model_digest": list(self.model_digest),
+                                    }
+                                )
+                            op_id = self.client.start_load(request_id=req.req_id, transfers=transfers)
+                            self.client.wait_layer(op_id, lid)
+                            raw_blocks = [self._aux_pool.read_slot(bi) for bi in range(len(transfers))]
+                            self._unpack_recurrent_blocks(layer_cache, dst_b, raw_blocks)
+            except Exception as exc:
+                self._warn_fail_open(f"start_load_kv({req.req_id})", exc)
+                continue
 
             if torch is not None and torch.cuda.is_available():
                 with gpu_sync_allowed():
@@ -1370,8 +1398,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             "model_digest": list(self.model_digest),
                         }
                     )
-                op_id = self.client.start_save(transfers)
-                self._active_save_ops.append(op_id)
+                try:
+                    op_id = self.client.start_save(transfers)
+                    self._active_save_ops.append(op_id)
+                except Exception as exc:
+                    self._warn_fail_open(f"save_attention({layer_name})", exc)
+                    return
 
     def save_kv_layer(
         self,
@@ -1552,9 +1584,14 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 self._save_attention_layer(lname, kv_layer, grp)
 
     def wait_for_save(self) -> Any:
-        self._save_unsaved_attention_layers_if_needed()
-        self._saved_attn_layers_this_step.clear()
-        self._save_recurrent_layers_if_needed()
+        try:
+            self._save_unsaved_attention_layers_if_needed()
+            self._saved_attn_layers_this_step.clear()
+            self._save_recurrent_layers_if_needed()
+        except Exception as exc:
+            if self._standalone:
+                raise
+            self._warn_fail_open("save_aux_layers", exc)
         total_raw = 0
         total_comp = 0
         # Live vLLM uses non-blocking timeout_ms=0 so background Rayon compression
@@ -1562,9 +1599,14 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         # synchronize on the daemon's in-flight save barrier automatically.
         wait_timeout = 30000 if self._standalone else 0
         for op_id in self._active_save_ops:
-            r, c = self.client.wait_save(op_id, timeout_ms=wait_timeout)
-            total_raw += r
-            total_comp += c
+            try:
+                r, c = self.client.wait_save(op_id, timeout_ms=wait_timeout)
+                total_raw += r
+                total_comp += c
+            except Exception as exc:
+                if self._standalone:
+                    raise
+                self._warn_fail_open("wait_for_save", exc)
         self._active_save_ops.clear()
         if self._standalone:
             return total_raw, total_comp

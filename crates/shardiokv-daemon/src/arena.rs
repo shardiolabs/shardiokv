@@ -1,17 +1,23 @@
 //! L1 compressed DRAM arena + optional L2 NVMe Direct-I/O store with synchronous hard
-//! per-salt quotas, LRU eviction, and `retention: zero` enforcement.
+//! per-salt quotas, true LRU eviction, short read-lease pinning between `BatchExists`
+//! and `StartLoad`, atomic temp-file + `rename` L2 spills, and `retention: zero` enforcement.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use shardiokv_core::{
     ChannelKind, ChunkKey, CodecId, EncodedChunk, PurgeScope, RetentionMode, ShardioKvMetrics,
 };
 use thiserror::Error;
+
+/// Short lease preventing an L1 chunk matched by `BatchExists` from being evicted before the
+/// matching `StartLoad` arrives from the GPU worker.
+const EXISTS_PIN_LEASE: Duration = Duration::from_secs(5);
 
 /// Configuration for [`KvArena`].
 #[derive(Debug, Clone)]
@@ -19,8 +25,10 @@ pub struct ArenaConfig {
     pub l1_capacity_bytes: u64,
     /// Optional synchronous hard cap per `cache_salt` group.
     pub per_salt_quota_bytes: Option<u64>,
-    /// Optional L2 NVMe spillover directory (0700 dir, 0600 files, `POSIX_FADV_DONTNEED`).
+    /// Optional L2 NVMe spillover directory (`0700` dir, `0600` files, `POSIX_FADV_DONTNEED`).
     pub l2_dir: Option<PathBuf>,
+    /// Optional cap on total bytes stored in `l2_dir`. Oldest L2 entries are evicted when exceeded.
+    pub l2_max_bytes: Option<u64>,
     pub retention: RetentionMode,
 }
 
@@ -56,8 +64,12 @@ struct StoredEntry {
 pub struct KvArena {
     cfg: ArenaConfig,
     entries: HashMap<ChunkKey, StoredEntry>,
-    /// LRU order of L1-resident keys (front = oldest, back = newest).
+    /// True LRU order of L1-resident keys (front = oldest, back = most recently used).
     l1_lru: VecDeque<ChunkKey>,
+    /// FIFO/LRU order of L2-resident keys for bounded `--l2-max-mib` eviction.
+    l2_lru: VecDeque<ChunkKey>,
+    /// Short read-lease deadlines protecting recently probed chunks from eviction races.
+    pinned_until: HashMap<ChunkKey, Instant>,
     l1_used_bytes: u64,
     l2_used_bytes: u64,
     raw_bytes_stored: u64,
@@ -83,11 +95,25 @@ impl KvArena {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
             }
+            // Sweep orphaned `.skv` and `.skv.tmp` files left behind by a prior unclean shutdown.
+            if let Ok(rd) = fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if path.is_file()
+                        && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                        && (name.ends_with(".skv") || name.ends_with(".skv.tmp"))
+                    {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
         }
         Ok(Self {
             cfg,
             entries: HashMap::new(),
             l1_lru: VecDeque::new(),
+            l2_lru: VecDeque::new(),
+            pinned_until: HashMap::new(),
             l1_used_bytes: 0,
             l2_used_bytes: 0,
             raw_bytes_stored: 0,
@@ -119,6 +145,21 @@ impl KvArena {
     #[must_use]
     pub fn contains(&self, key: &ChunkKey) -> bool {
         self.entries.contains_key(key)
+    }
+
+    /// Checks membership and, on hit, refreshes true LRU order + pins the chunk for
+    /// [`EXISTS_PIN_LEASE`] so concurrent saves cannot evict it before `StartLoad`.
+    pub fn contains_and_pin(&mut self, key: &ChunkKey) -> bool {
+        let Some(entry) = self.entries.get(key) else {
+            return false;
+        };
+        let in_l1 = entry.l1_payload.is_some();
+        if in_l1 {
+            self.touch_l1(key);
+        }
+        self.pinned_until
+            .insert(*key, Instant::now() + EXISTS_PIN_LEASE);
+        true
     }
 
     /// Inserts a compressed chunk under synchronous hard salt quota + global L1 capacity bounds.
@@ -165,13 +206,21 @@ impl KvArena {
             self.remove_entry(&key);
         }
 
-        // Make room in global L1 capacity (spill to L2 NVMe if configured, else evict)
+        // Make room in global L1 capacity (spill to L2 NVMe if configured, else evict),
+        // respecting active `BatchExists -> StartLoad` read leases where possible.
+        let now = Instant::now();
         while self.l1_used_bytes + comp_bytes > self.cfg.l1_capacity_bytes {
-            let Some(oldest) = self.l1_lru.pop_front() else {
+            let Some(oldest) = self.pop_l1_eviction_victim(now) else {
                 break;
             };
             if self.cfg.l2_dir.is_some() {
-                self.spill_to_l2(&oldest)?;
+                if let Err(e) = self.spill_to_l2(&oldest) {
+                    // On disk full (`ENOSPC`) or L2 I/O failure, fall back to clean L1 eviction
+                    // so we never leave a ghost entry without a payload.
+                    let _ = e;
+                    self.remove_entry(&oldest);
+                    self.evictions_total += 1;
+                }
             } else {
                 self.remove_entry(&oldest);
                 self.evictions_total += 1;
@@ -200,18 +249,37 @@ impl KvArena {
         Ok(())
     }
 
-    /// Reads an encoded chunk from L1 DRAM or L2 NVMe (dropping Linux page cache on L2 reads).
+    /// Reads an encoded chunk from L1 DRAM or L2 NVMe (single `open` + `POSIX_FADV_DONTNEED`),
+    /// promoting L1 hits to the MRU position in `l1_lru`.
     pub fn get(&mut self, key: &ChunkKey) -> Result<Option<EncodedChunk>, ArenaError> {
-        let Some(entry) = self.entries.get(key) else {
+        let Some((codec, channel, raw_bytes, in_l1, l1_buf, l2_path)) =
+            self.entries.get(key).map(|e| {
+                (
+                    e.codec,
+                    e.channel,
+                    e.raw_bytes,
+                    e.l1_payload.is_some(),
+                    e.l1_payload.clone(),
+                    e.l2_path.clone(),
+                )
+            })
+        else {
             self.lookup_misses += 1;
             return Ok(None);
         };
+
         self.lookup_hits += 1;
-        let payload = if let Some(buf) = &entry.l1_payload {
-            buf.clone()
-        } else if let Some(path) = &entry.l2_path {
-            let file = OpenOptions::new().read(true).open(path)?;
-            let buf = fs::read(path)?;
+        if in_l1 {
+            self.touch_l1(key);
+        }
+        self.pinned_until.remove(key);
+
+        let payload = if let Some(buf) = l1_buf {
+            buf
+        } else if let Some(path) = l2_path {
+            let mut file = OpenOptions::new().read(true).open(&path)?;
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)?;
             fadvise_dontneed(file.as_raw_fd());
             buf
         } else {
@@ -219,9 +287,9 @@ impl KvArena {
         };
 
         Ok(Some(EncodedChunk {
-            codec: entry.codec,
-            channel: entry.channel,
-            raw_bytes: entry.raw_bytes,
+            codec,
+            channel,
+            raw_bytes,
             payload,
         }))
     }
@@ -271,8 +339,48 @@ impl KvArena {
         }
     }
 
+    fn touch_l1(&mut self, key: &ChunkKey) {
+        if let Some(pos) = self.l1_lru.iter().position(|k| k == key) {
+            self.l1_lru.remove(pos);
+            self.l1_lru.push_back(*key);
+        }
+    }
+
+    /// Pops the oldest unpinned L1 key (falling back to oldest overall if every entry is pinned).
+    fn pop_l1_eviction_victim(&mut self, now: Instant) -> Option<ChunkKey> {
+        let n = self.l1_lru.len();
+        if n == 0 {
+            return None;
+        }
+        // Clean expired pins lazily as we scan from front (oldest).
+        for _ in 0..n {
+            let candidate = self.l1_lru.pop_front()?;
+            let is_pinned = match self.pinned_until.get(&candidate) {
+                Some(&deadline) if deadline > now => true,
+                Some(_) => {
+                    self.pinned_until.remove(&candidate);
+                    false
+                }
+                None => false,
+            };
+            if !is_pinned {
+                return Some(candidate);
+            }
+            self.l1_lru.push_back(candidate);
+        }
+        // Every resident chunk is currently pinned; evict the oldest to preserve hard L1 cap.
+        self.l1_lru.pop_front()
+    }
+
     fn find_oldest_for_salt(&self, salt_hash: [u8; 32]) -> Option<ChunkKey> {
         for k in &self.l1_lru {
+            if let Some(e) = self.entries.get(k)
+                && e.salt_hash == salt_hash
+            {
+                return Some(*k);
+            }
+        }
+        for k in &self.l2_lru {
             if let Some(e) = self.entries.get(k)
                 && e.salt_hash == salt_hash
             {
@@ -286,35 +394,72 @@ impl KvArena {
     }
 
     fn spill_to_l2(&mut self, key: &ChunkKey) -> Result<(), ArenaError> {
-        let Some(dir) = &self.cfg.l2_dir else {
+        let Some(dir) = self.cfg.l2_dir.clone() else {
             return Ok(());
         };
-        let Some(entry) = self.entries.get_mut(key) else {
+        let Some((comp_bytes, payload)) = self.entries.get(key).and_then(|e| {
+            e.l1_payload
+                .as_ref()
+                .map(|p| (e.compressed_bytes, p.clone()))
+        }) else {
             return Ok(());
         };
-        let Some(payload) = entry.l1_payload.take() else {
-            return Ok(());
-        };
-        let path = dir.join(format!("{}.skv", key.to_hex()));
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)?;
-        file.write_all(&payload)?;
-        let _ = file.sync_data();
-        fadvise_dontneed(file.as_raw_fd());
 
-        self.l1_used_bytes = self.l1_used_bytes.saturating_sub(entry.compressed_bytes);
-        self.l2_used_bytes += entry.compressed_bytes;
-        entry.l2_path = Some(path);
+        // Enforce optional L2 disk cap before writing the new file.
+        if let Some(l2_cap) = self.cfg.l2_max_bytes {
+            if comp_bytes > l2_cap {
+                return Err(ArenaError::Io(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "chunk exceeds l2_max_bytes",
+                )));
+            }
+            while self.l2_used_bytes + comp_bytes > l2_cap {
+                let Some(l2_victim) = self.l2_lru.pop_front() else {
+                    break;
+                };
+                self.remove_entry(&l2_victim);
+                self.evictions_total += 1;
+            }
+        }
+
+        // Write atomically to a 0600 temp file and `rename` into place so partial writes
+        // (e.g. ENOSPC or SIGKILL) never leave corrupt `.skv` files or ghost entries.
+        let hex = key.to_hex();
+        let tmp_path = dir.join(format!("{hex}.skv.tmp"));
+        let final_path = dir.join(format!("{hex}.skv"));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            file.write_all(&payload)?;
+            let _ = file.sync_data();
+            fadvise_dontneed(file.as_raw_fd());
+            fs::rename(&tmp_path, &final_path)?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ArenaError::Io(e));
+        }
+
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.l1_payload = None;
+            entry.l2_path = Some(final_path);
+        }
+        self.l1_used_bytes = self.l1_used_bytes.saturating_sub(comp_bytes);
+        self.l2_used_bytes += comp_bytes;
+        self.l2_lru.push_back(*key);
         Ok(())
     }
 
     fn remove_entry(&mut self, key: &ChunkKey) -> Option<StoredEntry> {
         let entry = self.entries.remove(key)?;
         self.l1_lru.retain(|k| k != key);
+        self.l2_lru.retain(|k| k != key);
+        self.pinned_until.remove(key);
         if entry.l1_payload.is_some() {
             self.l1_used_bytes = self.l1_used_bytes.saturating_sub(entry.compressed_bytes);
         }

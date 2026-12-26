@@ -4,7 +4,7 @@
 **Scope:** Engineering feasibility spike for an engine-independent, Rust + CUDA external KV-cache daemon for Shardio Labs (`Keystone`), modeled on the LMCache decoupling pattern while eliminating Python/PyTorch ABI fragility and adding compression-at-rest and future sparse-offload support.
 
 > [!NOTE]
-> All performance and accuracy figures below are analytical models derived from published primary papers (KVTC arXiv:2511.01815, TurboQuant arXiv:2504.19874, RetroInfer, Strata OSDI 2026) and target hardware specifications. No live GPU benchmark has been run yet; Milestone 0 defines the exact local validation protocol.
+> The analytical tables in Part B were produced ahead of implementation; live GPU validation results on RTX 4090 and GB10 hardware are recorded in `README.md` and `bench/`. Wire protocol v1 ships as length-prefixed JSON frames over UDS + zero-copy `memfd` (`SCM_RIGHTS`); `CUDA IPC` GPU-to-GPU pools are deferred to `v0.2.0`.
 
 ---
 
@@ -83,7 +83,7 @@ Do **not** pick only one codec. Both solve complementary operational constraints
 
 ### 1. System Architecture
 
-`shardiokv` is a standalone **Rust + CUDA/C++** daemon (zero Python/PyTorch in the server process) supervised by Keystone under the same private-process-group security contract as [ADR 0033](file:///home/edurdias/projects/shardiolabs/keystone/docs/design/adr/0033-lmcache.md).
+`shardiokv` is a standalone **Rust + optional runtime-`dlopen` cuBLAS** daemon (zero Python/PyTorch in the server process) supervised by Keystone under the same private-process-group security contract as Keystone ADR 0033 / ADR 0059.
 
 ```mermaid
 flowchart TB
@@ -157,10 +157,10 @@ ChunkKey = BLAKE3(
 ### 4. Control-Plane & Data-Plane Wire Protocol (v1)
 
 #### Transport Split
-- **Control Plane:** Length-prefixed binary frames (MessagePack or Prost/Protobuf) over **Unix Domain Socket** (`<launch_dir>/shardiokv.sock`), authenticated on `HELLO` with a 32-bit protocol version + 256-bit launch token.
+- **Control Plane:** Length-prefixed JSON frames (`u32 LE` length + UTF-8 JSON) over **Unix Domain Socket** (`<launch_dir>/shardiokv.sock`), authenticated on `HELLO` with `SO_PEERCRED` UID verification, a 32-bit protocol version, and a constant-time 256-bit launch token.
 - **Data Plane (Zero-Copy):** Tensor bytes **never** traverse the socket:
-  - **Path A — Discrete GPU (CUDA IPC):** Engine registers its paged KV pool (or staging slab) once at startup via `REGISTER_CUDA_MEM` passing `cudaIpcMemHandle_t` + `cudaEvent_t` handles. `shardiokv` opens the IPC handle directly on the same GPU, runs GPU encode/decode kernels directly on the slab, and copies compressed payloads over pinned async DMA streams.
-  - **Path B — Unified Memory (DGX Spark GB10 / Host Staging):** Engine maps a pre-allocated Linux `memfd` / POSIX shared memory ring (`REGISTER_SHM_MEM`, fd passed via `SCM_RIGHTS` over UDS). On GB10 unified memory, pinned/managed slabs avoid redundant host↔device copies entirely.
+  - **`v0.1.0` — Linux `memfd` (`SCM_RIGHTS`):** Engine maps a pre-allocated Linux `memfd` shared memory slab (`RegisterPool(Memfd)`, fd passed via `SCM_RIGHTS` with `MSG_CMSG_CLOEXEC` and `fstat` size validation). Pools are scoped per-connection `(conn_id, pool_id)` for safe multi-rank `TP > 1` operation.
+  - **`v0.2.0` (Deferred) — Discrete GPU (`CUDA IPC`):** Direct GPU-to-GPU `cudaIpcMemHandle_t` pool registration is reserved in wire-v1 (`PoolKind::CudaIpc`) and returns `unsupported_pool` in `v0.1.0`.
 
 #### Core RPC Messages
 

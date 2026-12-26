@@ -1,7 +1,7 @@
 //! Native Rust KV codecs (zero Python/PyTorch dependency):
 //! - `Passthrough` (lossless; mandatory for hybrid GDN/SSM states and sink/tail windows)
 //! - `TurboQuant35RustCodec` (data-oblivious chunk-centered FWHT + 3-bit Lloyd-Max + 1-bit QJL)
-//! - `Fp8E4m3` (2x scalar quantization baseline)
+//! - `KvtcPerLayerRustCodec` lives in `crate::kvtc` (`un-RoPE` + per-layer PCA + DP + DEFLATE)
 
 use shardiokv_core::{ChannelKind, CodecError, CodecId, EncodedChunk, KvCodec, PassthroughCodec};
 

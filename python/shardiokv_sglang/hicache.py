@@ -92,6 +92,7 @@ class ShardioHiCacheStorage(HiCacheStorage):
         ).digest()
 
         self._lock = threading.Lock()
+        self._fail_open_warnings = 0
         self.client = ShardioKvClient(sock, tok, timeout_s=60.0)
         self.hello_ack = self.client.hello(
             engine_id=f"sglang:{model}",
@@ -174,17 +175,36 @@ class ShardioHiCacheStorage(HiCacheStorage):
             return torch.frombuffer(bytearray(raw), dtype=torch.bfloat16)
         return raw
 
+    def _warn_fail_open(self, op: str, exc: Exception) -> None:
+        self._fail_open_warnings += 1
+        if self._fail_open_warnings <= 8 or (self._fail_open_warnings % 64) == 0:
+            import sys
+
+            print(
+                f"[shardiokv-sglang] fail-open on {op} (#{self._fail_open_warnings}): {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
     # -- SGLang HiCacheStorage abstract API ----------------------------------
     def exists(self, key: str, salt: Optional[bytes] = None) -> bool:
-        with self._lock:
-            return self.client.batch_exists([self._key_bytes(key, salt=salt)])[0]
+        try:
+            with self._lock:
+                return self.client.batch_exists([self._key_bytes(key, salt=salt)])[0]
+        except Exception as exc:
+            self._warn_fail_open("exists", exc)
+            return False
 
     def batch_exists(self, keys: Sequence[str], extra_info: Optional[Any] = None) -> int:
         _ = extra_info
         if not keys:
             return 0
-        with self._lock:
-            present = self.client.batch_exists([self._key_bytes(k) for k in keys])
+        try:
+            with self._lock:
+                present = self.client.batch_exists([self._key_bytes(k) for k in keys])
+        except Exception as exc:
+            self._warn_fail_open("batch_exists", exc)
+            return 0
         hits = 0
         for ok in present:
             if ok:
@@ -210,28 +230,32 @@ class ShardioHiCacheStorage(HiCacheStorage):
         raw = self._tensor_to_bytes(value)
         ch = self._resolve_channel(value, channel)
         eff_salt = self.default_salt if salt is None else salt
-        with self._lock:
-            n_slots = self._ensure_pool_for_page_bytes(len(raw))
-            assert self._pool is not None
-            slot_ids = list(range(n_slots))
-            for s in slot_ids:
-                self._pool.write_slot(s, raw[s * self.slot_bytes : (s + 1) * self.slot_bytes])
-            op_id = self.client.start_save(
-                [
-                    {
-                        "key": self._key_bytes(key, salt=eff_salt),
-                        "channel": ch,
-                        "pool_id": self._pool_id,
-                        "slot_ids": slot_ids,
-                        "layer_group_id": layer_group_id,
-                        "rope_offset": 0,
-                        "cache_salt": list(eff_salt),
-                        "model_digest": list(self.model_digest),
-                    }
-                ]
-            )
-            self.client.wait_save(op_id, timeout_ms=0)
-        return True
+        try:
+            with self._lock:
+                n_slots = self._ensure_pool_for_page_bytes(len(raw))
+                assert self._pool is not None
+                slot_ids = list(range(n_slots))
+                for s in slot_ids:
+                    self._pool.write_slot(s, raw[s * self.slot_bytes : (s + 1) * self.slot_bytes])
+                op_id = self.client.start_save(
+                    [
+                        {
+                            "key": self._key_bytes(key, salt=eff_salt),
+                            "channel": ch,
+                            "pool_id": self._pool_id,
+                            "slot_ids": slot_ids,
+                            "layer_group_id": layer_group_id,
+                            "rope_offset": 0,
+                            "cache_salt": list(eff_salt),
+                            "model_digest": list(self.model_digest),
+                        }
+                    ]
+                )
+                self.client.wait_save(op_id, timeout_ms=0)
+            return True
+        except Exception as exc:
+            self._warn_fail_open("set", exc)
+            return False
 
     def get(
         self,
@@ -247,31 +271,35 @@ class ShardioHiCacheStorage(HiCacheStorage):
         _ = target_sizes
         eff_salt = self.default_salt if salt is None else salt
         ch = self._resolve_channel(target_location, channel)
-        with self._lock:
-            if not self.client.batch_exists([self._key_bytes(key, salt=eff_salt)])[0]:
-                return None
-            if target_location is not None and torch is not None and isinstance(target_location, torch.Tensor):
-                n_slots = self._ensure_pool_for_page_bytes(int(target_location.nbytes))
-            assert self._pool is not None
-            slot_ids = list(range(max(1, n_slots)))
-            op_id = self.client.start_load(
-                request_id=f"sglang:{key[:16]}",
-                transfers=[
-                    {
-                        "key": self._key_bytes(key, salt=eff_salt),
-                        "channel": ch,
-                        "pool_id": self._pool_id,
-                        "slot_ids": slot_ids,
-                        "layer_group_id": layer_group_id,
-                        "rope_offset": 0,
-                        "cache_salt": list(eff_salt),
-                        "model_digest": list(self.model_digest),
-                    }
-                ],
-            )
-            self.client.wait_layer(op_id, layer_group_id)
-            raw = b"".join(self._pool.read_slot(s) for s in slot_ids)
-        return self._bytes_to_tensor(raw, target=target_location)
+        try:
+            with self._lock:
+                if not self.client.batch_exists([self._key_bytes(key, salt=eff_salt)])[0]:
+                    return None
+                if target_location is not None and torch is not None and isinstance(target_location, torch.Tensor):
+                    n_slots = self._ensure_pool_for_page_bytes(int(target_location.nbytes))
+                assert self._pool is not None
+                slot_ids = list(range(max(1, n_slots)))
+                op_id = self.client.start_load(
+                    request_id=f"sglang:{key[:16]}",
+                    transfers=[
+                        {
+                            "key": self._key_bytes(key, salt=eff_salt),
+                            "channel": ch,
+                            "pool_id": self._pool_id,
+                            "slot_ids": slot_ids,
+                            "layer_group_id": layer_group_id,
+                            "rope_offset": 0,
+                            "cache_salt": list(eff_salt),
+                            "model_digest": list(self.model_digest),
+                        }
+                    ],
+                )
+                self.client.wait_layer(op_id, layer_group_id)
+                raw = b"".join(self._pool.read_slot(s) for s in slot_ids)
+            return self._bytes_to_tensor(raw, target=target_location)
+        except Exception as exc:
+            self._warn_fail_open("get", exc)
+            return None
 
     def batch_set(
         self,

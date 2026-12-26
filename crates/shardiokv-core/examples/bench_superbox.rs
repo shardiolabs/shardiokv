@@ -147,7 +147,9 @@ fn bench_context(tokens: usize, dim: usize, block_size: usize, top_ub: usize, n_
 }
 
 fn main() {
-    println!("=== Shardio KV 2-Level B=64 Super-Box vs Flat B=16 DC-Box (dim=128, exact Top-UB verified) ===");
+    println!(
+        "=== Shardio KV 2-Level B=64 Super-Box vs Flat B=16 DC-Box (dim=128, exact Top-UB verified) ==="
+    );
     for &tokens in &[65_536usize, 262_144, 524_288, 1_048_576] {
         bench_context(tokens, 128, 16, 4, 32);
     }

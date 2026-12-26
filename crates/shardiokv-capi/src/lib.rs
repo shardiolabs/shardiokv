@@ -11,10 +11,10 @@ use std::slice;
 use std::time::Duration;
 
 use shardiokv_core::{
-    ChannelKind, ChunkKey, CodecId, KvLayoutFingerprint, PoolKind, PurgeScope, TransferSpec,
-    WireRequest, WireResponse, PROTOCOL_VERSION,
+    ChannelKind, ChunkKey, CodecId, KvLayoutFingerprint, PROTOCOL_VERSION, PoolKind, PurgeScope,
+    TransferSpec, WireRequest, WireResponse,
 };
-use shardiokv_daemon::shm::{recv_frame_with_fd, send_frame_with_fd, MappedPool};
+use shardiokv_ipc::{MappedPool, recv_frame_with_fd, send_frame_with_fd};
 
 const BLOB_SLOT_BYTES: usize = 1024 * 1024; // 1 MiB per memfd slot
 const BLOB_POOL_SLOTS: usize = 32; // 32 MiB zero-copy slab per client handle
@@ -49,8 +49,8 @@ fn create_memfd_slab(byte_len: usize) -> io::Result<(OwnedFd, MappedPool)> {
         return Err(io::Error::last_os_error());
     }
     let dup_owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
-    let pool = MappedPool::from_fd(dup_owned, byte_len)
-        .map_err(|e| io::Error::other(e.to_string()))?;
+    let pool =
+        MappedPool::from_fd(dup_owned, byte_len).map_err(|e| io::Error::other(e.to_string()))?;
     Ok((fd, pool))
 }
 
@@ -254,10 +254,7 @@ pub unsafe extern "C" fn shardiokv_connect(
 /// # Safety
 /// `handle` must be a valid pointer returned by [`shardiokv_connect`]; `key32` must point to 32 readable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn shardiokv_exists(
-    handle: *mut ShardioKvHandle,
-    key32: *const u8,
-) -> i32 {
+pub unsafe extern "C" fn shardiokv_exists(handle: *mut ShardioKvHandle, key32: *const u8) -> i32 {
     if handle.is_null() || key32.is_null() {
         return -1;
     }
@@ -340,7 +337,11 @@ pub unsafe extern "C" fn shardiokv_save_blob(
         let op_id = h.next_op_id;
         h.next_op_id += 1;
         if !matches!(
-            rpc(&h.stream, &WireRequest::StartSave { op_id, transfers }, None),
+            rpc(
+                &h.stream,
+                &WireRequest::StartSave { op_id, transfers },
+                None
+            ),
             Ok(WireResponse::Ok)
         ) {
             return -1;

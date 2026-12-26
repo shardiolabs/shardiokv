@@ -102,7 +102,7 @@ class ShardioKvClient:
         return self._op_counter
 
     def _rpc(self, req: Dict[str, Any], fd: Optional[int] = None) -> Dict[str, Any]:
-        payload = json.dumps(req, separators=(",", ":")).encode("utf-8")
+        payload = json.dumps(req, separators=(",", ":"), allow_nan=False).encode("utf-8")
         framed = struct.pack("<I", len(payload)) + payload
         if fd is not None:
             ancdata = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))]

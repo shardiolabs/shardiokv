@@ -1,0 +1,11 @@
+[package]
+name = "shardiokv-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lightweight UDS + SCM_RIGHTS + memfd shared-memory transport shared by shardiokv-daemon and shardiokv-capi."
+
+[dependencies]
+libc = "0.2"
+thiserror.workspace = true

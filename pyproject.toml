@@ -4,25 +4,24 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shardiokv"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "Engine-independent Python connectors (vLLM, SGLang, HiSparse) and KVTC calibration CLI for shardiokv-daemon"
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
 requires-python = ">=3.10"
 # Zero compiled C++/PyTorch ABI dependencies: the control and data planes use
 # only Python stdlib (socket, mmap, os.memfd_create, struct, json, hashlib).
 dependencies = []
 
 [project.optional-dependencies]
-calibrate = ["torch>=2.1", "transformers>=4.40"]
+calibrate = ["numpy>=1.24", "torch>=2.1", "transformers>=4.40"]
 
 [project.scripts]
-shardiokv-calibrate = "shardiokv_calibrate:main"
+shardiokv-calibrate = "shardiokv_calibrate.cli:main"
 
 [tool.setuptools]
 package-dir = { "" = "python" }
-py-modules = ["shardiokv_calibrate"]
 
 [tool.setuptools.packages.find]
 where = ["python"]
-include = ["shardiokv_vllm*", "shardiokv_sglang*"]
+include = ["shardiokv_vllm*", "shardiokv_sglang*", "shardiokv_calibrate*"]

@@ -2,12 +2,13 @@
 resolver = "2"
 members = [
     "crates/shardiokv-core",
+    "crates/shardiokv-ipc",
     "crates/shardiokv-daemon",
     "crates/shardiokv-capi",
 ]
 
 [workspace.package]
-version = "0.1.0-dev"
+version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/shardiolabs/shardiokv"

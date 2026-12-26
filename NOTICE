@@ -1,0 +1,19 @@
+Shardio KV (`shardiokv`)
+Copyright 2026 Shardio Labs
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+
+Algorithmic & Research Attributions
+-----------------------------------
+- TurboQuant storage codec implements the orthogonal rotation + Lloyd-Max scalar
+  quantization + 1-bit QJL inner-product residual correction method described in:
+  "TurboQuant: Online Vector Quantization with Near-optimal Distortion Rate"
+  (arXiv:2504.19874, CC BY 4.0).
+- KVTC storage codec implements the un-RoPE + per-layer PCA + dynamic-programming
+  bit allocation + entropy coding pipeline described in:
+  "KVTC: KV Cache Transform Coding" (arXiv:2511.01815).
+- The `DC-Box` exact `[bmin, bmax]` upper-bound / midpoint bounding-box pruning
+  and hierarchical Super-Box formulation in `crates/shardiokv-core/src/dcbox.rs`
+  is an independent clean-room Rust implementation inspired by the MIT-licensed
+  HorizonKV (`github.com/ashhart/HKV`) and Quest / ArkVale / OasisKV prior art.

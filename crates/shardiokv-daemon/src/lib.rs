@@ -5,7 +5,7 @@ pub mod codecs;
 pub mod cuda_blas;
 pub mod kvtc;
 pub mod server;
-pub mod shm;
+pub use shardiokv_ipc as shm;
 pub mod sparse;
 
 pub use arena::{ArenaConfig, ArenaError, KvArena};

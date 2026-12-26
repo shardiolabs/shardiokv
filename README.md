@@ -1,83 +1,86 @@
 # Shardio KV (`shardiokv`)
 
-An engine-independent, Rust + CUDA external KV-cache storage, transform-coding, and sparse-offload daemon built by Shardio Labs.
+An engine-independent, zero-Python Rust external KV-cache storage, transform-coding, and sparse-offload daemon built by Shardio Labs.
 
 ## Motivation
 
-Modern long-context inference hits two hard walls on prosumer and workstation GPUs:
+Modern long-context inference hits two hard walls on workstation and prosumer GPUs:
 1. **Cold/warm storage bloat:** Uncompressed BF16 KV caches consume 16 GiB per 128K Llama-3.1-8B session (40 GiB for 70B), exhausting host RAM across concurrent sessions or parked models.
-2. **Engine coupling & Python fragility:** Existing external KV layers couple tightly to specific PyTorch/vLLM/SGLang ABI versions and omit non-Python engines (`llama.cpp`, `TensorFold`).
+2. **Engine coupling & Python fragility:** Existing external KV layers couple tightly to specific PyTorch/vLLM/SGLang C++ ABI builds and omit non-Python engines (`llama.cpp`, `TensorFold`).
 
-`shardiokv` decouples KV-cache storage, compression, and isolation into a single compiled Rust + CUDA daemon speaking a zero-copy UDS + `CUDA IPC` / `memfd` wire protocol to thin engine connector shims.
+`shardiokv` decouples KV-cache storage, compression, and isolation into a single compiled Rust daemon speaking a length-prefixed JSON control plane over authenticated Unix Domain Sockets (`0700` dir, `0600` socket, `SO_PEERCRED`, constant-time launch token) paired with zero-copy Linux `memfd` (`SCM_RIGHTS`) data slabs.
+
+## `v0.1.0` Support Matrix (Honest Qualification Status)
+
+> CPU and synthetic unit tests are **not** live GPU qualification. Each tier below states its exact verification level.
+
+| Target / Capability | `v0.1.0` Tier | Verification |
+|---|---|---|
+| **vLLM `0.35.0–0.36.0` (`TP=1`)** (`ShardioKVConnector`) | **Supported (Live-GPU Qualified)** | Live RTX 4090 (`Qwen3-1.7B` BF16/FP8, `TurboQuant35`, `KVTC` + L2 spill, `cumem` sleep/wake + `PURGE(Salt)`) & live GB10 (`Qwen3.8-27B-NVFP4` 4K–32K + thrash, `Qwen4-35B-A3B-NVFP4` 5-turn 38K agentic GDN+QSA+PLE) |
+| **SGLang `1.0.1` (`TP=1`)** (`ShardioHiCacheStorage`) | **Supported (Live-GPU Qualified)** | Live RTX 4090 (`Qwen3-1.7B` BF16 & `fp8_e4m3` dynamic L3). *Note: deployment-scoped cache; per-request `cache_salt` awaits SGLang upstream support.* |
+| **C-ABI (`libshardiokv_client.so`) + `shardiokv-llamacpp-slot`** | **Experimental Preview** | Live RTX 4090 against unmodified `llama-server` (`LFM2.5-24B-A2B-Q4_0`, `4.4×` prefill speedup) |
+| **Multi-GPU `TP > 1`** | **Experimental Preview** | Per-connection `(conn_id, pool_id)` pool & op isolation verified in multi-connection daemon tests; live multi-GPU run pending |
+| **Phase 2 `Super-Box (B=64)` / `DC-Box (B=16)` + Async Prefetch SDK** | **Experimental Preview** | Native 64K–1M exact Top-UB benchmark (`5.3×–6.0×` faster scan, `99.99%` leaf pruning) + RTX 4090 synthetic 64K NVMe prefetch bench (`60.7×` p99 stall reduction); live 1M vLLM `HiSparseConnector` serving deferred to `v0.2.0` |
+| **`CUDA IPC` pools, native Rust `Fp8E4m3`, in-process `llama.cpp`/TensorFold hooks** | **Deferred to `v0.2.0`** | Reserved in protocol/roadmap; `PoolKind::CudaIpc` returns `unsupported_pool` in `v0.1.0` |
 
 ## Architecture
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete Phase B codec analysis and Phase A wire-protocol specification.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the codec analysis and wire-protocol specification, and [NOTICE](NOTICE) for third-party / paper attributions.
 
-- **Core crate (`crates/shardiokv-core`)**: Canonical BLAKE3 `ChunkKey` derivation with mandatory `cache_salt`, `model_digest`, `kv_layout_fingerprint`, `channel_kind` (enforcing lossless storage for hybrid GDN/SSM recurrent states and sink/tail protection windows), `RetentionMode::Zero` guards, `DC-Box` (`B=16` exact `[bmin, bmax]` + midpoint sparse block index), `KvCodec` trait, and `WireRequest`/`WireResponse` v1 types.
-- **Rust daemon (`crates/shardiokv-daemon`)**: Standalone zero-Python UDS server (`0700` dir, `0600` socket, `SO_PEERCRED` UID verification, constant-time launch-token auth) with zero-copy `memfd` (`SCM_RIGHTS`) shared memory pools, synchronous hard per-salt quotas, LRU eviction + optional `0600` L2 NVMe spillover (`posix_fadvise(POSIX_FADV_DONTNEED)`), native Rust `TurboQuant35`, runtime `dlopen` **cuBLAS GPU-accelerated `KVTC`** (with `rayon` CPU fallback), Phase 2 `DC-Box` sparse block RPCs, and clean `UnregisterPool` sleep/wake survival.
-- **Engine connector shims (zero PyTorch C++ ABI build)**:
-  - **vLLM 0.36.0 (`python/shardiokv_vllm/`)**: live `KVConnectorBase_V1` + Phase 2 `ShardioSparseOffloadClient` (`HiSparse` / `DC-Box` bridge).
-  - **SGLang 1.0.1 (`python/shardiokv_sglang/`)**: live `HiCacheStorage` L3 backend talking to the exact same Rust daemon.
-- **Pluggable codecs**:
-  - `Passthrough` — mandatory lossless channel for hybrid recurrent states (e.g. Qwen4-35B-A3B Gated DeltaNet layers) and sink/tail tokens.
-  - `TurboQuantStorage` (arXiv:2504.19874) — zero-calibration day-1 default (chunk-centered orthogonal rotation + 3-bit Lloyd-Max + 1-bit QJL).
-  - `KvtcStorage` (arXiv:2511.01815) — calibrated high-density tier (un-RoPE + per-layer PCA on cuBLAS GPU + DP bit allocation + `flate2` DEFLATE).
-- **Milestone 0 benchmark (`bench/m0_codec_bench/`)**: End-to-end live-model GPU benchmark plus independent RTX 4090 CUDA MLA baseline ([rtx4090-hkv-cuda-mla-baseline.md](bench/m0_codec_bench/results/rtx4090-hkv-cuda-mla-baseline.md)).
-- **KVTC calibration CLI (`python/shardiokv_calibrate.py`)**: One-time per-model un-RoPE + per-layer PCA calibration tool writing compact `.skvcalib` binary artifacts consumed directly by `shardiokv-daemon --codec kvtc --kvtc-calib <path>` (zero Python inside the daemon).
+- **`crates/shardiokv-core`**: Canonical BLAKE3 `ChunkKey` derivation, `KvLayoutFingerprint`, `ChannelKind` (enforcing lossless storage for hybrid GDN/SSM/PLE recurrent states and sink/tail protection windows), `RetentionMode::Zero` guards, 2-level `Super-Box (B=64)` + `DC-Box (B=16)` sparse index, and wire-v1 types.
+- **`crates/shardiokv-ipc`**: Minimal zero-bloat UDS `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`) + `fstat`-validated `memfd` (`MappedPool`) transport crate shared by the daemon and C-ABI client.
+- **`crates/shardiokv-daemon`**: Standalone zero-Python Rust daemon (`SIGTERM`/`SIGINT` graceful shutdown, per-connection `(conn_id, pool_id)` pools, true L1 LRU with `BatchExists→StartLoad` read-lease pinning, atomic `0600` L2 NVMe spillover with `--l2-max-mib` & `POSIX_FADV_DONTNEED`, native `TurboQuant35`, runtime-`dlopen` cuBLAS/CPU `KVTC` with `--kvtc-device auto|cpu|cuda`, and lock-free Rayon async save/prefetch).
+- **`crates/shardiokv-capi` + `cpp/shardiokv_llamacpp/`**: Zero-Python C-ABI shared library (`libshardiokv_client.so` + `include/shardiokv.h`) and standalone C++17 `llama-server` slot bridge (`shardiokv-llamacpp-slot`).
+- **Python package (`pyproject.toml`, zero compiled C++/PyTorch ABI deps)**:
+  - `shardiokv_vllm`: `ShardioKVConnector` (`KVConnectorBase_V1`, fail-open RPC guards, `HelloAck` `calib_digest` binding) + `ShardioSparseOffloadClient`.
+  - `shardiokv_sglang`: `ShardioHiCacheStorage` (`HiCacheStorage` dynamic L3 backend, fail-open RPC guards).
+  - `shardiokv_calibrate`: Self-contained `shardiokv-calibrate` CLI generating `.skvcalib` artifacts for `--codec kvtc`.
 
-## Live Multi-Engine E2E Results (`RTX 4090 Laptop`)
+## Live GPU Highlights
 
-### 1. Live vLLM 0.36.0 + `shardiokv-daemon` (`Qwen/Qwen3-1.7B`)
+### 1. Live vLLM 0.36.0 (`RTX 4090 Laptop`, `Qwen/Qwen3-1.7B`)
+Verified via [test_live_vllm_server_e2e.py](python/tests/test_live_vllm_server_e2e.py) (`enable_prefix_caching=False`, chunk 0 verbatim):
 
-Verified via [test_live_vllm_server_e2e.py](python/tests/test_live_vllm_server_e2e.py) with `enable_prefix_caching=False` (100% of warm KV hits loaded from `shardiokv-daemon` over UDS + zero-copy `memfd`, chunk 0 protected verbatim as `SinkTailVerbatim`, secret passcode `SHARDIO-849201` buried inside middle compressed chunks):
-
-| Codec in `shardiokv-daemon` | Stored Bytes (`raw → compressed`) | Overall / Compressed-Chunk Ratio | External Hits | Warm Recall | `cache_salt` Isolation | Daemon Decode p50 |
+| Codec in `shardiokv-daemon` | Stored Bytes (`raw → compressed`) | Overall / Compressed Ratio | External Hits | Warm Recall | `cache_salt` Leaks | Daemon Decode p50 |
 |---|---:|---:|---:|---:|---:|---:|
-| `Passthrough` | 95.42 MB → 95.42 MB | 1.00× / 1.00× | **364/364** | **Exact** (`SHARDIO-849201`) | **0 leaks** | ~0.05 ms |
-| `TurboQuant35` (zero-calib, CPU Rust) | 95.42 MB → 29.02 MB | **3.29×** / **4.06×** | **364/364** | **Exact** (`SHARDIO-849201`) | **0 leaks** | 3.02 ms |
-| `KvtcPerLayer` (`16×` calib, **cuBLAS GPU**) | 95.42 MB → **12.51 MB** | **7.63×** / **17.04×** | **364/364** | **Exact** (`SHARDIO-849201`) | **0 leaks** | **0.85 ms** *(47.5× faster than CPU)* |
+| `Passthrough` | 95.42 MB → 95.42 MB | 1.00× / 1.00× | **364/364** | **Exact** | **0** | ~0.05 ms |
+| `TurboQuant35` (zero-calib, Rust CPU) | 95.42 MB → 29.02 MB | **3.29×** / **4.06×** | **364/364** | **Exact** | **0** | 3.02 ms |
+| `KvtcPerLayer` (`16×` calib, **cuBLAS**) | 95.42 MB → **12.51 MB** | **7.63×** / **17.04×** | **364/364** | **Exact** | **0** | **0.85 ms** |
 
-### 2. SGLang 1.0.1 `HiCacheStorage` & Phase 2 `DC-Box` Compressed NVMe Sparse Offload
+### 2. Live GB10 Hybrid Agentic Serving (`Qwen4-35B-A3B-NVFP4`, 30 GDN + 10 QSA + PLE)
+5-turn 38K agentic coding + subagent fork workflow ([gb10-qwen4-35b-agentic-before-after.json](bench/e2e_before_after/results/gb10-qwen4-35b-agentic-before-after.json)):
+- **5/5 exact pass**, **`28.36 s`** total vs `61.96 s` raw (`41.13 s` steady-state), **`6,916 tok/s` (`1.88×`)** on the T5 subagent fork, **`461 MB`** across 4 branching checkpoints (`6.47×` vs naive), **`0`** cross-salt leaks.
 
-- **SGLang 1.0.1 `HiCacheStorage`** ([test_sglang_hicache_e2e.py](python/tests/test_sglang_hicache_e2e.py)): `PASS` on CUDA against the exact same `shardiokv-daemon` binary — `4.06×` compression, `min_cos = 0.99799`, strict `cache_salt` isolation.
-- **Phase 2 `DC-Box` Compressed NVMe Sparse Offload** ([test_sparse_dcbox_e2e.py](python/tests/test_sparse_dcbox_e2e.py)): `16,384` tokens (`1,024` `B=16` blocks) spilled to `0600` L2 NVMe (`POSIX_FADV_DONTNEED`) at **`3.40×` compressed** — **`99.41%` block pruning**, **`8/8` planted needles**, **`8/8` cross-block `[-1..+4]` spans**, **`37.2 ms`** avg query, strict `cache_salt` isolation.
-
-## Milestone 0 Live GPU Results (`RTX 4090 Laptop`, `Qwen/Qwen3-1.7B`)
-
-Measured on `Qwen/Qwen3-1.7B` (28L × 8 KVH × 128d = 112 KiB/tok BF16; 8,192-tok prefix + 512-tok PPL continuation; 8,279-tok 12-needle exact recall; first 4 sinks + last 128 tail tokens protected verbatim; KVTC calibrated on 4,096 disjoint tokens with exact `un-RoPE` verified to `6.10e-05`). Full data in [rtx4090-qwen3-1.7b-m0.md](bench/m0_codec_bench/results/rtx4090-qwen3-1.7b-m0.md) and [rtx4090-qwen3-1.7b-m0.json](bench/m0_codec_bench/results/rtx4090-qwen3-1.7b-m0.json).
-
-| Codec | Packed Ratio | +DEFLATE Ratio | GPU Enc (ms / GB/s) | GPU Dec (ms / GB/s) | PPL (Delta) | Multi-Needle Recall | Calib Artifact |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `bf16_baseline` | 1.00× | 1.00× | — | — | 1.1051 (+0.0000) | **12/12** (100%) | 0.0 MiB |
-| `fp8_e4m3` | 1.97× | 1.97× | 30.5 ms (30.8) | 17.5 ms (53.7) | 1.1050 (-0.0001) | **12/12** (100%) | 0.0 MiB |
-| `int4_kivi_g64` | 3.41× | 3.41× | 51.5 ms (18.2) | 32.8 ms (28.6) | 1.1051 (-0.0000) | **12/12** (100%) | 0.0 MiB |
-| `turboquant_3.0b` | 4.71× | 5.17× | 67.3 ms (14.0) | 67.8 ms (13.8) | 1.1032 (-0.0019) | **11/12** (92%) | 0.0 MiB |
-| `turboquant_3.5b_qjl` | 4.05× | 4.39× | 101.1 ms (9.3) | 90.3 ms (10.4) | 1.1053 (+0.0002) | **12/12** (100%) | 0.0 MiB |
-| `turboquant_2.0b` | 6.64× | 7.66× | 66.8 ms (14.1) | 67.8 ms (13.9) | 60.7144 (+59.61) | **0/12** (0%) | 0.0 MiB |
-| `kvtc_10x` | 8.74× | 9.33× | 55.6 ms (16.9) | 48.3 ms (19.4) | 1.1050 (-0.0001) | **12/12** (100%) | 58.8 MiB (0.85s) |
-| `kvtc_16x` | 12.89× | 14.08× | 46.5 ms (20.2) | 43.5 ms (21.6) | 1.1050 (-0.0002) | **12/12** (100%) | 42.8 MiB (0.64s) |
-| `kvtc_20x` | 15.31× | **16.88×** | 44.9 ms (20.9) | 41.9 ms (22.4) | 1.1098 (+0.0047) | **12/12** (100%) | 36.7 MiB (0.63s) |
-
-Key empirical takeaways from M0:
-- **Per-chunk mean centering is mandatory for TurboQuant on QK-Norm / Qwen3 Keys:** uncentered 3-bit Haar rotation collapsed PPL to `1920.65` due to per-channel Key DC bias; adding per-chunk FP16 mean subtraction restored PPL to `1.1053` and `12/12` recall (with 1-bit QJL recovering the 1 needle dropped by pure 3-bit MSE).
-- **KVTC dominates high-density offloaded storage:** `kvtc_16x` delivers **14.08×** at `-0.0002` PPL delta and `12/12` recall; `kvtc_20x` delivers **16.88×** at 8K (~19.5× asymptotically at 128K) with `+0.0047` PPL delta, `12/12` recall, `22.4 GB/s` PyTorch-eager GPU decode, and `0.63s` one-time calibration.
+### 3. Live SGLang 1.0.1 & `llama.cpp` 1.2.0 (`RTX 4090 Laptop`)
+- **SGLang 1.0.1 `HiCacheStorage`** ([test_live_sglang_hicache_e2e.py](python/tests/test_live_sglang_hicache_e2e.py)): `Qwen3-1.7B` BF16 `4.33×` (`58.22 / 252 MB`, `21` L3 hits after `/flush_cache`) & `fp8_e4m3` (`35` hits, bit-exact).
+- **`llama.cpp` 1.2.0 `llama-server`** ([test_live_llamacpp_slot_e2e.py](python/tests/test_live_llamacpp_slot_e2e.py)): `LFM2.5-24B-A2B-Q4_0` `24.70 MB` saved in `98.7 ms`, restored in `104.6 ms` (`380.7 ms → 86.9 ms` = `4.4×` prefill), `0` cross-salt leaks.
 
 ## Quickstart
 
 ```bash
-# Run Rust core tests and clippy
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+# 1. Build & test Rust daemon + C-ABI library
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --release --workspace --locked
 
-# Run Milestone 0 live GPU codec benchmark
-python bench/m0_codec_bench/run_bench.py \
-  --model Qwen/Qwen3-1.7B \
-  --calib-tokens 4096 \
-  --ppl-prefix-tokens 8192 \
-  --niah-tokens 8192
+# 2. Install zero-ABI Python connectors (+ optional KVTC calibrator)
+pip install .
+# pip install ".[calibrate]"   # adds numpy, torch, transformers for shardiokv-calibrate
+
+# 3. Optional: build standalone C++17 llama-server slot adapter
+make -C cpp/shardiokv_llamacpp
+
+# 4. Run shardiokv-daemon
+shardiokv-daemon --version
+shardiokv-daemon \
+  --socket /tmp/shardiokv/shardiokv.sock \
+  --token-file /tmp/shardiokv/launch.token \
+  --l1-mib 4096 \
+  --l2-dir /tmp/shardiokv/l2 \
+  --l2-max-mib 16384 \
+  --codec turboquant35
 ```
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE).
+Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

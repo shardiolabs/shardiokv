@@ -14,9 +14,15 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
-import torch
+if TYPE_CHECKING:
+    import torch
+else:
+    try:
+        import torch
+    except ImportError:  # pragma: no cover - optional for config-only callers
+        torch = None  # type: ignore[assignment]
 
 from .client import MemfdPool, ShardioKvClient
 

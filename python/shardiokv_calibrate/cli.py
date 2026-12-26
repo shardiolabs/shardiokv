@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""shardiokv-calibrate: One-time per-model KVTC PCA calibration tool.
+
+Self-contained wheel entrypoint (no repository-relative imports). Captures a short
+disjoint calibration corpus through a Hugging Face Transformer, un-RoPEs Keys,
+computes exact per-layer PCA + DP bit allocation, and writes a compact `.skvcalib`
+binary file consumed directly by the zero-Python Rust
+`shardiokv-daemon --codec kvtc --kvtc-calib <file>`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import heapq
+import random
+import struct
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, List, Optional, Tuple
+
+GAUSSIAN_MSE_DISTORTION = {
+    0: 1.0,
+    1: 0.36338,
+    2: 0.11748,
+    3: 0.03454,
+    4: 0.009497,
+    6: 0.00067,
+    8: 0.000043,
+}
+
+CALIB_PARAGRAPHS = [
+    (
+        "In distributed storage engines, write-ahead logs ensure crash consistency by appending "
+        "serialized mutations sequentially before updating B-tree index pages in place. Checkpoints "
+        "bound recovery latency by flushing dirty buffers and advancing the durable log sequence number."
+    ),
+    (
+        "def merge_sorted_runs(runs: list[list[int]]) -> list[int]:\n"
+        "    import heapq\n"
+        "    heap = [(r[0], i, 0) for i, r in enumerate(runs) if r]\n"
+        "    heapq.heapify(heap)\n"
+        "    out = []\n"
+        "    while heap:\n"
+        "        val, ri, idx = heapq.heappop(heap)\n"
+        "        out.append(val)\n"
+        "        if idx + 1 < len(runs[ri]):\n"
+        "            heapq.heappush(heap, (runs[ri][idx + 1], ri, idx + 1))\n"
+        "    return out\n"
+    ),
+    (
+        "Thermodynamic heat exchangers transfer thermal energy between two fluid streams separated "
+        "by a conductive wall. Counter-flow configurations maximize the log-mean temperature difference "
+        "compared to parallel-flow geometries under identical inlet conditions and mass flow rates."
+    ),
+    (
+        "Modern GPU memory hierarchies balance high-bandwidth HBM capacity against host LPDDR5X or "
+        "PCIe Gen5 interconnects. Overlapping asynchronous DMA transfers with matrix-multiply kernels "
+        "via CUDA streams hides transfer latency whenever arithmetic intensity exceeds the ridge point."
+    ),
+    (
+        "Historical maritime navigation relied on celestial altitudes measured with a sextant alongside "
+        "marine chronometers calibrated to Greenwich Mean Time. Small clock drifts translated directly "
+        "into longitudinal position errors across transoceanic voyages."
+    ),
+    (
+        "struct RingBuffer<T, const N: usize> {\n"
+        "    buf: [Option<T>; N],\n"
+        "    head: usize,\n"
+        "    tail: usize,\n"
+        "}\n"
+        "impl<T, const N: usize> RingBuffer<T, N> {\n"
+        "    fn len(&self) -> usize { self.tail.wrapping_sub(self.head) }\n"
+        "}\n"
+    ),
+]
+
+
+def _rotate_half(x: Any) -> Any:
+    import torch
+
+    half = x.shape[-1] // 2
+    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
+def apply_rope(k: Any, cos: Any, sin: Any) -> Any:
+    return (k * cos) + (_rotate_half(k) * sin)
+
+
+def unapply_rope(k: Any, cos: Any, sin: Any) -> Any:
+    return (k * cos) - (_rotate_half(k) * sin)
+
+
+def allocate_bits_dp(
+    eigenvalues: Any,
+    target_avg_bits: float,
+    allowed_bits: Tuple[int, ...] = (0, 1, 2, 3, 4, 6, 8),
+) -> Any:
+    """Rate-distortion optimal bit allocation across PCA components via max-heap marginal gain."""
+    import numpy as np
+
+    d = len(eigenvalues)
+    total_budget = int(round(target_avg_bits * d))
+    if total_budget <= 0:
+        return np.zeros(d, dtype=np.int32)
+
+    bits = np.zeros(d, dtype=np.int32)
+    next_map = {allowed_bits[i]: allowed_bits[i + 1] for i in range(len(allowed_bits) - 1)}
+
+    heap: List[Tuple[float, int, int, int]] = []
+    first_nb = next_map[0]
+    for j in range(d):
+        ev = float(eigenvalues[j])
+        gain = ev * (GAUSSIAN_MSE_DISTORTION[0] - GAUSSIAN_MSE_DISTORTION[first_nb]) / first_nb
+        if gain > 0.0:
+            heapq.heappush(heap, (-gain, j, 0, first_nb))
+
+    spent = 0
+    while heap and spent < total_budget:
+        _, j, cur_b, nb = heapq.heappop(heap)
+        if bits[j] != cur_b:
+            continue
+        cost = nb - cur_b
+        if spent + cost > total_budget:
+            continue
+        spent += cost
+        bits[j] = nb
+        if nb in next_map:
+            nnb = next_map[nb]
+            ev = float(eigenvalues[j])
+            new_gain = ev * (GAUSSIAN_MSE_DISTORTION[nb] - GAUSSIAN_MSE_DISTORTION[nnb]) / (nnb - nb)
+            if new_gain > 0.0:
+                heapq.heappush(heap, (-new_gain, j, nb, nnb))
+
+    return bits
+
+
+@dataclass
+class LayerPcaCalib:
+    mean: Any
+    basis: Any
+    stds: Any
+    bit_alloc: Any
+    full_dim: int
+
+
+class KvtcPerLayerCalibrator:
+    """Per-layer PCA + DP bit allocation calibrator for `shardiokv-daemon --codec kvtc`."""
+
+    def __init__(self, target_ratio: float = 16.0, use_unrope: bool = True):
+        self.target_ratio = float(target_ratio)
+        self.use_unrope = bool(use_unrope)
+        self.target_avg_bits = 16.0 / self.target_ratio
+        self.calib_k: List[LayerPcaCalib] = []
+        self.calib_v: List[LayerPcaCalib] = []
+
+    def calibrate(
+        self,
+        calib_kv: Any,
+        cos: Optional[Any] = None,
+        sin: Optional[Any] = None,
+    ) -> float:
+        import numpy as np
+        import torch
+
+        t0 = time.perf_counter()
+        device = calib_kv.device
+        n_layers, _, n_kv_heads, seq_len, head_dim = calib_kv.shape
+        d_cat = n_kv_heads * head_dim
+        self.calib_k.clear()
+        self.calib_v.clear()
+
+        for layer in range(n_layers):
+            for is_v, store in ((0, self.calib_k), (1, self.calib_v)):
+                x = calib_kv[layer, is_v].float()
+                if is_v == 0 and self.use_unrope and cos is not None and sin is not None:
+                    x = unapply_rope(x, cos, sin)
+                mat = x.permute(1, 0, 2).reshape(seq_len, d_cat)
+                mean = mat.mean(dim=0)
+                centered = mat - mean
+                cov = (centered.T @ centered) / max(seq_len - 1, 1)
+                eigvals, eigvecs = torch.linalg.eigh(cov)
+                idx = torch.argsort(eigvals, descending=True)
+                eigvals = eigvals[idx].clamp(min=1e-12)
+                eigvecs = eigvecs[:, idx]
+
+                bits_full = allocate_bits_dp(eigvals.cpu().numpy(), self.target_avg_bits)
+                kept = bits_full > 0
+                r = int(kept.sum())
+                if r == 0:
+                    kept[0] = True
+                    bits_full[0] = 2
+                    r = 1
+                basis = eigvecs[:, :r].contiguous().to(device)
+                stds = torch.sqrt(eigvals[:r]).contiguous().to(device)
+                bit_alloc = bits_full[:r].astype(np.int32)
+                store.append(
+                    LayerPcaCalib(
+                        mean=mean,
+                        basis=basis,
+                        stds=stds,
+                        bit_alloc=bit_alloc,
+                        full_dim=d_cat,
+                    )
+                )
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        return (time.perf_counter() - t0) * 1000.0
+
+
+def build_token_stream(tokenizer: Any, paragraphs: List[str], target_tokens: int, seed: int) -> Any:
+    import torch
+
+    rng = random.Random(seed)
+    chunks: List[str] = []
+    idx = 0
+    while True:
+        p = paragraphs[idx % len(paragraphs)]
+        tag = f"\n[Section {idx + 1} | Batch {rng.randint(100, 999)}]\n"
+        chunks.append(tag + p)
+        idx += 1
+        if idx % 8 == 0:
+            ids = tokenizer.encode("".join(chunks), add_special_tokens=False)
+            if len(ids) >= target_tokens:
+                return torch.tensor(ids[:target_tokens], dtype=torch.long)
+
+
+def extract_kv_tensor(past_key_values: Any) -> Any:
+    import torch
+
+    layers = []
+    if hasattr(past_key_values, "layers"):
+        for layer in past_key_values.layers:
+            layers.append(torch.stack((layer.keys[0], layer.values[0]), dim=0))
+    elif hasattr(past_key_values, "key_cache"):
+        for k, v in zip(past_key_values.key_cache, past_key_values.value_cache):
+            layers.append(torch.stack((k[0], v[0]), dim=0))
+    else:
+        for k, v in past_key_values:
+            layers.append(torch.stack((k[0], v[0]), dim=0))
+    return torch.stack(layers, dim=0)
+
+
+def get_rope_cos_sin(model: Any, seq_len: int, device: Any) -> Tuple[Optional[Any], Optional[Any]]:
+    import torch
+
+    inner = getattr(model, "model", model)
+    rotary = getattr(inner, "rotary_emb", None)
+    if rotary is None:
+        return None, None
+    pos = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0)
+    head_dim = getattr(
+        model.config,
+        "head_dim",
+        model.config.hidden_size // model.config.num_attention_heads,
+    )
+    dummy = torch.zeros((1, seq_len, head_dim), device=device, dtype=torch.float32)
+    try:
+        cos, sin = rotary(dummy, pos)
+        cos = cos[0].float()
+        sin = sin[0].float()
+        if cos.shape == (seq_len, head_dim):
+            return cos, sin
+    except Exception:
+        pass
+    return None, None
+
+
+def write_skvcalib(
+    out_path: Path,
+    codec: KvtcPerLayerCalibrator,
+    *,
+    n_layers: int,
+    n_kv_heads: int,
+    head_dim: int,
+    rope_theta: float,
+    use_unrope: bool,
+    target_ratio: float,
+) -> bytes:
+    """Serialize calibrated per-layer PCA matrices into `.skvcalib` v1 binary format."""
+    import numpy as np
+    import torch
+
+    buf = bytearray()
+    buf.extend(b"SKVC")
+    buf.extend(
+        struct.pack(
+            "<IHHHBBdf",
+            1,  # version
+            n_layers,
+            n_kv_heads,
+            head_dim,
+            1 if use_unrope else 0,
+            0,  # pad
+            float(rope_theta),
+            float(target_ratio),
+        )
+    )
+    for layer in range(n_layers):
+        for calib in (codec.calib_k[layer], codec.calib_v[layer]):
+            rank = int(calib.basis.shape[1])
+            buf.extend(struct.pack("<H", rank))
+            buf.extend(calib.mean.detach().cpu().to(torch.float32).numpy().tobytes())
+            buf.extend(calib.stds.detach().cpu().to(torch.float32).numpy().tobytes())
+            buf.extend(calib.bit_alloc.astype(np.uint8).tobytes())
+            basis_bf16 = calib.basis.detach().cpu().to(torch.bfloat16).contiguous()
+            buf.extend(basis_bf16.view(torch.uint16).numpy().tobytes())
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    raw = bytes(buf)
+    out_path.write_bytes(raw)
+    return raw
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    parser = argparse.ArgumentParser(
+        description="Generate .skvcalib KVTC calibration file for shardiokv-daemon"
+    )
+    parser.add_argument("--model", type=str, required=True, help="HF model ID or local path")
+    parser.add_argument("--out", type=str, required=True, help="Output .skvcalib path")
+    parser.add_argument(
+        "--target-ratio",
+        type=float,
+        default=16.0,
+        help="Target KVTC compression ratio (default 16)",
+    )
+    parser.add_argument(
+        "--calib-tokens",
+        type=int,
+        default=4096,
+        help="Calibration token count (default 4096)",
+    )
+    args = parser.parse_args(argv)
+
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    t0 = time.perf_counter()
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    model = (
+        AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16)
+        .to(device)
+        .eval()
+    )
+
+    cfg = model.config
+    n_layers = int(cfg.num_hidden_layers)
+    n_kv_heads = int(getattr(cfg, "num_key_value_heads", cfg.num_attention_heads))
+    head_dim = int(getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads))
+    rope_theta = float(
+        getattr(cfg, "rope_theta", None)
+        or (getattr(cfg, "rope_parameters", {}) or {}).get("rope_theta", 1_000_000.0)
+    )
+
+    print(
+        f"[calibrate] {args.model}: {n_layers}L x {n_kv_heads} KVH x {head_dim}d | "
+        f"rope_theta={rope_theta:g} | target={args.target_ratio}x"
+    )
+    calib_ids = build_token_stream(tokenizer, CALIB_PARAGRAPHS, args.calib_tokens, seed=7)
+    with torch.no_grad():
+        out = model(input_ids=calib_ids.unsqueeze(0).to(device), use_cache=True)
+    calib_kv = extract_kv_tensor(out.past_key_values)
+    del out
+
+    cos, sin = get_rope_cos_sin(model, calib_kv.shape[3], device)
+    rope_ok = False
+    if cos is not None and sin is not None:
+        k0 = calib_kv[0, 0].float()
+        err = (apply_rope(unapply_rope(k0, cos, sin), cos, sin) - k0).abs().max().item()
+        rope_ok = err < 1e-3
+
+    kvtc = KvtcPerLayerCalibrator(target_ratio=args.target_ratio, use_unrope=rope_ok)
+    cal_ms = kvtc.calibrate(calib_kv, cos=cos if rope_ok else None, sin=sin if rope_ok else None)
+
+    out_path = Path(args.out)
+    raw = write_skvcalib(
+        out_path,
+        kvtc,
+        n_layers=n_layers,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        rope_theta=rope_theta,
+        use_unrope=rope_ok,
+        target_ratio=args.target_ratio,
+    )
+    sha = hashlib.sha256(raw).hexdigest()
+    print(
+        f"[calibrate] Done in {time.perf_counter() - t0:.1f}s (PCA {cal_ms:.0f}ms) | "
+        f"wrote {out_path} ({len(raw) / (1024**2):.2f} MiB, sha256={sha[:16]}...)"
+    )
+
+
+if __name__ == "__main__":
+    main()

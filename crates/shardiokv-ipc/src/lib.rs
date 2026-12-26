@@ -12,6 +12,8 @@ use thiserror::Error;
 pub enum ShmError {
     #[error("shared-memory mapping length must be > 0")]
     ZeroLength,
+    #[error("shared-memory fd size {actual} is smaller than requested {requested}")]
+    TruncatedPool { actual: u64, requested: usize },
     #[error("mmap failed: {0}")]
     Mmap(io::Error),
     #[error("slot {slot_id} (stride {slot_bytes}) exceeds mapped pool length {pool_len}")]
@@ -36,12 +38,25 @@ unsafe impl Send for MappedPool {}
 unsafe impl Sync for MappedPool {}
 
 impl MappedPool {
-    /// Maps an owned file descriptor (`memfd` or shared file) read-write.
+    /// Maps an owned file descriptor (`memfd` or shared file) read-write after validating its
+    /// actual backing size via `fstat` so undersized descriptors can never trigger `SIGBUS`.
     pub fn from_fd(fd: OwnedFd, byte_len: usize) -> Result<Self, ShmError> {
         if byte_len == 0 {
             return Err(ShmError::ZeroLength);
         }
-        // SAFETY: `fd` is valid and owned; `byte_len > 0`; MAP_SHARED maps the shared slab.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::fstat(fd.as_raw_fd(), &raw mut stat) };
+        if rc != 0 {
+            return Err(ShmError::Io(io::Error::last_os_error()));
+        }
+        let actual = u64::try_from(stat.st_size).unwrap_or(0);
+        if actual < byte_len as u64 {
+            return Err(ShmError::TruncatedPool {
+                actual,
+                requested: byte_len,
+            });
+        }
+        // SAFETY: `fd` is valid, owned, and `fstat` confirmed backing length >= `byte_len`.
         let raw = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -279,7 +294,10 @@ fn recv_chunk_with_fd(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
     };
-    let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
+    // Size control buffer for up to 16 fds so we can drain and close any unexpected extra fds.
+    const MAX_CTRL_FDS: usize = 16;
+    let cmsg_space =
+        unsafe { libc::CMSG_SPACE((MAX_CTRL_FDS * std::mem::size_of::<RawFd>()) as u32) } as usize;
     let mut cmsg_buf = vec![0u8; cmsg_space];
 
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -288,7 +306,12 @@ fn recv_chunk_with_fd(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<
     msg.msg_control = cmsg_buf.as_mut_ptr().cast();
     msg.msg_controllen = cmsg_space as _;
 
-    let n = unsafe { libc::recvmsg(sock, &raw mut msg, 0) };
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = 0;
+
+    let n = unsafe { libc::recvmsg(sock, &raw mut msg, flags) };
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -298,14 +321,25 @@ fn recv_chunk_with_fd(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<
         let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
         while !cmsg.is_null() {
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let mut raw_fd: RawFd = -1;
-                std::ptr::copy_nonoverlapping(
-                    libc::CMSG_DATA(cmsg),
-                    (&raw mut raw_fd).cast::<u8>(),
-                    std::mem::size_of::<RawFd>(),
-                );
-                if raw_fd >= 0 {
-                    received_fd = Some(OwnedFd::from_raw_fd(raw_fd));
+                let data_ptr = libc::CMSG_DATA(cmsg);
+                let header_len = libc::CMSG_LEN(0) as usize;
+                let total_len = (*cmsg).cmsg_len as usize;
+                let data_len = total_len.saturating_sub(header_len);
+                let fd_count = data_len / std::mem::size_of::<RawFd>();
+                for i in 0..fd_count {
+                    let mut raw_fd: RawFd = -1;
+                    std::ptr::copy_nonoverlapping(
+                        data_ptr.add(i * std::mem::size_of::<RawFd>()),
+                        (&raw mut raw_fd).cast::<u8>(),
+                        std::mem::size_of::<RawFd>(),
+                    );
+                    if raw_fd >= 0 {
+                        let owned = OwnedFd::from_raw_fd(raw_fd);
+                        if received_fd.is_none() {
+                            received_fd = Some(owned);
+                        }
+                        // Extra fds are dropped immediately via `OwnedFd` (preventing fd leaks).
+                    }
                 }
             }
             cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
