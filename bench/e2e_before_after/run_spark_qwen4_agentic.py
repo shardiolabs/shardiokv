@@ -46,7 +46,7 @@ os.environ["PYTHONPATH"] = f"{REPO_ROOT / 'python'}:{os.environ.get('PYTHONPATH'
 
 from shardiokv_vllm.client import ShardioKvClient
 
-SRC_MODEL_DIR = Path("/home/edurdias/tessera-bounded-kv-work/models/Qwen4-35B-A3B-NVFP4")
+SRC_MODEL_DIR = Path(os.environ.get("QWEN4_MODEL_DIR", "./models/Qwen4-35B-A3B-NVFP4"))
 OVERLAY_DIR = Path("/tmp/shardiokv-bench/qwen4-35b-vllm-overlay")
 DAEMON_BIN = REPO_ROOT / "target" / "release" / "shardiokv-daemon"
 
@@ -192,12 +192,20 @@ SOAK SUMMARY:
     )
 
     def render_messages(msgs: List[Dict[str, str]]) -> tuple[str, int]:
-        try:
-            prompt = tokenizer.apply_chat_template(
-                msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False
-            )
-        except TypeError:
-            prompt = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        if getattr(tokenizer, "chat_template", None):
+            try:
+                prompt = tokenizer.apply_chat_template(
+                    msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False
+                )
+            except TypeError:
+                prompt = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        else:
+            # Standard Qwen ChatML format with empty think block for direct concise answers.
+            parts = []
+            for m in msgs:
+                parts.append(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n")
+            parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+            prompt = "".join(parts)
         toks = len(tokenizer.encode(prompt, add_special_tokens=False))
         return prompt, toks
 
@@ -219,31 +227,31 @@ SOAK SUMMARY:
 
     turns = [
         {
-            "name": "Turn 1: Repo Ingest & Bug Triage (Cold)",
+            "name": "Turn 1: Repo Ingest & Bug Triage (15.1K Cold)",
             "messages": m1,
             "expected": ["enforce_salt_quota", "ERR_SALT_QUOTA_419"],
             "salt": "workspace-alpha",
         },
         {
-            "name": "Turn 2: Tool Result Appended (+4K Delta)",
+            "name": "Turn 2: Tool Result Appended (23.0K, +7.9K Delta)",
             "messages": m2,
             "expected": ["384", "retention_zero:kv_l2"],
             "salt": "workspace-alpha",
         },
         {
-            "name": "Turn 3: Test Failure Log (+4K Delta)",
+            "name": "Turn 3: Test Failure Log (30.7K, +7.7K Delta)",
             "messages": m3,
             "expected": ["BARRIER-ASYNC-7721", "14"],
             "salt": "workspace-alpha",
         },
         {
-            "name": "Turn 4: Soak Sign-Off (+4K Delta)",
+            "name": "Turn 4: Soak Sign-Off (38.4K, +7.7K Delta)",
             "messages": m4,
             "expected": ["GATE-QWEN4-5583", "ERR_SALT_QUOTA_419", "AUDIT-KEYSTONE-9047"],
             "salt": "workspace-alpha",
         },
         {
-            "name": "Turn 5: Subagent Reviewer Fork (Shared 16K Prefix)",
+            "name": "Turn 5: Subagent Reviewer Fork (30.8K Shared Prefix)",
             "messages": m5_fork,
             "expected": ["AUDIT-KEYSTONE-9047", "BARRIER-ASYNC-7721", "ERR_SALT_QUOTA_419"],
             "salt": "workspace-alpha",
@@ -351,16 +359,18 @@ def run_worker(mode: str) -> Dict[str, Any]:
             max_num_batched_tokens=max_toks,
             gpu_memory_utilization=0.72,
             enable_prefix_caching=True,
-            prefix_cache_retention_interval=1024,
+            prefix_cache_retention_interval=1088,
             enforce_eager=True,
             kernel_config={"enable_flashinfer_autotune": False, "enable_cutedsl_warmup": False},
             kv_transfer_config=ktc,
         )
         boot_s = time.perf_counter() - t_boot
-        sp = SamplingParams(temperature=0.0, max_tokens=64)
+        sp = SamplingParams(temperature=0.0, max_tokens=96)
 
-        # Warmup
-        llm.generate([{"prompt": "Warmup check: reply OK.", "cache_salt": "warmup-salt"}], sp)
+        # Warmup above QSA's 2048-token sparse indexer threshold so Triton/FlashInfer
+        # kernels are compiled equally before Turn 1 in both Baseline and Shardio KV arms.
+        warmup_prompt = "Warmup kernel compilation block:\n" + make_code_block("warmup_init", 20) + "\nReply OK."
+        llm.generate([{"prompt": warmup_prompt, "cache_salt": "warmup-salt"}], SamplingParams(temperature=0.0, max_tokens=8))
         llm.reset_prefix_cache()
         if admin:
             admin.purge_salt(b"warmup-salt")

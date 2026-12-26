@@ -134,12 +134,17 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._mamba_groups: List[Tuple[int, int, List[str]]] = []
         self._attn_block_size: int = 16
         self._attn_layer_names: List[str] = []
+        self._indexer_layer_names: List[str] = []
         self._probe_layer_id: int = 0
         self._registered_kv_caches: Dict[str, Any] = {}
         self._mamba_pool_id: int = 1000
         self._mamba_pool: Optional[MemfdPool] = None
         self._mamba_slot_bytes: int = 0
         self._mamba_pool_slots: int = 16
+        self._aux_pool_id: int = 2000
+        self._aux_pool: Optional[MemfdPool] = None
+        self._aux_slot_bytes: int = 0
+        self._aux_pool_slots: int = 64
 
         if not self._standalone:
             super().__init__(
@@ -160,8 +165,14 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             self._attn_block_size = self._block_size
             self._chunk_blocks = int(extra.get("chunk_blocks", 4))
 
-            # Inspect ALL KV cache groups to support pure attention AND multi-group hybrid GDN/Mamba models.
+            # Inspect ALL KV cache groups to support pure attention, hybrid GDN/Mamba, and Qwen4 QSA+Indexer models.
             groups = getattr(kv_cache_config, "kv_cache_groups", None) or []
+            if os.environ.get("SHARDIOKV_DEBUG"):
+                g_summary = [
+                    (gid, type(getattr(g, "kv_cache_spec", None)).__name__, getattr(getattr(g, "kv_cache_spec", None), "block_size", None), list(getattr(g, "layer_names", []) or [])[:2])
+                    for gid, g in enumerate(groups)
+                ]
+                print(f"[SHARDIOKV_DBG groups] prefix_cacheable={getattr(kv_cache_config, 'prefix_cacheable_group_ids', None)} groups={g_summary}", flush=True)
             for gid, grp in enumerate(groups):
                 spec = getattr(grp, "kv_cache_spec", None)
                 spec_name = type(spec).__name__.lower() if spec is not None else ""
@@ -170,16 +181,26 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 is_recurrent = (
                     any(k in spec_name for k in ("mamba", "linear", "delta", "ssm", "recurrent"))
                     or any(
-                        any(k in ln for k in ("linear_attn", "mamba", "ssm", "deltanet"))
+                        any(k in ln for k in ("linear_attn", "mamba", "ssm", "deltanet", ".ple"))
                         for ln in layer_names
                     )
                 )
+                is_transient_small = (
+                    any("raw_key_cache" in ln.lower() or "conv" in ln.lower() for ln in layer_names)
+                    and bs < 64
+                )
                 if is_recurrent:
                     self._mamba_groups.append((gid, bs, layer_names))
+                elif is_transient_small:
+                    continue
                 else:
-                    self._attn_group_id = gid
-                    self._attn_block_size = bs
-                    self._attn_layer_names = layer_names
+                    attn_only = [ln for ln in layer_names if "indexer" not in ln and "compressed_key" not in ln]
+                    idx_only = [ln for ln in layer_names if "indexer" in ln or "compressed_key" in ln]
+                    if attn_only:
+                        self._attn_group_id = gid
+                        self._attn_block_size = bs
+                        self._attn_layer_names = attn_only
+                        self._indexer_layer_names = idx_only
 
             base_chunk = self._attn_block_size * self._chunk_blocks
             for _, mbs, _ in self._mamba_groups:
@@ -257,6 +278,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._layer_name_to_id: Dict[str, int] = {}
         self._active_load_ops: Dict[str, int] = {}
         self._active_save_ops: List[int] = []
+        self._saved_attn_layers_this_step: set[str] = set()
         self._requests_need_load: Dict[str, Tuple[int, bytes]] = {}
         self._requests_skip_store: set[str] = set()
         self._req_salts: Dict[str, bytes] = {}
@@ -304,6 +326,19 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     )
                     self.client.register_memfd_pool(self._mamba_pool_id, self._mamba_pool)
 
+            # Register dedicated lossless pool for Qwen4 QSA indexer compressed_key_cache layers.
+            if self._indexer_layer_names:
+                sample_idx = kv_caches.get(self._indexer_layer_names[0])
+                if sample_idx is not None:
+                    self._aux_slot_bytes = self._recurrent_block_bytes(sample_idx)
+                    if self._aux_slot_bytes > 0:
+                        self._aux_pool = MemfdPool(
+                            self._aux_pool_slots,
+                            self._aux_slot_bytes,
+                            name="shardiokv_aux_slab",
+                        )
+                        self.client.register_memfd_pool(self._aux_pool_id, self._aux_pool)
+
         self._pool = MemfdPool(self._pool_slots, self.slot_bytes)
         self.client.register_memfd_pool(self._pool_id, self._pool)
         if os.environ.get("SHARDIOKV_DEBUG") and kv_caches:
@@ -331,6 +366,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             self._mamba_pool.close()
             self._mamba_pool = None
             self._mamba_pool_id += 1
+        if self._aux_pool is not None:
+            self.client.unregister_pool(self._aux_pool_id)
+            self._aux_pool.close()
+            self._aux_pool = None
+            self._aux_pool_id += 1
 
     @staticmethod
     def _parse_layer_idx(layer_name: str, fallback: int) -> int:
@@ -345,6 +385,13 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 layer_name, len(self._layer_name_to_id)
             )
         return self._layer_name_to_id[layer_name]
+
+    def _recurrent_layer_id(self, layer_name: str) -> int:
+        """Disjoint layer_group_id namespace for recurrent groups (GDN/Mamba vs PLE short_conv)."""
+        lid = self._layer_id(layer_name)
+        if ".ple" in layer_name:
+            return 20000 + lid
+        return lid
 
     @staticmethod
     def _recurrent_block_bytes(layer_cache: Any) -> int:
@@ -467,7 +514,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         if self._mamba_groups and attn_matched > 0:
             last_mamba_names = self._mamba_groups[-1][2]
             if last_mamba_names:
-                mamba_probe_lid = self._parse_layer_idx(last_mamba_names[-1], self.n_layers - 1)
+                mamba_probe_lid = self._recurrent_layer_id(last_mamba_names[-1])
                 mamba_keys = self._chunk_keys_for_request(
                     token_ids,
                     cache_salt=salt,
@@ -779,11 +826,17 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     dst_blocks = []
                     if dst_block != 0:
                         dst_blocks.append(dst_block)
-                    # Also populate the active running state block (mb_idx + 1) because vLLM's
-                    # Mamba pre-copy kernel runs in prepare_inputs() before start_load_kv().
+                    # Also populate the active running state block because vLLM's
+                    # Mamba/GDN/PLE pre-copy kernel runs in prepare_inputs() before
+                    # start_load_kv(). On growing multi-turn prefixes with
+                    # prefix_cache_retention_interval, intermediate blocks between
+                    # mb_idx and the end are null (0) and the active running state
+                    # slot is the trailing non-zero block (mamba_blocks[-1]).
                     if mb_idx + 1 < len(mamba_blocks) and mamba_blocks[mb_idx + 1] != 0:
                         if mamba_blocks[mb_idx + 1] not in dst_blocks:
                             dst_blocks.append(mamba_blocks[mb_idx + 1])
+                    if mamba_blocks and mamba_blocks[-1] != 0 and mamba_blocks[-1] not in dst_blocks:
+                        dst_blocks.append(mamba_blocks[-1])
                     if os.environ.get("SHARDIOKV_DEBUG") and m_gid == self._mamba_groups[0][0]:
                         print(f"[SHARDIOKV_DBG load_mamba] gid={m_gid} mamba_blocks={mamba_blocks} mb_idx={mb_idx} dst_blocks={dst_blocks}", flush=True)
                     if not dst_blocks:
@@ -792,7 +845,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         layer_cache = self._registered_kv_caches.get(lname)
                         if layer_cache is None:
                             continue
-                        lid = self._layer_id(lname)
+                        lid = self._recurrent_layer_id(lname)
                         m_key = derive_chunk_key(
                             model_digest=self.model_digest,
                             layout_digest=self.layout_digest,
@@ -821,6 +874,47 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         self.client.wait_layer(op_id, lid)
                         raw_block = self._mamba_pool.read_slot(0)
                         self._unpack_recurrent_blocks(layer_cache, dst_blocks, [raw_block] * len(dst_blocks))
+
+            # 3. Load QSA Indexer compressed_key_cache layers 100% LOSSLESS (all cached prefix blocks).
+            if self._indexer_layer_names and self._aux_pool is not None:
+                aux_cap = max(1, self._aux_pool.num_slots)
+                for lname in self._indexer_layer_names:
+                    layer_cache = self._registered_kv_caches.get(lname)
+                    if layer_cache is None:
+                        continue
+                    # Offset layer_group_id by 10000 so indexer keys never collide with self_attn keys!
+                    lid = 10000 + self._layer_id(lname)
+                    idx_keys = self._chunk_keys_for_request(
+                        req.token_ids,
+                        cache_salt=req.cache_salt,
+                        layer_group_id=lid,
+                        channel="RecurrentState",
+                        max_chunks=req.load_chunks,
+                    )
+                    for start_ci in range(0, len(idx_keys), aux_cap):
+                        end_ci = min(len(idx_keys), start_ci + aux_cap)
+                        transfers = []
+                        dst_b = []
+                        for bi, ci in enumerate(range(start_ci, end_ci)):
+                            blk_id = attn_blocks[ci * cb]
+                            dst_b.append(blk_id)
+                            transfers.append(
+                                {
+                                    "key": idx_keys[ci],
+                                    "channel": "RecurrentState",
+                                    "pool_id": self._aux_pool_id,
+                                    "slot_ids": [bi],
+                                    "layer_group_id": lid,
+                                    "rope_offset": ci * self.chunk_tokens,
+                                    "cache_salt": list(req.cache_salt),
+                                    "model_digest": list(self.model_digest),
+                                }
+                            )
+                        op_id = self.client.start_load(request_id=req.req_id, transfers=transfers)
+                        self.client.wait_layer(op_id, lid)
+                        raw_blocks = [self._aux_pool.read_slot(bi) for bi in range(len(transfers))]
+                        self._unpack_recurrent_blocks(layer_cache, dst_b, raw_blocks)
+
             if torch is not None and torch.cuda.is_available():
                 with gpu_sync_allowed():
                     torch.cuda.synchronize()
@@ -882,6 +976,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         # Only process full-attention layers here; recurrent layers are saved losslessly in wait_for_save().
         if self._attn_layer_names and layer_name not in self._attn_layer_names:
             return
+        self._saved_attn_layers_this_step.add(layer_name)
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, ShardioKVConnectorMetadata)
         lid = self._layer_id(layer_name)
@@ -960,7 +1055,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     layer_cache = self._registered_kv_caches.get(lname)
                     if layer_cache is None:
                         continue
-                    lid = self._layer_id(lname)
+                    lid = self._recurrent_layer_id(lname)
                     m_key = derive_chunk_key(
                         model_digest=self.model_digest,
                         layout_digest=self.layout_digest,
@@ -991,7 +1086,72 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     )
                     self._active_save_ops.append(op_id)
 
+        # Save newly computed delta chunks for QSA Indexer compressed_key_cache layers 100% LOSSLESS.
+        if self._indexer_layer_names and self._aux_pool is not None:
+            cb = self._chunk_blocks
+            aux_cap = max(1, self._aux_pool.num_slots)
+            for req in metadata.requests:
+                if req.total_chunks <= req.store_start_chunk or req.total_chunks <= 0:
+                    continue
+                attn_blocks = req.group_block_ids[self._attn_group_id]
+                delta_start = req.store_start_chunk
+                for lname in self._indexer_layer_names:
+                    layer_cache = self._registered_kv_caches.get(lname)
+                    if layer_cache is None:
+                        continue
+                    lid = 10000 + self._layer_id(lname)
+                    all_keys = self._chunk_keys_for_request(
+                        req.token_ids,
+                        cache_salt=req.cache_salt,
+                        layer_group_id=lid,
+                        channel="RecurrentState",
+                        max_chunks=req.total_chunks,
+                    )
+                    delta_keys = all_keys[delta_start:]
+                    src_blocks = [attn_blocks[(delta_start + i) * cb] for i in range(len(delta_keys))]
+                    if not src_blocks:
+                        continue
+                    raw_blocks = self._pack_recurrent_blocks(layer_cache, src_blocks)
+                    for start_i in range(0, len(delta_keys), aux_cap):
+                        end_i = min(len(delta_keys), start_i + aux_cap)
+                        transfers = []
+                        for bi, rel_i in enumerate(range(start_i, end_i)):
+                            ci = delta_start + rel_i
+                            self._aux_pool.write_slot(bi, raw_blocks[rel_i])
+                            transfers.append(
+                                {
+                                    "key": delta_keys[rel_i],
+                                    "channel": "RecurrentState",
+                                    "pool_id": self._aux_pool_id,
+                                    "slot_ids": [bi],
+                                    "layer_group_id": lid,
+                                    "rope_offset": ci * self.chunk_tokens,
+                                    "cache_salt": list(req.cache_salt),
+                                    "model_digest": list(self.model_digest),
+                                }
+                            )
+                        op_id = self.client.start_save(transfers)
+                        self._active_save_ops.append(op_id)
+
+    def _save_unsaved_attention_layers_if_needed(self) -> None:
+        """Fallback for custom attention backends (e.g., Qwen4 QSA) that do not call save_kv_layer()."""
+        if self._standalone or not self._attn_layer_names or not self._registered_kv_caches:
+            return
+        metadata = self._connector_metadata
+        if not isinstance(metadata, ShardioKVConnectorMetadata) or not metadata.requests:
+            return
+        if not any(req.total_chunks > req.store_start_chunk for req in metadata.requests):
+            return
+        for lname in self._attn_layer_names:
+            if lname in self._saved_attn_layers_this_step:
+                continue
+            kv_layer = self._registered_kv_caches.get(lname)
+            if kv_layer is not None:
+                self.save_kv_layer(layer_name=lname, kv_layer=kv_layer)
+
     def wait_for_save(self) -> Any:
+        self._save_unsaved_attention_layers_if_needed()
+        self._saved_attn_layers_this_step.clear()
         self._save_recurrent_layers_if_needed()
         total_raw = 0
         total_comp = 0

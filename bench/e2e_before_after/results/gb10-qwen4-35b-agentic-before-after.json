@@ -1,0 +1,247 @@
+{
+  "hardware": "NVIDIA GB10 (121 GiB unified memory, aarch64, 20-core Grace CPU)",
+  "engine": "vLLM 0.35.0 (Qwen4ExpForConditionalGeneration) + shardiokv-daemon (aarch64 release, async Rayon)",
+  "model": "Qwen4-35B-A3B-NVFP4",
+  "model_arch": "35B MoE (256 experts, top-8 active), 40L = 10 full-attention QSA (kvh=2, hd=256) + 30 linear-attention GDN, PLE, HyperConnections",
+  "results": {
+    "baseline": {
+      "mode": "baseline",
+      "boot_s": 91.06,
+      "total_trajectory_s": 61.963,
+      "warm_turns_2_to_5_s": 54.703,
+      "turns_passed": 4,
+      "total_turns": 5,
+      "turns": [
+        {
+          "turn": 1,
+          "name": "Turn 1: Repo Ingest & Bug Triage (15.1K Cold)",
+          "tokens": 15119,
+          "latency_s": 7.26,
+          "eff_tok_s": 2082.5,
+          "external_hits": 0,
+          "cum_raw_mb": 0.0,
+          "cum_stored_mb": 0.0,
+          "cum_ratio": 1.0,
+          "passed": true,
+          "expected": [
+            "enforce_salt_quota",
+            "ERR_SALT_QUOTA_419"
+          ],
+          "matched": [
+            "enforce_salt_quota",
+            "ERR_SALT_QUOTA_419"
+          ],
+          "output_preview": "The buggy function is `enforce_salt_quota` in `crates/daemon/src/quota.rs` (lines 118-136), and the error code constant it returns is `QUOTA_ERR_CODE` = `\"ERR_S"
+        },
+        {
+          "turn": 2,
+          "name": "Turn 2: Tool Result Appended (23.0K, +7.9K Delta)",
+          "tokens": 22992,
+          "latency_s": 6.973,
+          "eff_tok_s": 3297.1,
+          "external_hits": 0,
+          "cum_raw_mb": 0.0,
+          "cum_stored_mb": 0.0,
+          "cum_ratio": 1.0,
+          "passed": true,
+          "expected": [
+            "384",
+            "retention_zero:kv_l2"
+          ],
+          "matched": [
+            "384",
+            "retention_zero:kv_l2"
+          ],
+          "output_preview": "`EVICT_HIGH_WATERMARK_MIB` is `384` (defined at `crates/daemon/src/arena.rs` line 410), and zero-retention mode must reject all L2 disk writes with the error st"
+        },
+        {
+          "turn": 3,
+          "name": "Turn 3: Test Failure Log (30.7K, +7.7K Delta)",
+          "tokens": 30697,
+          "latency_s": 29.183,
+          "eff_tok_s": 1051.9,
+          "external_hits": 0,
+          "cum_raw_mb": 0.0,
+          "cum_stored_mb": 0.0,
+          "cum_ratio": 1.0,
+          "passed": true,
+          "expected": [
+            "BARRIER-ASYNC-7721",
+            "14"
+          ],
+          "matched": [
+            "BARRIER-ASYNC-7721",
+            "14"
+          ],
+          "output_preview": "`CONCURRENCY_BARRIER_ID = \"BARRIER-ASYNC-7721\"` and 14 stale chunks were left after purge (expected 0)."
+        },
+        {
+          "turn": 4,
+          "name": "Turn 4: Soak Sign-Off (38.4K, +7.7K Delta)",
+          "tokens": 38376,
+          "latency_s": 10.193,
+          "eff_tok_s": 3765.0,
+          "external_hits": 0,
+          "cum_raw_mb": 0.0,
+          "cum_stored_mb": 0.0,
+          "cum_ratio": 1.0,
+          "passed": false,
+          "expected": [
+            "GATE-QWEN4-5583",
+            "ERR_SALT_QUOTA_419",
+            "AUDIT-KEYSTONE-9047"
+          ],
+          "matched": [
+            "GATE-QWEN4-5583",
+            "ERR_SALT_QUOTA_419"
+          ],
+          "output_preview": "**Release sign-off:** The `integration_soak` run (12,800 requests, `cross_salt_leaks = 0`, p99 decode 910 \u00b5s) is approved under release gate token `GATE-QWEN4-5"
+        },
+        {
+          "turn": 5,
+          "name": "Turn 5: Subagent Reviewer Fork (30.8K Shared Prefix)",
+          "tokens": 30795,
+          "latency_s": 8.354,
+          "eff_tok_s": 3686.1,
+          "external_hits": 0,
+          "cum_raw_mb": 0.0,
+          "cum_stored_mb": 0.0,
+          "cum_ratio": 1.0,
+          "passed": true,
+          "expected": [
+            "AUDIT-KEYSTONE-9047",
+            "BARRIER-ASYNC-7721",
+            "ERR_SALT_QUOTA_419"
+          ],
+          "matched": [
+            "AUDIT-KEYSTONE-9047",
+            "BARRIER-ASYNC-7721",
+            "ERR_SALT_QUOTA_419"
+          ],
+          "output_preview": "`SECURITY_AUDIT_TAG` = `\"AUDIT-KEYSTONE-9047\"` (crates/daemon/src/arena.rs, line ~411), `CONCURRENCY_BARRIER_ID` = `\"BARRIER-ASYNC-7721\"` (from the `test_concur"
+        }
+      ],
+      "cross_salt_isolated": true
+    },
+    "turboquant35": {
+      "mode": "turboquant35",
+      "boot_s": 98.24,
+      "total_trajectory_s": 28.36,
+      "warm_turns_2_to_5_s": 21.616,
+      "turns_passed": 5,
+      "total_turns": 5,
+      "turns": [
+        {
+          "turn": 1,
+          "name": "Turn 1: Repo Ingest & Bug Triage (15.1K Cold)",
+          "tokens": 15119,
+          "latency_s": 6.744,
+          "eff_tok_s": 2241.9,
+          "external_hits": 0,
+          "cum_raw_mb": 348.34,
+          "cum_stored_mb": 150.85,
+          "cum_ratio": 2.31,
+          "passed": true,
+          "expected": [
+            "enforce_salt_quota",
+            "ERR_SALT_QUOTA_419"
+          ],
+          "matched": [
+            "enforce_salt_quota",
+            "ERR_SALT_QUOTA_419"
+          ],
+          "output_preview": "The buggy function is `enforce_salt_quota` in `crates/daemon/src/quota.rs` (lines 118\u2013136), and the exact error code constant is `QUOTA_ERR_CODE = \"ERR_SALT_QUO"
+        },
+        {
+          "turn": 2,
+          "name": "Turn 2: Tool Result Appended (23.0K, +7.9K Delta)",
+          "tokens": 22992,
+          "latency_s": 5.522,
+          "eff_tok_s": 4163.8,
+          "external_hits": 291,
+          "cum_raw_mb": 587.1,
+          "cum_stored_mb": 257.95,
+          "cum_ratio": 2.28,
+          "passed": true,
+          "expected": [
+            "384",
+            "retention_zero:kv_l2"
+          ],
+          "matched": [
+            "384",
+            "retention_zero:kv_l2"
+          ],
+          "output_preview": "`EVICT_HIGH_WATERMARK_MIB` is `384` (defined at `crates/daemon/src/arena.rs` line 410), and zero-retention mode must reject all L2 disk writes with the error st"
+        },
+        {
+          "turn": 3,
+          "name": "Turn 3: Test Failure Log (30.7K, +7.7K Delta)",
+          "tokens": 30697,
+          "latency_s": 4.749,
+          "eff_tok_s": 6463.2,
+          "external_hits": 451,
+          "cum_raw_mb": 803.95,
+          "cum_stored_mb": 359.6,
+          "cum_ratio": 2.24,
+          "passed": true,
+          "expected": [
+            "BARRIER-ASYNC-7721",
+            "14"
+          ],
+          "matched": [
+            "BARRIER-ASYNC-7721",
+            "14"
+          ],
+          "output_preview": "The `CONCURRENCY_BARRIER_ID` is `\"BARRIER-ASYNC-7721\"` and 14 stale chunks were left after purge."
+        },
+        {
+          "turn": 4,
+          "name": "Turn 4: Soak Sign-Off (38.4K, +7.7K Delta)",
+          "tokens": 38376,
+          "latency_s": 6.892,
+          "eff_tok_s": 5568.0,
+          "external_hits": 591,
+          "cum_raw_mb": 1020.8,
+          "cum_stored_mb": 461.25,
+          "cum_ratio": 2.21,
+          "passed": true,
+          "expected": [
+            "GATE-QWEN4-5583",
+            "ERR_SALT_QUOTA_419",
+            "AUDIT-KEYSTONE-9047"
+          ],
+          "matched": [
+            "GATE-QWEN4-5583",
+            "ERR_SALT_QUOTA_419",
+            "AUDIT-KEYSTONE-9047"
+          ],
+          "output_preview": "Approved for release: soak gate token `GATE-QWEN4-5583` (12,800 requests, 0 cross-salt leaks, p99_decode_us 910), with quota enforcement keyed to `ERR_SALT_QUOT"
+        },
+        {
+          "turn": 5,
+          "name": "Turn 5: Subagent Reviewer Fork (30.8K Shared Prefix)",
+          "tokens": 30795,
+          "latency_s": 4.453,
+          "eff_tok_s": 6916.2,
+          "external_hits": 591,
+          "cum_raw_mb": 1020.8,
+          "cum_stored_mb": 461.25,
+          "cum_ratio": 2.21,
+          "passed": true,
+          "expected": [
+            "AUDIT-KEYSTONE-9047",
+            "BARRIER-ASYNC-7721",
+            "ERR_SALT_QUOTA_419"
+          ],
+          "matched": [
+            "AUDIT-KEYSTONE-9047",
+            "BARRIER-ASYNC-7721",
+            "ERR_SALT_QUOTA_419"
+          ],
+          "output_preview": "`SECURITY_AUDIT_TAG` = `\"AUDIT-KEYSTONE-9047\"` (crates/daemon/src/arena.rs, lines 410-428), `CONCURRENCY_BARRIER_ID` = `\"BARRIER-ASYNC-7721\"` (from the `test_co"
+        }
+      ],
+      "cross_salt_isolated": true
+    }
+  }
+}

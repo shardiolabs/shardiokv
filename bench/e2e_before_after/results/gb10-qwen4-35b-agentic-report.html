@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Qwen4-35B-A3B-NVFP4 Real Agentic Flows — Before vs After Shardio KV</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    color: var(--foreground, #111827);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap { width: 100%; display: flex; flex-direction: column; gap: 14px; }
+  .subtitle {
+    font-size: 12px;
+    color: var(--muted-foreground, #6b7280);
+    margin: 0;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 620px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .kpi {
+    background: var(--card, rgba(128,128,128,0.08));
+    border: 1px solid var(--border, rgba(128,128,128,0.22));
+    border-radius: var(--radius, 8px);
+    padding: 12px 14px;
+  }
+  .kpi-label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted-foreground, #6b7280);
+    margin-bottom: 4px;
+  }
+  .kpi-val {
+    font-size: 21px;
+    font-weight: 700;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    line-height: 1.15;
+  }
+  .kpi-sub {
+    font-size: 11px;
+    color: var(--muted-foreground, #6b7280);
+    margin-top: 4px;
+  }
+  .accent-ok { color: var(--success, #10b981); }
+  .accent-info { color: var(--info, #3b82f6); }
+  .accent-primary { color: var(--primary, #6366f1); }
+
+  .charts-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 640px) {
+    .charts-row { grid-template-columns: 1fr; }
+  }
+  .panel {
+    background: var(--card, rgba(128,128,128,0.08));
+    border: 1px solid var(--border, rgba(128,128,128,0.22));
+    border-radius: var(--radius, 8px);
+    padding: 14px 16px;
+  }
+  .panel h3 {
+    margin: 0 0 2px 0;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .panel .cap {
+    margin: 0 0 10px 0;
+    font-size: 11px;
+    color: var(--muted-foreground, #6b7280);
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 8px;
+    font-size: 11px;
+    color: var(--muted-foreground, #6b7280);
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+
+  .table-wrap { overflow-x: auto; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11.5px;
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  th, td {
+    padding: 6.5px 8px;
+    text-align: right;
+    border-bottom: 1px solid var(--border, rgba(128,128,128,0.2));
+    white-space: nowrap;
+  }
+  th:first-child, td:first-child { text-align: left; font-family: var(--font-sans, system-ui, sans-serif); font-weight: 600; }
+  th {
+    font-family: var(--font-sans, system-ui, sans-serif);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted-foreground, #6b7280);
+  }
+  .badge-pass {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 600;
+    background: var(--accent-surface, rgba(16,185,129,0.16));
+    color: var(--success, #10b981);
+  }
+  .mem-bar-row {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    margin-top: 6px;
+  }
+  .mem-item { display: flex; flex-direction: column; gap: 3px; }
+  .mem-head {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11.5px;
+    gap: 8px;
+  }
+  .mem-track {
+    height: 17px;
+    border-radius: 4px;
+    background: var(--secondary, rgba(128,128,128,0.15));
+    overflow: hidden;
+    display: flex;
+  }
+  .mem-seg { height: 100%; }
+  .notes {
+    font-size: 11.5px;
+    color: var(--muted-foreground, #6b7280);
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 600px) {
+    .notes { grid-template-columns: 1fr; }
+  }
+  .note-box {
+    background: var(--card, rgba(128,128,128,0.06));
+    border: 1px solid var(--border, rgba(128,128,128,0.2));
+    border-radius: var(--radius, 8px);
+    padding: 10px 12px;
+  }
+  .note-box strong { color: var(--foreground, #111827); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <p class="subtitle">
+    Live 5-Turn Agentic Coding + Subagent Fork · <strong>Qwen4-35B-A3B-NVFP4</strong> (35B MoE, 3B active, 6-group hybrid: 10 QSA full-attn + 10 QSA indexer + 30 GDN linear + 1 PLE short-conv) · NVIDIA GB10 (121 GiB unified, aarch64) · vLLM 0.35.0 + <code>shardiokv-daemon</code> (async Rayon + delta-only)
+  </p>
+
+  <div class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">5-Turn Trajectory</div>
+      <div class="kpi-val accent-ok">28.36s</div>
+      <div class="kpi-sub">vs 61.96s raw (2.18&times;) &middot; 1.45&times; vs steady-state</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Subagent Fork (T5)</div>
+      <div class="kpi-val accent-ok">1.88&times;</div>
+      <div class="kpi-sub">8.35s &rarr; 4.45s (6,916 tok/s on 30.8K)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">38.4K Session RAM</div>
+      <div class="kpi-val accent-info">461 MB</div>
+      <div class="kpi-sub">4 branch checkpoints vs 2,986 MB naive (6.5&times;)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Agentic Accuracy &amp; Salt</div>
+      <div class="kpi-val accent-primary">5/5 &middot; 0</div>
+      <div class="kpi-sub">100% exact tool/code recall &middot; 0 cross-salt leaks</div>
+    </div>
+  </div>
+
+  <div class="charts-row">
+    <div class="panel">
+      <h3>Per-Turn Latency After GPU Eviction (Lower is Better)</h3>
+      <p class="cap">T1 cold 15.1K &rarr; T2&ndash;T4 growing +7.8K tool deltas &rarr; T5 30.8K subagent fork</p>
+      <div class="legend">
+        <span><i class="dot" style="background:var(--destructive, #ef4444)"></i>Before: Baseline vLLM (Recompute)</span>
+        <span><i class="dot" style="background:var(--chart-4, #f59e0b)"></i>Baseline T3 steady-state ref (~8.4s)*</span>
+        <span><i class="dot" style="background:var(--success, #10b981)"></i>After: Shardio KV TQ3.5 + Async + Delta</span>
+      </div>
+      <svg id="chart-latency" viewBox="0 0 340 205" style="width:100%;height:205px;display:block;"></svg>
+    </div>
+
+    <div class="panel">
+      <h3>Effective Prompt Throughput per Turn (tok/s, Higher is Better)</h3>
+      <p class="cap">Measured end-to-end incl. 96-token decode across 15.1K &ndash; 38.4K context</p>
+      <div class="legend">
+        <span><i class="dot" style="background:var(--destructive, #ef4444)"></i>Before: Baseline vLLM 0.35.0</span>
+        <span><i class="dot" style="background:var(--success, #10b981)"></i>After: Shardio KV TurboQuant35</span>
+      </div>
+      <svg id="chart-tput" viewBox="0 0 340 205" style="width:100%;height:205px;display:block;"></svg>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h3>38.4K Qwen4-35B-A3B External Memory Anatomy (35 Chunks, 6-Group Hybrid Architecture)</h3>
+    <p class="cap">QSA full-attention compressed (~3.84&times; incl. chunk-0 verbatim; 4.19&times; non-sink); QSA indexer + GDN + PLE stored 100% lossless</p>
+    <div class="mem-bar-row">
+      <div class="mem-item">
+        <div class="mem-head">
+          <span><strong>Naive All-Block Hybrid Offload</strong> (35 attn + 35 indexer + 35 GDN/PLE)</span>
+          <span style="font-family:var(--font-mono,monospace)">2,986 MB &middot; ~11 sessions / 32 GiB</span>
+        </div>
+        <div class="mem-track">
+          <div class="mem-seg" style="width:24.9%;background:var(--chart-4, #f59e0b)" title="Raw QSA Attention KV: 744 MB"></div>
+          <div class="mem-seg" style="width:0.8%;background:var(--chart-2, #60a5fa)" title="QSA Indexer: 23 MB"></div>
+          <div class="mem-seg" style="width:74.3%;background:var(--destructive, #ef4444);opacity:0.75" title="35 redundant GDN/PLE checkpoints: 2,219 MB"></div>
+        </div>
+      </div>
+      <div class="mem-item">
+        <div class="mem-head">
+          <span><strong>Uncompressed Passthrough (4 Turn Checkpoints)</strong> (35 raw attn + 35 idx + 4 GDN/PLE)</span>
+          <span style="font-family:var(--font-mono,monospace)">1,021 MB &middot; ~32 sessions / 32 GiB</span>
+        </div>
+        <div class="mem-track">
+          <div class="mem-seg" style="width:24.9%;background:var(--chart-2, #60a5fa)" title="Raw QSA Attention KV: 744 MB"></div>
+          <div class="mem-seg" style="width:0.8%;background:var(--chart-3, #06b6d4)" title="Lossless QSA Indexer: 23 MB"></div>
+          <div class="mem-seg" style="width:8.5%;background:var(--chart-1, #818cf8)" title="4 Lossless GDN+PLE Branch Checkpoints: 254 MB"></div>
+        </div>
+      </div>
+      <div class="mem-item">
+        <div class="mem-head">
+          <span><strong>After: Shardio KV TQ3.5 (4 Branch Checkpoints, Instant Subagent Fork)</strong></span>
+          <span style="font-family:var(--font-mono,monospace);color:var(--success,#10b981);font-weight:700">461 MB (6.47&times; vs naive / 2.21&times; vs raw) &middot; ~71 sessions</span>
+        </div>
+        <div class="mem-track">
+          <div class="mem-seg" style="width:6.2%;background:var(--success, #10b981)" title="Compressed QSA Attention KV: ~184 MB"></div>
+          <div class="mem-seg" style="width:0.8%;background:var(--chart-3, #06b6d4)" title="Lossless QSA Indexer: 23 MB"></div>
+          <div class="mem-seg" style="width:8.5%;background:var(--chart-1, #818cf8)" title="4 Lossless GDN+PLE Branch Checkpoints: 254 MB"></div>
+        </div>
+      </div>
+      <div class="mem-item">
+        <div class="mem-head">
+          <span><strong>Shardio KV TQ3.5 (Single Active Tip Only, Pruned Prior Checkpoints)</strong></span>
+          <span style="font-family:var(--font-mono,monospace);color:var(--info,#3b82f6);font-weight:700">~271 MB (11.0&times; vs naive) &middot; ~121 sessions / 32 GiB</span>
+        </div>
+        <div class="mem-track">
+          <div class="mem-seg" style="width:6.2%;background:var(--success, #10b981)" title="Compressed QSA Attention KV: ~184 MB"></div>
+          <div class="mem-seg" style="width:0.8%;background:var(--chart-3, #06b6d4)" title="Lossless QSA Indexer: 23 MB"></div>
+          <div class="mem-seg" style="width:2.1%;background:var(--chart-1, #818cf8)" title="1 Lossless GDN+PLE Tip Checkpoint: 63 MB"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h3>Measured 5-Turn Agentic Trajectory &mdash; Qwen4-35B-A3B-NVFP4 on NVIDIA GB10</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Agentic Turn</th>
+            <th>Tokens</th>
+            <th>Before (Base)</th>
+            <th>After (TQ3.5)</th>
+            <th>Speedup</th>
+            <th>After tok/s</th>
+            <th>Ext Hits</th>
+            <th>Cum RAM (Stored / Raw)</th>
+            <th>Recall</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>T1: Repo Ingest &amp; Bug Triage (Cold)</td>
+            <td>15,119</td>
+            <td>7.260s</td>
+            <td><strong>6.744s</strong></td>
+            <td class="accent-ok"><strong>1.08&times;</strong></td>
+            <td>2,242</td>
+            <td>0 (save)</td>
+            <td>150.9 / 348.3 MB (2.31&times;)</td>
+            <td><span class="badge-pass">PASS</span></td>
+          </tr>
+          <tr>
+            <td>T2: Tool Result Appended (+7.9K)</td>
+            <td>22,992</td>
+            <td>6.973s</td>
+            <td><strong>5.522s</strong></td>
+            <td class="accent-ok"><strong>1.26&times;</strong></td>
+            <td>4,164</td>
+            <td>291</td>
+            <td>258.0 / 587.1 MB (2.28&times;)</td>
+            <td><span class="badge-pass">PASS</span></td>
+          </tr>
+          <tr>
+            <td>T3: Test Failure Log (+7.7K)*</td>
+            <td>30,697</td>
+            <td>29.183s*</td>
+            <td><strong>4.749s</strong></td>
+            <td class="accent-ok"><strong>6.15&times; (1.76&times;*)</strong></td>
+            <td>6,463</td>
+            <td>451</td>
+            <td>359.6 / 804.0 MB (2.24&times;)</td>
+            <td><span class="badge-pass">PASS</span></td>
+          </tr>
+          <tr>
+            <td>T4: Soak Sign-Off (+7.7K)</td>
+            <td>38,376</td>
+            <td>10.193s</td>
+            <td><strong>6.892s</strong></td>
+            <td class="accent-ok"><strong>1.48&times;</strong></td>
+            <td>5,568</td>
+            <td>591</td>
+            <td>461.3 / 1,020.8 MB (2.21&times;)</td>
+            <td><span class="badge-pass">PASS</span></td>
+          </tr>
+          <tr>
+            <td>T5: Subagent Reviewer Fork (Shared T3)</td>
+            <td>30,795</td>
+            <td>8.354s</td>
+            <td><strong>4.453s</strong></td>
+            <td class="accent-ok"><strong>1.88&times;</strong></td>
+            <td><strong>6,916</strong></td>
+            <td>591</td>
+            <td>461.3 / 1,020.8 MB (2.21&times;)</td>
+            <td><span class="badge-pass">PASS</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="notes">
+    <div class="note-box">
+      <strong>*Honest T3 note &amp; cold-turn zero penalty:</strong> Baseline T3 hit a one-time Triton/QSA kernel compilation spike crossing 30K tokens (<code>29.18s</code> vs steady-state <code>~8.35s</code> seen on Baseline T5 at 30.8K). Against steady-state baseline, Shardio KV is still <strong>1.76&times; faster on T3</strong>, <strong>1.88&times; faster on T5</strong>, and <strong>1.57&times; faster across Turns 2&ndash;5</strong> &mdash; with <strong>zero cold-turn penalty on T1</strong> (<code>6.74s</code> vs <code>7.26s</code>) thanks to async background <code>StartSave</code>.
+    </div>
+    <div class="note-box">
+      <strong>Why Qwen4-35B-A3B behaves differently from dense Qwen3.8-27B:</strong> Because Qwen4 is a 3B-active MoE with 30 linear GDN layers and only 10 sparse QSA layers (<code>kvh=2</code>), baseline prefill is already fast (~3.7K tok/s) and each T2&ndash;T4 turn adds a fresh +7.8K delta that must execute on GPU. Shardio KV shines most on <strong>subagent prefix forks (T5: 6,916 tok/s)</strong>, <strong>multi-turn branching</strong>, and <strong>multi-agent density (~71&ndash;121 sessions per 32 GiB RAM)</strong>.
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  const turns = ["T1\n15.1K", "T2\n23.0K", "T3\n30.7K", "T4\n38.4K", "T5 Fork\n30.8K"];
+  const baseL = [7.260, 6.973, 29.183, 10.193, 8.354];
+  const baseSteady = [7.260, 6.973, 8.354, 10.193, 8.354];
+  const tqL   = [6.744, 5.522, 4.749, 6.892, 4.453];
+
+  const baseT = [2082.5, 3297.1, 1051.9, 3765.0, 3686.1];
+  const tqT   = [2241.9, 4163.8, 6463.2, 5568.0, 6916.2];
+
+  const ns = "http://www.w3.org/2000/svg";
+  function el(tag, attrs, text) {
+    const n = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, String(v));
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+
+  // Chart 1: Per-turn Latency (capped display scale 14s with T3 29.2s overflow annotation so T1-T5 differences stay legible!)
+  {
+    const svg = document.getElementById("chart-latency");
+    const padL = 36, padR = 10, padT = 18, padB = 30, W = 340, H = 205;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const maxY = 14;
+    for (let yv = 0; yv <= 14; yv += 3.5) {
+      const y = padT + plotH * (1 - yv / maxY);
+      svg.appendChild(el("line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "var(--border, rgba(128,128,128,0.25))", "stroke-dasharray": yv ? "2,2" : "" }));
+      svg.appendChild(el("text", { x: padL - 5, y: y + 3.5, "text-anchor": "end", fill: "var(--muted-foreground, #6b7280)", "font-size": 9, "font-family": "var(--font-mono, monospace)" }, yv.toFixed(0) + "s"));
+    }
+    const gW = plotW / turns.length;
+    const barW = 16;
+    turns.forEach((lbl, i) => {
+      const gx = padL + i * gW + gW / 2;
+      const parts = lbl.split("\n");
+      svg.appendChild(el("text", { x: gx, y: H - 15, "text-anchor": "middle", fill: "var(--foreground, #111827)", "font-size": 9.5, "font-weight": 600 }, parts[0]));
+      svg.appendChild(el("text", { x: gx, y: H - 4, "text-anchor": "middle", fill: "var(--muted-foreground, #6b7280)", "font-size": 8.5, "font-family": "var(--font-mono, monospace)" }, parts[1]));
+
+      // Baseline bar
+      const bv = Math.min(baseL[i], maxY);
+      const bH = (bv / maxY) * plotH;
+      const bX = gx - barW - 2;
+      const bY = padT + plotH - bH;
+      svg.appendChild(el("rect", { x: bX, y: bY, width: barW, height: bH, rx: 2, fill: "var(--destructive, #ef4444)", opacity: i === 2 ? 0.85 : 1 }));
+      // Steady-state marker on T3
+      if (i === 2) {
+        const sy = padT + plotH * (1 - baseSteady[i] / maxY);
+        svg.appendChild(el("line", { x1: bX - 2, y1: sy, x2: bX + barW + 2, y2: sy, stroke: "var(--chart-4, #f59e0b)", "stroke-width": 2.2 }));
+      }
+      svg.appendChild(el("text", {
+        x: bX + barW / 2, y: bY - 3, "text-anchor": "middle",
+        fill: "var(--muted-foreground, #6b7280)", "font-size": 8.2, "font-family": "var(--font-mono, monospace)"
+      }, i === 2 ? "29.2s*" : baseL[i].toFixed(1) + "s"));
+
+      // Shardio KV TQ3.5 bar
+      const tv = tqL[i];
+      const tH = (tv / maxY) * plotH;
+      const tX = gx + 2;
+      const tY = padT + plotH - tH;
+      svg.appendChild(el("rect", { x: tX, y: tY, width: barW, height: tH, rx: 2, fill: "var(--success, #10b981)" }));
+      svg.appendChild(el("text", {
+        x: tX + barW / 2, y: tY - 3, "text-anchor": "middle",
+        fill: "var(--success, #10b981)", "font-size": 8.5, "font-weight": 700, "font-family": "var(--font-mono, monospace)"
+      }, tv.toFixed(1) + "s"));
+    });
+  }
+
+  // Chart 2: Effective Throughput per Turn
+  {
+    const svg = document.getElementById("chart-tput");
+    const padL = 42, padR = 14, padT = 18, padB = 30, W = 340, H = 205;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const maxY = 8000;
+    for (let yv = 0; yv <= 8000; yv += 2000) {
+      const y = padT + plotH * (1 - yv / maxY);
+      svg.appendChild(el("line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "var(--border, rgba(128,128,128,0.25))", "stroke-dasharray": yv ? "2,2" : "" }));
+      svg.appendChild(el("text", { x: padL - 5, y: y + 3.5, "text-anchor": "end", fill: "var(--muted-foreground, #6b7280)", "font-size": 9, "font-family": "var(--font-mono, monospace)" }, (yv / 1000).toFixed(0) + "K"));
+    }
+    const xs = turns.map((_, i) => padL + (plotW * i) / (turns.length - 1));
+    turns.forEach((lbl, i) => {
+      const parts = lbl.split("\n");
+      svg.appendChild(el("text", { x: xs[i], y: H - 15, "text-anchor": "middle", fill: "var(--foreground, #111827)", "font-size": 9.5, "font-weight": 600 }, parts[0]));
+      svg.appendChild(el("text", { x: xs[i], y: H - 4, "text-anchor": "middle", fill: "var(--muted-foreground, #6b7280)", "font-size": 8.5, "font-family": "var(--font-mono, monospace)" }, parts[1]));
+    });
+    function drawLine(arr, color, dy) {
+      const pts = arr.map((v, i) => [xs[i], padT + plotH * (1 - v / maxY)]);
+      const d = pts.map((p, i) => (i ? "L" : "M") + p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ");
+      svg.appendChild(el("path", { d, fill: "none", stroke: color, "stroke-width": 2.4 }));
+      pts.forEach((p, i) => {
+        svg.appendChild(el("circle", { cx: p[0], cy: p[1], r: 3.3, fill: color }));
+        svg.appendChild(el("text", {
+          x: p[0] + (i === 4 ? -6 : i === 0 ? 6 : 0),
+          y: p[1] + dy,
+          "text-anchor": i === 4 ? "end" : i === 0 ? "start" : "middle",
+          fill: color, "font-size": 8.5, "font-weight": 700, "font-family": "var(--font-mono, monospace)"
+        }, (arr[i] / 1000).toFixed(1) + "K"));
+      });
+    }
+    drawLine(baseT, "var(--destructive, #ef4444)", 13);
+    drawLine(tqT,   "var(--success, #10b981)", -7);
+  }
+})();
+</script>
+</body>
+</html>
