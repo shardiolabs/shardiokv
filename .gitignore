@@ -7,4 +7,5 @@ __pycache__/
 *.safetensors
 *.pt
 *.bin
+*.skvcalib
 bench/m0_codec_bench/cache/
