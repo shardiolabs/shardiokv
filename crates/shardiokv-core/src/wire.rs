@@ -105,8 +105,8 @@ pub enum WireRequest {
         #[serde(default)]
         model_digest: Digest32,
     },
-    /// Phase 2 sparse offload: prune cold blocks via `DC-Box` (`UB U Midpoint`), decode surviving
-    /// compressed blocks into `dst_slot_ids`, and return coalesced token spans.
+    /// Phase 2 sparse offload: prune cold blocks via 2-level `Super-Box (B=64)` + `DC-Box (B=16)`,
+    /// decode surviving compressed blocks in parallel into `dst_slot_ids`, and return coalesced spans.
     SparseQueryBlocks {
         session_id: String,
         layer_id: u16,
@@ -119,6 +119,28 @@ pub enum WireRequest {
         dst_slot_ids: Vec<u32>,
         #[serde(default)]
         cache_salt: Vec<u8>,
+    },
+    /// Phase 2 async double-buffered NVMe prefetch: returns `Ok` immediately while a background
+    /// Rayon worker runs 2-level Super-Box scan + parallel NVMe pread + parallel codec decode
+    /// into `dst_slot_ids` (e.g., buffer B while GPU decodes from buffer A).
+    SparsePrefetchStart {
+        prefetch_id: u64,
+        session_id: String,
+        layer_id: u16,
+        query: Vec<f32>,
+        top_ub: usize,
+        top_mid: usize,
+        expand_lo: i32,
+        expand_hi: i32,
+        pool_id: u32,
+        dst_slot_ids: Vec<u32>,
+        #[serde(default)]
+        cache_salt: Vec<u8>,
+    },
+    /// Waits for a previously issued `SparsePrefetchStart` and returns `SparseQueryResult`.
+    SparsePrefetchWait {
+        prefetch_id: u64,
+        timeout_ms: u32,
     },
     Metrics,
 }

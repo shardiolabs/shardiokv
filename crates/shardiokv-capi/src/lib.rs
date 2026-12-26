@@ -92,6 +92,10 @@ fn parse_channel(kind: u32) -> ChannelKind {
 }
 
 /// Derive a deterministic 32-byte BLAKE3 key scoped by model, engine, prefix bytes, and `cache_salt`.
+///
+/// # Safety
+/// Non-null string pointers must be valid NUL-terminated C strings; `prefix_bytes`/`salt` must be
+/// readable for `prefix_len`/`salt_len` bytes when non-null; `out_key32` must be writable for 32 bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn shardiokv_derive_blob_key(
     model_id: *const c_char,
@@ -145,6 +149,10 @@ pub unsafe extern "C" fn shardiokv_derive_blob_key(
 
 /// Connect to `shardiokv-daemon` over UDS, authenticate with `token_file`, and register a 32 MiB `memfd` pool.
 /// Returns NULL on error.
+///
+/// # Safety
+/// Non-null string arguments must be valid NUL-terminated C strings. The returned handle must be
+/// freed exactly once with [`shardiokv_close`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn shardiokv_connect(
     socket_path: *const c_char,
@@ -242,6 +250,9 @@ pub unsafe extern "C" fn shardiokv_connect(
 }
 
 /// Check whether `key32`'s chunk 0 exists in `shardiokv-daemon`. Returns 1 if present, 0 if missing, -1 on error.
+///
+/// # Safety
+/// `handle` must be a valid pointer returned by [`shardiokv_connect`]; `key32` must point to 32 readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn shardiokv_exists(
     handle: *mut ShardioKvHandle,
@@ -264,6 +275,10 @@ pub unsafe extern "C" fn shardiokv_exists(
 
 /// Save an arbitrary-length slot KV / recurrent state blob under `(key32, salt)` into `shardiokv-daemon`.
 /// Returns 0 on success, -1 on error.
+///
+/// # Safety
+/// `handle` must be a valid handle; `key32` must point to 32 readable bytes; `salt` and `data` must
+/// be readable for `salt_len` and `len` bytes respectively when non-zero.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn shardiokv_save_blob(
     handle: *mut ShardioKvHandle,
@@ -349,6 +364,10 @@ pub unsafe extern "C" fn shardiokv_save_blob(
 
 /// Load a previously saved slot KV / recurrent state blob into `out_buf` (capacity `out_cap`).
 /// Returns exact restored byte length (`>= 0`) on hit, or `-1` on miss / insufficient capacity / error.
+///
+/// # Safety
+/// `handle` must be a valid handle; `key32` must point to 32 readable bytes; `salt` must be readable
+/// for `salt_len` bytes when non-zero; `out_buf` must be writable for `out_cap` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn shardiokv_load_blob(
     handle: *mut ShardioKvHandle,
@@ -481,6 +500,9 @@ pub unsafe extern "C" fn shardiokv_load_blob(
 }
 
 /// Synchronously purge all chunks belonging to `salt`. Returns removed chunk count or -1 on error.
+///
+/// # Safety
+/// `handle` must be a valid handle; `salt` must be readable for `salt_len` bytes when non-zero.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn shardiokv_purge_salt(
     handle: *mut ShardioKvHandle,
@@ -509,6 +531,9 @@ pub unsafe extern "C" fn shardiokv_purge_salt(
 }
 
 /// Unregister the `memfd` pool and free the handle.
+///
+/// # Safety
+/// `handle` must be NULL or a live pointer returned by [`shardiokv_connect`] not previously closed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn shardiokv_close(handle: *mut ShardioKvHandle) {
     if handle.is_null() {

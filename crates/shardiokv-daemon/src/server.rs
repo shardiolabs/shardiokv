@@ -21,7 +21,7 @@ use crate::arena::{ArenaConfig, ArenaError, KvArena};
 use crate::codecs::{decode_with_codec, encode_with_codec};
 use crate::kvtc::{KvtcCalibration, KvtcPerLayerRustCodec};
 use crate::shm::{MappedPool, recv_frame_with_fd, send_frame_with_fd, verify_peer_uid};
-use crate::sparse::SparseSessionStore;
+use crate::sparse::{SparseSessionStore, execute_sparse_decode_plan};
 
 /// Maximum control frame size (16 MiB).
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -56,6 +56,12 @@ struct SaveTracker {
     completed: HashMap<u64, Result<(u64, u64), String>>,
 }
 
+#[derive(Default)]
+struct PrefetchTracker {
+    in_flight_ops: usize,
+    completed: HashMap<u64, WireResponse>,
+}
+
 struct DaemonState {
     arena: KvArena,
     sparse: SparseSessionStore,
@@ -67,12 +73,22 @@ struct SharedDaemon {
     kvtc: Option<KvtcPerLayerRustCodec>,
     state: Mutex<DaemonState>,
     saves: (Mutex<SaveTracker>, Condvar),
+    prefetches: (Mutex<PrefetchTracker>, Condvar),
 }
 
 impl SharedDaemon {
     /// Wait until all in-flight background `StartSave` compression jobs have committed to `arena`.
     fn wait_all_saves(&self) {
         let (lock, cvar) = &self.saves;
+        let mut tr = lock.lock().unwrap();
+        while tr.in_flight_ops > 0 {
+            tr = cvar.wait(tr).unwrap();
+        }
+    }
+
+    /// Wait until all in-flight background `SparsePrefetchStart` jobs finish before pool unregister or purge.
+    fn wait_all_prefetches(&self) {
+        let (lock, cvar) = &self.prefetches;
         let mut tr = lock.lock().unwrap();
         while tr.in_flight_ops > 0 {
             tr = cvar.wait(tr).unwrap();
@@ -142,6 +158,7 @@ impl ShardioKvServer {
                 pools: HashMap::new(),
             }),
             saves: (Mutex::new(SaveTracker::default()), Condvar::new()),
+            prefetches: (Mutex::new(PrefetchTracker::default()), Condvar::new()),
         });
 
         let handle = thread::spawn(move || {
@@ -347,6 +364,7 @@ fn dispatch(
             },
         },
         WireRequest::UnregisterPool { pool_id } => {
+            shared.wait_all_prefetches();
             shared.state.lock().unwrap().pools.remove(&pool_id);
             WireResponse::Ok
         }
@@ -630,10 +648,17 @@ fn dispatch(
         WireRequest::WaitLayer { .. } => WireResponse::Ok,
         WireRequest::Purge { scope } => {
             shared.wait_all_saves();
+            shared.wait_all_prefetches();
             let mut st = shared.state.lock().unwrap();
             let (mut chunks_removed, bytes_freed) = st.arena.purge(&scope);
-            if let shardiokv_core::PurgeScope::Salt(salt) = &scope {
-                chunks_removed += st.sparse.purge_salt(salt);
+            match &scope {
+                shardiokv_core::PurgeScope::Salt(salt) => {
+                    chunks_removed += st.sparse.purge_salt(salt);
+                }
+                shardiokv_core::PurgeScope::All => {
+                    chunks_removed += st.sparse.purge_all();
+                }
+                shardiokv_core::PurgeScope::Model(_) => {}
             }
             WireResponse::Purged {
                 chunks_removed,
@@ -711,58 +736,86 @@ fn dispatch(
             pool_id,
             dst_slot_ids,
             cache_salt,
+        } => run_sparse_query_and_scatter(
+            shared,
+            &session_id,
+            &cache_salt,
+            layer_id,
+            &query,
+            top_ub,
+            top_mid,
+            expand_lo,
+            expand_hi,
+            pool_id,
+            &dst_slot_ids,
+        ),
+        WireRequest::SparsePrefetchStart {
+            prefetch_id,
+            session_id,
+            layer_id,
+            query,
+            top_ub,
+            top_mid,
+            expand_lo,
+            expand_hi,
+            pool_id,
+            dst_slot_ids,
+            cache_salt,
         } => {
-            let mut st = shared.state.lock().unwrap();
-            let default_slot_bytes = shared.cfg.slot_bytes;
-            let max_blocks = dst_slot_ids.len();
-            let qout = match st.sparse.query_blocks(
-                &session_id,
-                &cache_salt,
-                layer_id,
-                &query,
-                top_ub,
-                top_mid,
-                expand_lo,
-                expand_hi,
-                max_blocks,
-                shared.kvtc.as_ref(),
-            ) {
-                Ok(res) => res,
-                Err(e) => {
-                    return WireResponse::Error {
-                        code: "sparse_query_failed".into(),
-                        message: e.to_string(),
-                    };
-                }
-            };
-            let Some(reg) = st.pools.get_mut(&pool_id) else {
-                return WireResponse::Error {
-                    code: "unknown_pool".into(),
-                    message: format!("pool {pool_id} not registered"),
-                };
-            };
-            let slot_bytes = reg.slot_bytes.unwrap_or(default_slot_bytes);
-            let mut bytes_loaded = 0u64;
-            for (i, blk) in qout.decoded_blocks.iter().enumerate() {
-                if let Err(e) = reg.pool.scatter_slots(&[dst_slot_ids[i]], slot_bytes, blk) {
-                    return WireResponse::Error {
-                        code: "scatter_failed".into(),
-                        message: e.to_string(),
-                    };
-                }
-                bytes_loaded += blk.len() as u64;
+            {
+                let (lock, _) = &shared.prefetches;
+                let mut tr = lock.lock().unwrap();
+                tr.in_flight_ops += 1;
             }
-            let prune_ratio = if qout.total_blocks == 0 {
-                0.0
-            } else {
-                1.0 - (qout.selected_blocks.len() as f32 / qout.total_blocks as f32)
-            };
-            WireResponse::SparseQueryResult {
-                total_blocks: qout.total_blocks,
-                selected_blocks: qout.selected_blocks,
-                token_spans: qout.token_spans,
-                prune_ratio,
-                bytes_loaded,
+            let sh = Arc::clone(shared);
+            rayon::spawn(move || {
+                let resp = run_sparse_query_and_scatter(
+                    &sh,
+                    &session_id,
+                    &cache_salt,
+                    layer_id,
+                    &query,
+                    top_ub,
+                    top_mid,
+                    expand_lo,
+                    expand_hi,
+                    pool_id,
+                    &dst_slot_ids,
+                );
+                let (lock, cvar) = &sh.prefetches;
+                let mut tr = lock.lock().unwrap();
+                tr.completed.insert(prefetch_id, resp);
+                tr.in_flight_ops = tr.in_flight_ops.saturating_sub(1);
+                cvar.notify_all();
+            });
+            WireResponse::Ok
+        }
+        WireRequest::SparsePrefetchWait {
+            prefetch_id,
+            timeout_ms,
+        } => {
+            let (lock, cvar) = &shared.prefetches;
+            let mut tr = lock.lock().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+            loop {
+                if let Some(resp) = tr.completed.remove(&prefetch_id) {
+                    return resp;
+                }
+                if tr.in_flight_ops == 0 {
+                    return WireResponse::Error {
+                        code: "unknown_prefetch".into(),
+                        message: format!("prefetch_id {prefetch_id} not found"),
+                    };
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return WireResponse::Error {
+                        code: "prefetch_timeout".into(),
+                        message: format!("prefetch_id {prefetch_id} timed out after {timeout_ms}ms"),
+                    };
+                }
+                let (guard, _) = cvar.wait_timeout(tr, deadline - now).unwrap();
+                tr = guard;
             }
         }
         WireRequest::Metrics => {
@@ -770,6 +823,96 @@ fn dispatch(
             let st = shared.state.lock().unwrap();
             WireResponse::Metrics(st.arena.metrics())
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_sparse_query_and_scatter(
+    shared: &Arc<SharedDaemon>,
+    session_id: &str,
+    cache_salt: &[u8],
+    layer_id: u16,
+    query: &[f32],
+    top_ub: usize,
+    top_mid: usize,
+    expand_lo: i32,
+    expand_hi: i32,
+    pool_id: u32,
+    dst_slot_ids: &[u32],
+) -> WireResponse {
+    // 1. Hold state mutex only for the microseconds-scale 2-level Super-Box + DC-Box scan.
+    let plan = {
+        let st = shared.state.lock().unwrap();
+        if !st.pools.contains_key(&pool_id) {
+            return WireResponse::Error {
+                code: "unknown_pool".into(),
+                message: format!("pool {pool_id} not registered"),
+            };
+        }
+        match st.sparse.plan_query(
+            session_id,
+            cache_salt,
+            layer_id,
+            query,
+            top_ub,
+            top_mid,
+            expand_lo,
+            expand_hi,
+            dst_slot_ids.len(),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                return WireResponse::Error {
+                    code: "sparse_query_failed".into(),
+                    message: e.to_string(),
+                };
+            }
+        }
+    };
+
+    // 2. Lock-free parallel NVMe pread (POSIX_FADV_DONTNEED) + Rayon codec decode.
+    let qout = match execute_sparse_decode_plan(plan, shared.kvtc.as_ref()) {
+        Ok(q) => q,
+        Err(e) => {
+            return WireResponse::Error {
+                code: "sparse_query_failed".into(),
+                message: e.to_string(),
+            };
+        }
+    };
+
+    // 3. Re-lock briefly to scatter decoded blocks into the caller's memfd slots.
+    let mut st = shared.state.lock().unwrap();
+    let Some(reg) = st.pools.get_mut(&pool_id) else {
+        return WireResponse::Error {
+            code: "unknown_pool".into(),
+            message: format!("pool {pool_id} not registered"),
+        };
+    };
+    let slot_bytes = reg.slot_bytes.unwrap_or(shared.cfg.slot_bytes);
+    let mut bytes_loaded = 0u64;
+    for (raw, &slot) in qout.decoded_blocks.iter().zip(dst_slot_ids.iter()) {
+        if let Err(e) = reg.pool.scatter_slots(&[slot], slot_bytes, raw) {
+            return WireResponse::Error {
+                code: "scatter_failed".into(),
+                message: e.to_string(),
+            };
+        }
+        bytes_loaded += raw.len() as u64;
+    }
+
+    let prune_ratio = if qout.total_blocks == 0 {
+        0.0
+    } else {
+        1.0 - (qout.selected_blocks.len() as f32 / qout.total_blocks as f32)
+    };
+
+    WireResponse::SparseQueryResult {
+        total_blocks: qout.total_blocks,
+        selected_blocks: qout.selected_blocks,
+        token_spans: qout.token_spans,
+        bytes_loaded,
+        prune_ratio,
     }
 }
 

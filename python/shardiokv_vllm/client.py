@@ -267,6 +267,50 @@ class ShardioKvClient:
             }
         )
 
+    def sparse_prefetch_start(
+        self,
+        *,
+        session_id: str,
+        layer_id: int,
+        query: Sequence[float],
+        top_ub: int,
+        top_mid: int,
+        expand_lo: int,
+        expand_hi: int,
+        pool_id: int,
+        dst_slot_ids: Sequence[int],
+        cache_salt: bytes = b"",
+    ) -> int:
+        """Fire-and-forget async 2-level Super-Box scan + parallel NVMe decode into `dst_slot_ids`."""
+        prefetch_id = self._next_op_id()
+        self._rpc(
+            {
+                "op": "sparse_prefetch_start",
+                "prefetch_id": prefetch_id,
+                "session_id": session_id,
+                "layer_id": int(layer_id),
+                "query": [float(x) for x in query],
+                "top_ub": int(top_ub),
+                "top_mid": int(top_mid),
+                "expand_lo": int(expand_lo),
+                "expand_hi": int(expand_hi),
+                "pool_id": int(pool_id),
+                "dst_slot_ids": [int(s) for s in dst_slot_ids],
+                "cache_salt": list(cache_salt),
+            }
+        )
+        return prefetch_id
+
+    def sparse_prefetch_wait(self, prefetch_id: int, timeout_ms: int = 30000) -> Dict[str, Any]:
+        """Collects a previously launched async sparse prefetch."""
+        return self._rpc(
+            {
+                "op": "sparse_prefetch_wait",
+                "prefetch_id": int(prefetch_id),
+                "timeout_ms": int(timeout_ms),
+            }
+        )
+
     def metrics(self) -> Dict[str, Any]:
         return self._rpc({"op": "metrics"})
 

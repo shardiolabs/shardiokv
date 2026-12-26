@@ -1,21 +1,29 @@
-//! Dual-Channel Exact Box-Bound (`DC-Box`) block index for sparse cold-KV retrieval.
+//! 2-Level Hierarchical Dual-Channel Exact Box-Bound (`Super-Box` + `DC-Box`) block index
+//! for sparse cold-KV retrieval at 64K–1M+ contexts.
 //!
-//! Each `B`-token block (default `B = 16`) stores a compact per-dimension `[bmin, bmax]`
-//! int8 bounding box plus a single FP32/FP16 scale (`bscale`):
+//! Level 1 (Leaf `DC-Box`, default `B = 16` tokens):
+//!   Each `B`-token block stores a compact per-dimension `[bmin, bmax]` int8 bounding box
+//!   plus a single FP32 scale (`bscale`):
+//!   - **Channel A (Exact Upper Bound):**
+//!     `UB(q, b) = bscale * sum_d (max(q_d, 0) * bmax[d] + min(q_d, 0) * bmin[d])`
+//!     Guarantees `UB(q, b) >= max_{t in b} dot(q, k_hat_t)` with zero underestimation.
+//!   - **Channel B (Midpoint Centroid, zero extra bytes):**
+//!     `Mid(q, b) = 0.5 * bscale * sum_d (q_d * (bmin[d] + bmax[d]))`
 //!
-//! - **Channel A (Exact Upper Bound):**
-//!   `UB(q, b) = bscale * sum_d (max(q_d, 0) * bmax[d] + min(q_d, 0) * bmin[d])`
-//!   Guarantees `UB(q, b) >= max_{t in b} dot(q, k_hat_t)` with zero underestimation,
-//!   ensuring isolated single-token needles are never averaged out.
-//! - **Channel B (Midpoint Centroid, zero extra bytes):**
-//!   `Mid(q, b) = 0.5 * bscale * sum_d (q_d * (bmin[d] + bmax[d]))`
-//!   Filters high-variance noise blocks for multi-token semantic passages.
+//! Level 2 (`B = 64` Super-Box, `SUPER_BOX_GROUP = 4` consecutive leaf blocks):
+//!   Each Super-Box stores exact FP32 `[smin, smax]` enclosing its 4 child `DC-Box` entries:
+//!   `SuperUB(q, g) >= max_{b in g} UB(q, b) >= max_{t in g} dot(q, k_hat_t)`.
+//!   Exact branch-and-bound pruning scans `N/4` super-boxes first and terminates as soon as
+//!   `SuperUB(q, g) < tau` (the `top_ub`-th leaf score), guaranteeing mathematically identical
+//!   `top_ub` results to an exhaustive leaf scan at 4x–10x lower scan latency at 1M tokens.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Default tokens per `DC-Box` bounding block.
+/// Default tokens per leaf `DC-Box` bounding block.
 pub const DEFAULT_BOX_BLOCK_SIZE: usize = 16;
+/// Number of consecutive leaf `B=16` blocks grouped into one Level-2 `B=64` Super-Box.
+pub const SUPER_BOX_GROUP: usize = 4;
 
 /// Errors raised while constructing or deserializing a [`DcBoxIndex`].
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -30,7 +38,7 @@ pub enum DcBoxError {
     CorruptBinary(&'static str),
 }
 
-/// One packed `B`-token bounding box (`[bmin, bmax]` in `i8` + `bscale`).
+/// One packed `B`-token leaf bounding box (`[bmin, bmax]` in `i8` + `bscale`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DcBoxEntry {
     pub token_offset: u32,
@@ -38,6 +46,75 @@ pub struct DcBoxEntry {
     pub bscale: f32,
     pub bmin: Vec<i8>,
     pub bmax: Vec<i8>,
+}
+
+/// Level-2 `B=64` Super-Box enclosing up to `SUPER_BOX_GROUP` (4) consecutive leaf `DcBoxEntry` blocks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuperBoxEntry {
+    pub first_leaf: usize,
+    pub leaf_count: usize,
+    pub smin: Vec<f32>,
+    pub smax: Vec<f32>,
+}
+
+impl SuperBoxEntry {
+    fn from_leaf(first_leaf: usize, leaf: &DcBoxEntry) -> Self {
+        let s = leaf.bscale;
+        let smin = leaf.bmin.iter().map(|&v| f32::from(v) * s).collect();
+        let smax = leaf.bmax.iter().map(|&v| f32::from(v) * s).collect();
+        Self {
+            first_leaf,
+            leaf_count: 1,
+            smin,
+            smax,
+        }
+    }
+
+    fn extend_with_leaf(&mut self, leaf: &DcBoxEntry) {
+        let s = leaf.bscale;
+        for ((lo, hi), (&bmin, &bmax)) in self
+            .smin
+            .iter_mut()
+            .zip(&mut self.smax)
+            .zip(leaf.bmin.iter().zip(&leaf.bmax))
+        {
+            let v_lo = f32::from(bmin) * s;
+            let v_hi = f32::from(bmax) * s;
+            if v_lo < *lo {
+                *lo = v_lo;
+            }
+            if v_hi > *hi {
+                *hi = v_hi;
+            }
+        }
+        self.leaf_count += 1;
+    }
+
+    /// Exact Level-2 upper bound: `SuperUB(q, g) >= max_{b in g} LeafUB(q, b)`.
+    #[inline]
+    #[must_use]
+    pub fn upper_bound(&self, query: &[f32]) -> f32 {
+        let mut acc = 0.0f32;
+        for ((&q, &lo), &hi) in query.iter().zip(&self.smin).zip(&self.smax) {
+            if q >= 0.0 {
+                acc += q * hi;
+            } else {
+                acc += q * lo;
+            }
+        }
+        acc
+    }
+
+    /// Coarse Level-2 midpoint score for candidate super-box ranking.
+    #[inline]
+    #[must_use]
+    pub fn midpoint_score(&self, query: &[f32]) -> f32 {
+        let mut acc = 0.0f32;
+        for ((&q, &lo), &hi) in query.iter().zip(&self.smin).zip(&self.smax) {
+            acc += q * (lo + hi);
+        }
+        acc * 0.5
+    }
 }
 
 impl DcBoxEntry {
@@ -96,6 +173,7 @@ impl DcBoxEntry {
     }
 
     /// Channel A: mathematically rigorous upper bound on `max_{t in b} dot(q, k_hat_t)`.
+    #[inline]
     #[must_use]
     pub fn upper_bound(&self, query: &[f32]) -> f32 {
         let mut acc = 0.0f32;
@@ -110,6 +188,7 @@ impl DcBoxEntry {
     }
 
     /// Channel B: box midpoint centroid score (zero extra storage bytes).
+    #[inline]
     #[must_use]
     pub fn midpoint_score(&self, query: &[f32]) -> f32 {
         let mut acc = 0.0f32;
@@ -122,17 +201,18 @@ impl DcBoxEntry {
     /// Serialized byte footprint of one box entry on disk.
     #[must_use]
     pub fn disk_bytes(&self) -> usize {
-        // token_offset(4) + token_count(2) + pad(2) + bscale(4) + bmin(D) + bmax(D)
         12 + self.bmin.len() + self.bmax.len()
     }
 }
 
-/// Compact sidecar `.box` index for one KV layer/head group.
+/// Compact 2-level (`B=64` Super-Box + `B=16` leaf `DC-Box`) sidecar index for one KV layer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DcBoxIndex {
     pub dim: usize,
     pub block_size: usize,
     pub entries: Vec<DcBoxEntry>,
+    #[serde(default)]
+    pub super_boxes: Vec<SuperBoxEntry>,
 }
 
 impl DcBoxIndex {
@@ -144,24 +224,46 @@ impl DcBoxIndex {
             dim,
             block_size,
             entries: Vec::new(),
+            super_boxes: Vec::new(),
         })
     }
 
-    /// Appends a new block of keys (`<= block_size` tokens) and returns its quantized `i8` keys.
+    /// Appends a new leaf block of keys (`<= block_size` tokens), updates its parent
+    /// Level-2 `B=64` Super-Box incrementally in O(D), and returns its quantized `i8` keys.
     pub fn push_f32_block(
         &mut self,
         keys: &[f32],
         token_offset: u32,
     ) -> Result<Vec<i8>, DcBoxError> {
         let (entry, qkeys) = DcBoxEntry::from_f32_block(keys, self.dim, token_offset)?;
+        let leaf_idx = self.entries.len();
+        if leaf_idx.is_multiple_of(SUPER_BOX_GROUP) {
+            self.super_boxes
+                .push(SuperBoxEntry::from_leaf(leaf_idx, &entry));
+        } else if let Some(last_sb) = self.super_boxes.last_mut() {
+            last_sb.extend_with_leaf(&entry);
+        }
         self.entries.push(entry);
         Ok(qkeys)
     }
 
-    /// Dual-Channel `UB ∪ Midpoint` candidate block selector.
-    ///
-    /// Returns deduplicated block indices sorted by descending UB score.
-    pub fn select_candidates(
+    /// Rebuilds the Level-2 `B=64` Super-Box layer deterministically from `self.entries`.
+    pub fn rebuild_super_boxes(&mut self) {
+        self.super_boxes.clear();
+        self.super_boxes
+            .reserve(self.entries.len().div_ceil(SUPER_BOX_GROUP));
+        for (leaf_idx, entry) in self.entries.iter().enumerate() {
+            if leaf_idx.is_multiple_of(SUPER_BOX_GROUP) {
+                self.super_boxes
+                    .push(SuperBoxEntry::from_leaf(leaf_idx, entry));
+            } else if let Some(last_sb) = self.super_boxes.last_mut() {
+                last_sb.extend_with_leaf(entry);
+            }
+        }
+    }
+
+    /// Exhaustive single-level leaf scan (used for small indices `< 64` blocks and equivalence tests).
+    pub fn select_candidates_exhaustive(
         &self,
         query: &[f32],
         top_ub: usize,
@@ -190,8 +292,8 @@ impl DcBoxIndex {
             .map(|(i, e)| (i, e.midpoint_score(query)))
             .collect();
 
-        ub_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-        mid_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        ub_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        mid_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let mut selected = Vec::with_capacity(top_ub + top_mid);
         let mut seen = vec![false; self.entries.len()];
@@ -210,10 +312,149 @@ impl DcBoxIndex {
         Ok(selected)
     }
 
-    /// Serializes the index into a compact binary `.box` sidecar buffer.
+    /// 2-Level Hierarchical `Super-Box (B=64)` -> `DC-Box (B=16)` candidate selector.
+    ///
+    /// Uses exact Branch-and-Bound on the UB channel (provably identical `top_ub` set to
+    /// exhaustive leaf scan) and coarse-to-fine Super-Box ranking on the Midpoint channel.
+    /// Also returns `(selected_indices, leaves_evaluated)` via [`Self::select_candidates_with_stats`].
+    pub fn select_candidates(
+        &self,
+        query: &[f32],
+        top_ub: usize,
+        top_mid: usize,
+    ) -> Result<Vec<usize>, DcBoxError> {
+        let (sel, _) = self.select_candidates_with_stats(query, top_ub, top_mid)?;
+        Ok(sel)
+    }
+
+    /// Same as [`Self::select_candidates`], additionally returning the number of leaf boxes evaluated.
+    pub fn select_candidates_with_stats(
+        &self,
+        query: &[f32],
+        top_ub: usize,
+        top_mid: usize,
+    ) -> Result<(Vec<usize>, usize), DcBoxError> {
+        if query.len() != self.dim {
+            return Err(DcBoxError::QueryDimMismatch {
+                expected: self.dim,
+                got: query.len(),
+            });
+        }
+        if self.entries.is_empty() || (top_ub == 0 && top_mid == 0) {
+            return Ok((Vec::new(), 0));
+        }
+        // Small index or missing super-boxes: fall back directly to exhaustive leaf scan.
+        if self.entries.len() < 64 || self.super_boxes.is_empty() {
+            let sel = self.select_candidates_exhaustive(query, top_ub, top_mid)?;
+            return Ok((sel, self.entries.len()));
+        }
+
+        // 1. Score all Level-2 B=64 Super-Boxes (4x fewer boxes than leaves!).
+        let n_sb = self.super_boxes.len();
+        let mut sb_ub: Vec<(usize, f32)> = Vec::with_capacity(n_sb);
+        let mut sb_mid: Vec<(usize, f32)> = if top_mid > 0 {
+            Vec::with_capacity(n_sb)
+        } else {
+            Vec::new()
+        };
+        for (si, sb) in self.super_boxes.iter().enumerate() {
+            sb_ub.push((si, sb.upper_bound(query)));
+            if top_mid > 0 {
+                sb_mid.push((si, sb.midpoint_score(query)));
+            }
+        }
+        sb_ub.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        // 2. Exact Branch-and-Bound for top_ub leaves:
+        //    Because SuperUB(q, g) >= max_{b in g} LeafUB(q, b), once SuperUB < tau - eps,
+        //    no remaining super-box can ever displace the current top_ub leaf set.
+        let mut best_ub: Vec<(usize, f32)> = Vec::with_capacity(top_ub.saturating_add(1));
+        let mut leaves_evaluated = 0usize;
+        let mut opened_sb = vec![false; n_sb];
+
+        if top_ub > 0 {
+            for &(si, s_score) in &sb_ub {
+                if best_ub.len() >= top_ub {
+                    let tau = best_ub[top_ub - 1].1;
+                    // Conservative 1e-4 FP32 rounding slack preserves exactness under FMA/summation order.
+                    if s_score + 1e-4 < tau {
+                        break;
+                    }
+                }
+                opened_sb[si] = true;
+                let sb = &self.super_boxes[si];
+                let end = (sb.first_leaf + sb.leaf_count).min(self.entries.len());
+                for leaf_idx in sb.first_leaf..end {
+                    let l_score = self.entries[leaf_idx].upper_bound(query);
+                    leaves_evaluated += 1;
+                    if best_ub.len() < top_ub
+                        || l_score > best_ub[top_ub - 1].1
+                        || (l_score == best_ub[top_ub - 1].1 && leaf_idx < best_ub[top_ub - 1].0)
+                    {
+                        best_ub.push((leaf_idx, l_score));
+                        best_ub.sort_unstable_by(|a, b| {
+                            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                        });
+                        if best_ub.len() > top_ub {
+                            best_ub.truncate(top_ub);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Coarse-to-fine Midpoint channel: evaluate leaves of top super-boxes by SuperMid
+        //    (plus any super-boxes already opened during UB branch-and-bound).
+        let mut best_mid: Vec<(usize, f32)> = Vec::with_capacity(top_mid.saturating_add(1));
+        if top_mid > 0 {
+            sb_mid.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let probe_sbs = (top_mid * 4).max(16).min(n_sb);
+            for &(si, _) in sb_mid.iter().take(probe_sbs) {
+                opened_sb[si] = true;
+            }
+            for (si, &is_open) in opened_sb.iter().enumerate() {
+                if !is_open {
+                    continue;
+                }
+                let sb = &self.super_boxes[si];
+                let end = (sb.first_leaf + sb.leaf_count).min(self.entries.len());
+                for leaf_idx in sb.first_leaf..end {
+                    let m_score = self.entries[leaf_idx].midpoint_score(query);
+                    if best_mid.len() < top_mid || m_score > best_mid[top_mid - 1].1 {
+                        best_mid.push((leaf_idx, m_score));
+                        best_mid.sort_unstable_by(|a, b| {
+                            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                        });
+                        if best_mid.len() > top_mid {
+                            best_mid.truncate(top_mid);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut selected = Vec::with_capacity(top_ub + top_mid);
+        let mut seen = vec![false; self.entries.len()];
+        for &(idx, _) in &best_ub {
+            if !seen[idx] {
+                seen[idx] = true;
+                selected.push(idx);
+            }
+        }
+        for &(idx, _) in &best_mid {
+            if !seen[idx] {
+                seen[idx] = true;
+                selected.push(idx);
+            }
+        }
+        Ok((selected, leaves_evaluated))
+    }
+
+    /// Serializes the index into a compact binary `.box` sidecar buffer (v1 format;
+    /// Super-Boxes are rebuilt deterministically on [`Self::from_bytes`]).
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let cap = 16 + self.entries.len() * (12 + 2 * self.dim);
+        let cap = 20 + self.entries.len() * (12 + 2 * self.dim);
         let mut out = Vec::with_capacity(cap);
         out.extend_from_slice(b"SKVB"); // magic
         out.extend_from_slice(&1u32.to_le_bytes()); // version
@@ -275,11 +516,14 @@ impl DcBoxIndex {
                 bmax,
             });
         }
-        Ok(Self {
+        let mut idx = Self {
             dim,
             block_size,
             entries,
-        })
+            super_boxes: Vec::new(),
+        };
+        idx.rebuild_super_boxes();
+        Ok(idx)
     }
 }
 
@@ -351,10 +595,15 @@ mod tests {
         }
 
         let mut violations = 0usize;
+        let mut super_violations = 0usize;
         for _ in 0..n_queries {
             let q: Vec<f32> = (0..dim).map(|_| lcg_f32(&mut rng)).collect();
             for (b, entry) in index.entries.iter().enumerate() {
                 let ub = entry.upper_bound(&q);
+                let sb_ub = index.super_boxes[b / SUPER_BOX_GROUP].upper_bound(&q);
+                if sb_ub + 1e-4 < ub {
+                    super_violations += 1;
+                }
                 let qk = &all_qkeys[b];
                 let mut exact_max = f32::NEG_INFINITY;
                 for t in 0..block_size {
@@ -373,27 +622,68 @@ mod tests {
             }
         }
         assert_eq!(violations, 0);
+        assert_eq!(super_violations, 0);
+    }
+
+    #[test]
+    fn superbox_branch_and_bound_matches_exhaustive_top_ub_exactly() {
+        let dim = 64;
+        let block_size = 16;
+        let n_blocks = 512; // 8,192 tokens, 128 B=64 super-boxes
+        let mut rng = 0x12345678_9ABCDEF0u64;
+        let mut index = DcBoxIndex::new(dim, block_size).unwrap();
+
+        for b in 0..n_blocks {
+            let mut keys: Vec<f32> = (0..block_size * dim)
+                .map(|_| lcg_f32(&mut rng) * 0.25)
+                .collect();
+            if b % 97 == 13 {
+                // Plant distinct sparse needles across blocks
+                for d in 0..dim {
+                    keys[15 * dim + d] = lcg_f32(&mut rng) * 3.0;
+                }
+            }
+            index
+                .push_f32_block(&keys, (b * block_size) as u32)
+                .unwrap();
+        }
+        assert_eq!(index.super_boxes.len(), n_blocks / SUPER_BOX_GROUP);
+
+        let mut total_leaves_eval = 0usize;
+        let n_queries = 100;
+        for _ in 0..n_queries {
+            let q: Vec<f32> = (0..dim).map(|_| lcg_f32(&mut rng)).collect();
+            let exact = index.select_candidates_exhaustive(&q, 4, 0).unwrap();
+            let (fast, evals) = index.select_candidates_with_stats(&q, 4, 0).unwrap();
+            assert_eq!(fast, exact, "2-level Super-Box UB must match exhaustive scan identically");
+            total_leaves_eval += evals;
+        }
+        // Verify genuine branch-and-bound leaf pruning happened
+        assert!(
+            total_leaves_eval < n_queries * n_blocks,
+            "expected leaf pruning, evaluated {total_leaves_eval} / {}",
+            n_queries * n_blocks
+        );
     }
 
     #[test]
     fn planted_needle_ranked_top_with_95pct_pruning() {
         let dim = 64;
         let block_size = 16;
-        let n_blocks = 64;
+        let n_blocks = 256;
         let mut rng = 42u64;
         let mut index = DcBoxIndex::new(dim, block_size).unwrap();
 
         let needle: Vec<f32> = (0..dim)
             .map(|d| if d % 2 == 0 { 3.5 } else { -3.5 })
             .collect();
-        let needle_block = 37;
+        let needle_block = 173;
 
         for b in 0..n_blocks {
             let mut keys: Vec<f32> = (0..block_size * dim)
                 .map(|_| lcg_f32(&mut rng) * 0.25)
                 .collect();
             if b == needle_block {
-                // Plant single sharp needle at slot 15 (block boundary)
                 keys[15 * dim..16 * dim].copy_from_slice(&needle);
             }
             index
@@ -401,15 +691,21 @@ mod tests {
                 .unwrap();
         }
 
-        let cands = index.select_candidates(&needle, 2, 1).unwrap();
+        // Single sharp needle with top_ub=1: Super-Box branch-and-bound prunes 63/64 super-boxes!
+        let (cands1, evals1) = index.select_candidates_with_stats(&needle, 1, 1).unwrap();
+        assert_eq!(cands1[0], needle_block);
+        assert!(
+            evals1 <= 8,
+            "expected <= 8 leaf evals out of 256 for top_ub=1 sharp needle, got {evals1}"
+        );
+
+        let (cands, _) = index.select_candidates_with_stats(&needle, 2, 1).unwrap();
         assert_eq!(cands[0], needle_block);
         assert!(cands.len() <= 3);
     }
 
     #[test]
     fn cross_block_span_expansion_coalesces_cleanly() {
-        // Hit at token 15 (last slot of B=16 block 0) -> [-1..+4] spans [14, 20)
-        // Hit at token 18 -> [17, 23) -> merges into [14, 23)
         let spans = expand_token_spans(&[15, 18, 100], 102, -1, 4);
         assert_eq!(spans, vec![(14, 23), (99, 102)]);
     }

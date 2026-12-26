@@ -104,8 +104,15 @@ class ShardioSparseOffloadClient:
             preferred_codec=preferred_codec,
         )
         self._pool_id = 201
-        self._pool = MemfdPool(self.max_staging_blocks, self.slot_bytes, name="shardiokv_sparse_slab")
+        # Allocate 2x `max_staging_blocks` so double-buffered async prefetch can ping-pong
+        # Buffer A (`[0 .. max_staging_blocks)`) and Buffer B (`[max_staging_blocks .. 2*max_staging_blocks)`)
+        # without ever overwriting the slots the GPU is currently consuming.
+        self._pool = MemfdPool(
+            self.max_staging_blocks * 2, self.slot_bytes, name="shardiokv_sparse_slab"
+        )
         self.client.register_memfd_pool(self._pool_id, self._pool)
+        self._prefetch_buf_parity = 0
+        self._pending_prefetches: Dict[int, List[int]] = {}
 
     def append_cold_blocks(
         self,
@@ -256,6 +263,96 @@ class ShardioSparseOffloadClient:
             vllm_scratch_kv[:, idx] = loaded.permute(1, 0, 3, 2, 4).contiguous()
         elif vllm_scratch_kv.ndim == 4:
             # [n_sel, 2, H, N, D] -> [n_sel, H, N, 2*D]
+            n_s, _, h, n, d = loaded.shape
+            vllm_scratch_kv[idx] = loaded.permute(0, 2, 3, 1, 4).reshape(n_s, h, n, 2 * d).contiguous()
+        else:
+            raise ValueError(f"Unsupported vLLM scratch KV shape: {tuple(vllm_scratch_kv.shape)}")
+        return resp
+
+    def start_prefetch(
+        self,
+        *,
+        session_id: str,
+        layer_id: int,
+        query: torch.Tensor,
+        top_ub: int = 4,
+        top_mid: int = 2,
+        expand_lo: int = -1,
+        expand_hi: int = 4,
+        max_blocks: int = 16,
+        cache_salt: bytes = b"",
+    ) -> int:
+        """Launches a non-blocking double-buffered NVMe prefetch into the next ping-pong memfd half.
+
+        Call at decode step `t` (while the GPU runs attention on the active working set) and collect
+        at step `t + k` via `wait_prefetch_blocks` or `wait_prefetch_into_vllm_scratch` to hide the
+        NVMe refresh stall behind GPU compute.
+        """
+        n_slots = min(int(max_blocks), self.max_staging_blocks)
+        base = 0 if self._prefetch_buf_parity == 0 else self.max_staging_blocks
+        self._prefetch_buf_parity ^= 1
+        dst_slots = [base + i for i in range(n_slots)]
+        q_flat = query.detach().cpu().float().reshape(-1).tolist()
+        pid = self.client.sparse_prefetch_start(
+            session_id=session_id,
+            layer_id=layer_id,
+            query=q_flat,
+            top_ub=top_ub,
+            top_mid=top_mid,
+            expand_lo=expand_lo,
+            expand_hi=expand_hi,
+            pool_id=self._pool_id,
+            dst_slot_ids=dst_slots,
+            cache_salt=cache_salt,
+        )
+        self._pending_prefetches[pid] = dst_slots
+        return pid
+
+    def wait_prefetch_blocks(
+        self,
+        prefetch_id: int,
+        *,
+        timeout_ms: int = 30000,
+        device: Optional[torch.device] = None,
+    ) -> Tuple[Dict[str, Any], torch.Tensor]:
+        """Collects a double-buffered async prefetch and returns `(resp, tensor)`."""
+        dst_slots = self._pending_prefetches.pop(int(prefetch_id))
+        resp = self.client.sparse_prefetch_wait(int(prefetch_id), timeout_ms=timeout_ms)
+        n_sel = len(resp["selected_blocks"])
+        if n_sel == 0:
+            empty = torch.empty(
+                (0, 2, self.n_kv_heads, self.tokens_per_block, self.head_dim),
+                dtype=torch.bfloat16,
+                device=device or torch.device("cpu"),
+            )
+            return resp, empty
+        raw_cat = b"".join(self._pool.read_slot(dst_slots[i]) for i in range(n_sel))
+        tensor = torch.frombuffer(bytearray(raw_cat), dtype=torch.bfloat16).reshape(
+            n_sel, 2, self.n_kv_heads, self.tokens_per_block, self.head_dim
+        )
+        if device is not None:
+            tensor = tensor.to(device, non_blocking=True)
+        return resp, tensor
+
+    def wait_prefetch_into_vllm_scratch(
+        self,
+        prefetch_id: int,
+        *,
+        vllm_scratch_kv: torch.Tensor,
+        dst_block_ids: Sequence[int],
+        timeout_ms: int = 30000,
+    ) -> Dict[str, Any]:
+        """Collects a double-buffered async prefetch and scatters it straight into GPU scratch slots."""
+        resp, loaded = self.wait_prefetch_blocks(
+            prefetch_id, timeout_ms=timeout_ms, device=vllm_scratch_kv.device
+        )
+        n_sel = int(loaded.shape[0])
+        if n_sel == 0:
+            return resp
+        idx = torch.tensor(list(dst_block_ids[:n_sel]), dtype=torch.long, device=vllm_scratch_kv.device)
+        if vllm_scratch_kv.ndim == 5 and vllm_scratch_kv.shape[0] == 2:
+            vllm_scratch_kv[:, idx] = loaded.permute(1, 0, 3, 2, 4).contiguous()
+        elif vllm_scratch_kv.ndim == 4:
             n_s, _, h, n, d = loaded.shape
             vllm_scratch_kv[idx] = loaded.permute(0, 2, 3, 1, 4).reshape(n_s, h, n, 2 * d).contiguous()
         else:

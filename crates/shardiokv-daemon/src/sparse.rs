@@ -1,5 +1,6 @@
-//! Phase 2 Sparse Cold-KV Store: `DC-Box` (`B=16` `[bmin, bmax, bscale]` + midpoint)
-//! paired with compressed L1/L2 NVMe block storage and strict `cache_salt` isolation.
+//! Phase 2 Sparse Cold-KV Store: 2-level `Super-Box (B=64)` + `DC-Box (B=16)` paired with
+//! compressed L1/L2 NVMe block storage, Rayon-parallel NVMe decode, O(log N) span mapping,
+//! and strict `cache_salt` isolation.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -8,6 +9,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 
+use rayon::prelude::*;
 use shardiokv_core::{
     ChannelKind, CodecError, CodecId, DcBoxIndex, EncodedChunk, expand_token_spans,
 };
@@ -37,6 +39,26 @@ struct SparseLayerState {
     total_tokens: u32,
 }
 
+/// Self-contained decode job that executes lock-free on Rayon worker threads (parallel NVMe
+/// `pread` + `POSIX_FADV_DONTNEED` + parallel `TurboQuant35` / `KVTC` decode).
+pub struct SparseDecodeJob {
+    token_offset: u32,
+    codec: CodecId,
+    raw_bytes: usize,
+    payload: Option<Vec<u8>>,
+    disk_path: Option<PathBuf>,
+}
+
+/// Planned sparse query returned under `&self` before lock-free parallel NVMe decode.
+pub struct SparseQueryPlan {
+    pub total_blocks: u32,
+    pub selected_blocks: Vec<u32>,
+    pub token_spans: Vec<(u32, u32)>,
+    pub jobs: Vec<SparseDecodeJob>,
+    pub head_dim: usize,
+    pub n_kv_heads: usize,
+}
+
 /// Result returned by [`SparseSessionStore::query_blocks`].
 pub struct SparseQueryOutput {
     pub total_blocks: u32,
@@ -45,7 +67,59 @@ pub struct SparseQueryOutput {
     pub decoded_blocks: Vec<Vec<u8>>,
 }
 
-/// Manages `DC-Box`-indexed compressed cold KV blocks per `(session_id, cache_salt, layer_id)`.
+/// Executes planned NVMe reads + codec decodes in parallel across Rayon worker threads
+/// without holding any daemon lock.
+pub fn execute_sparse_decode_plan(
+    plan: SparseQueryPlan,
+    kvtc: Option<&KvtcPerLayerRustCodec>,
+) -> Result<SparseQueryOutput, CodecError> {
+    let head_dim = plan.head_dim;
+    let n_kv_heads = plan.n_kv_heads;
+    let decoded_blocks: Result<Vec<Vec<u8>>, CodecError> = plan
+        .jobs
+        .into_par_iter()
+        .map(|job| {
+            let payload = if let Some(buf) = job.payload {
+                buf
+            } else if let Some(path) = &job.disk_path {
+                let mut f = OpenOptions::new()
+                    .read(true)
+                    .open(path)
+                    .map_err(|e| CodecError::Backend(e.to_string()))?;
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut f, &mut bytes)
+                    .map_err(|e| CodecError::Backend(e.to_string()))?;
+                fadvise_dontneed(f.as_raw_fd());
+                bytes
+            } else {
+                return Err(CodecError::Backend("missing sparse block storage".into()));
+            };
+
+            let enc = EncodedChunk {
+                codec: job.codec,
+                channel: ChannelKind::AttentionKv,
+                raw_bytes: job.raw_bytes,
+                payload,
+            };
+            if job.codec == CodecId::KvtcPerLayer {
+                let k = kvtc.ok_or_else(|| CodecError::Backend("missing KVTC calib".into()))?;
+                k.decode_layer(&enc, Some(job.token_offset))
+            } else {
+                decode_with_codec(&enc, head_dim, n_kv_heads)
+            }
+        })
+        .collect();
+
+    Ok(SparseQueryOutput {
+        total_blocks: plan.total_blocks,
+        selected_blocks: plan.selected_blocks,
+        token_spans: plan.token_spans,
+        decoded_blocks: decoded_blocks?,
+    })
+}
+
+/// Manages 2-level `Super-Box` + `DC-Box` indexed compressed cold KV blocks per
+/// `(session_id, cache_salt, layer_id)`.
 pub struct SparseSessionStore {
     dim: usize,
     n_kv_heads: usize,
@@ -66,8 +140,8 @@ impl SparseSessionStore {
     }
 
     /// Appends one or more cold KV blocks (`[2, H, T_blk, D]` BF16 each), indexes Keys via
-    /// exact `DC-Box`, compresses the full K+V block with the active codec, and spills to
-    /// `0600` L2 NVMe (`POSIX_FADV_DONTNEED`) when `l2_dir` is enabled.
+    /// 2-level `Super-Box` + `DC-Box`, compresses full K+V blocks in parallel via Rayon, and
+    /// spills to `0600` L2 NVMe (`POSIX_FADV_DONTNEED`) when `l2_dir` is enabled.
     #[allow(clippy::too_many_arguments)]
     pub fn append_blocks(
         &mut self,
@@ -88,6 +162,38 @@ impl SparseSessionStore {
         };
         let t_blk = usize::from(tokens_per_block.max(1));
         let dim = self.dim;
+        let head_dim = self.head_dim;
+        let n_kv_heads = self.n_kv_heads;
+
+        // Parallelize Key extraction + codec compression across all blocks in the batch!
+        let prepared: Result<Vec<(u32, Vec<f32>, EncodedChunk)>, CodecError> = blocks_raw
+            .par_iter()
+            .enumerate()
+            .map(|(bi, raw)| {
+                let tok_off = base_token_offset + (bi as u32) * u32::from(tokens_per_block);
+                let keys_f32 = extract_keys_f32(raw, n_kv_heads, t_blk, head_dim)?;
+                let encoded = if codec_id == CodecId::KvtcPerLayer {
+                    let k = kvtc.ok_or_else(|| CodecError::Backend("missing KVTC calib".into()))?;
+                    k.encode_layer(
+                        ChannelKind::AttentionKv,
+                        usize::from(layer_id),
+                        tok_off,
+                        raw,
+                    )?
+                } else {
+                    encode_with_codec(
+                        codec_id,
+                        ChannelKind::AttentionKv,
+                        raw,
+                        head_dim,
+                        n_kv_heads,
+                    )?
+                };
+                Ok((tok_off, keys_f32, encoded))
+            })
+            .collect();
+        let prepared = prepared?;
+
         let state = self.layers.entry(skey).or_insert_with(|| SparseLayerState {
             index: DcBoxIndex::new(dim, t_blk).expect("non-zero dim/block"),
             blocks: Vec::new(),
@@ -98,32 +204,11 @@ impl SparseSessionStore {
         let mut total_comp = 0u64;
         let mut indexed = 0u32;
 
-        for (bi, raw) in blocks_raw.iter().enumerate() {
-            let tok_off = base_token_offset + (bi as u32) * u32::from(tokens_per_block);
-            // Extract Key vectors [t_blk, H*D] f32 from the K-half of `[2, H, t_blk, D]` BF16
-            let keys_f32 = extract_keys_f32(raw, self.n_kv_heads, t_blk, self.head_dim)?;
+        for (tok_off, keys_f32, encoded) in prepared {
             state
                 .index
                 .push_f32_block(&keys_f32, tok_off)
                 .map_err(|e| CodecError::Backend(e.to_string()))?;
-
-            let encoded = if codec_id == CodecId::KvtcPerLayer {
-                let k = kvtc.ok_or_else(|| CodecError::Backend("missing KVTC calib".into()))?;
-                k.encode_layer(
-                    ChannelKind::AttentionKv,
-                    usize::from(layer_id),
-                    tok_off,
-                    raw,
-                )?
-            } else {
-                encode_with_codec(
-                    codec_id,
-                    ChannelKind::AttentionKv,
-                    raw,
-                    self.head_dim,
-                    self.n_kv_heads,
-                )?
-            };
 
             total_raw += encoded.raw_bytes as u64;
             total_comp += encoded.payload.len() as u64;
@@ -166,8 +251,105 @@ impl SparseSessionStore {
         Ok((indexed, total_raw, total_comp))
     }
 
-    /// Queries the `DC-Box` index (`UB U Midpoint`), expands cross-block spans `[expand_lo, expand_hi]`,
-    /// decodes ONLY surviving compressed blocks from L1/L2 NVMe, and returns decoded blocks.
+    /// Runs the 2-level `Super-Box (B=64)` + `DC-Box (B=16)` scan + O(log N) cross-block span
+    /// expansion and returns a lock-free [`SparseQueryPlan`] ready for parallel NVMe decode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_query(
+        &self,
+        session_id: &str,
+        cache_salt: &[u8],
+        layer_id: u16,
+        query: &[f32],
+        top_ub: usize,
+        top_mid: usize,
+        expand_lo: i32,
+        expand_hi: i32,
+        max_blocks: usize,
+    ) -> Result<SparseQueryPlan, CodecError> {
+        let salt_hash = *blake3::hash(cache_salt).as_bytes();
+        let skey = SparseLayerKey {
+            session_id: session_id.to_string(),
+            salt_hash,
+            layer_id,
+        };
+        let Some(state) = self.layers.get(&skey) else {
+            return Ok(SparseQueryPlan {
+                total_blocks: 0,
+                selected_blocks: Vec::new(),
+                token_spans: Vec::new(),
+                jobs: Vec::new(),
+                head_dim: self.head_dim,
+                n_kv_heads: self.n_kv_heads,
+            });
+        };
+
+        let total_blocks = state.blocks.len() as u32;
+        let cands = state
+            .index
+            .select_candidates(query, top_ub, top_mid)
+            .map_err(|e| CodecError::Backend(e.to_string()))?;
+
+        let mut hit_tokens = Vec::with_capacity(cands.len() * 2);
+        for &bidx in &cands {
+            let blk = &state.blocks[bidx];
+            hit_tokens.push(blk.token_offset);
+            hit_tokens.push(blk.token_offset + u32::from(blk.token_count).saturating_sub(1));
+        }
+        let spans = expand_token_spans(&hit_tokens, state.total_tokens, expand_lo, expand_hi);
+
+        let mut selected = Vec::with_capacity(max_blocks.min(cands.len() * 2 + 4));
+        let mut seen = std::collections::HashSet::with_capacity(max_blocks.min(64));
+        for &bidx in &cands {
+            if selected.len() >= max_blocks {
+                break;
+            }
+            if seen.insert(bidx) {
+                selected.push(bidx as u32);
+            }
+        }
+        // O(log N) binary-search span-to-block mapping (scales cleanly to 65,536+ blocks at 1M tokens!)
+        for &(lo, hi) in &spans {
+            if selected.len() >= max_blocks {
+                break;
+            }
+            let start_idx = state
+                .blocks
+                .partition_point(|b| b.token_offset + u32::from(b.token_count) <= lo);
+            for (bidx, blk) in state.blocks.iter().enumerate().skip(start_idx) {
+                if selected.len() >= max_blocks || blk.token_offset >= hi {
+                    break;
+                }
+                if seen.insert(bidx) {
+                    selected.push(bidx as u32);
+                }
+            }
+        }
+
+        let jobs = selected
+            .iter()
+            .map(|&bidx| {
+                let blk = &state.blocks[bidx as usize];
+                SparseDecodeJob {
+                    token_offset: blk.token_offset,
+                    codec: blk.codec,
+                    raw_bytes: blk.raw_bytes,
+                    payload: blk.payload.clone(),
+                    disk_path: blk.disk_path.clone(),
+                }
+            })
+            .collect();
+
+        Ok(SparseQueryPlan {
+            total_blocks,
+            selected_blocks: selected,
+            token_spans: spans,
+            jobs,
+            head_dim: self.head_dim,
+            n_kv_heads: self.n_kv_heads,
+        })
+    }
+
+    /// Synchronous query helper (uses 2-level Super-Box plan + parallel Rayon decode).
     #[allow(clippy::too_many_arguments)]
     pub fn query_blocks(
         &self,
@@ -182,100 +364,11 @@ impl SparseSessionStore {
         max_blocks: usize,
         kvtc: Option<&KvtcPerLayerRustCodec>,
     ) -> Result<SparseQueryOutput, CodecError> {
-        let salt_hash = *blake3::hash(cache_salt).as_bytes();
-        let skey = SparseLayerKey {
-            session_id: session_id.to_string(),
-            salt_hash,
-            layer_id,
-        };
-        let Some(state) = self.layers.get(&skey) else {
-            return Ok(SparseQueryOutput {
-                total_blocks: 0,
-                selected_blocks: Vec::new(),
-                token_spans: Vec::new(),
-                decoded_blocks: Vec::new(),
-            });
-        };
-
-        let total_blocks = state.blocks.len() as u32;
-        let cands = state
-            .index
-            .select_candidates(query, top_ub, top_mid)
-            .map_err(|e| CodecError::Backend(e.to_string()))?;
-
-        // Build representative token hits at block boundaries so cross-block spans include neighbor blocks
-        let mut hit_tokens = Vec::with_capacity(cands.len() * 2);
-        for &bidx in &cands {
-            let blk = &state.blocks[bidx];
-            hit_tokens.push(blk.token_offset);
-            hit_tokens.push(blk.token_offset + u32::from(blk.token_count).saturating_sub(1));
-        }
-        let spans = expand_token_spans(&hit_tokens, state.total_tokens, expand_lo, expand_hi);
-
-        // Expand candidate block set with any block intersecting coalesced spans, capped by max_blocks
-        let mut selected = Vec::new();
-        let mut seen = vec![false; state.blocks.len()];
-        for &bidx in &cands {
-            if selected.len() >= max_blocks {
-                break;
-            }
-            if !seen[bidx] {
-                seen[bidx] = true;
-                selected.push(bidx as u32);
-            }
-        }
-        for &(lo, hi) in &spans {
-            for (bidx, blk) in state.blocks.iter().enumerate() {
-                if selected.len() >= max_blocks {
-                    break;
-                }
-                let b_lo = blk.token_offset;
-                let b_hi = b_lo + u32::from(blk.token_count);
-                if b_lo < hi && b_hi > lo && !seen[bidx] {
-                    seen[bidx] = true;
-                    selected.push(bidx as u32);
-                }
-            }
-        }
-
-        let mut decoded_blocks = Vec::with_capacity(selected.len());
-        for &bidx in &selected {
-            let blk = &state.blocks[bidx as usize];
-            let payload = if let Some(buf) = &blk.payload {
-                buf.clone()
-            } else if let Some(path) = &blk.disk_path {
-                let f = OpenOptions::new()
-                    .read(true)
-                    .open(path)
-                    .map_err(|e| CodecError::Backend(e.to_string()))?;
-                let bytes = fs::read(path).map_err(|e| CodecError::Backend(e.to_string()))?;
-                fadvise_dontneed(f.as_raw_fd());
-                bytes
-            } else {
-                return Err(CodecError::Backend("missing sparse block storage".into()));
-            };
-
-            let enc = EncodedChunk {
-                codec: blk.codec,
-                channel: ChannelKind::AttentionKv,
-                raw_bytes: blk.raw_bytes,
-                payload,
-            };
-            let decoded = if blk.codec == CodecId::KvtcPerLayer {
-                let k = kvtc.ok_or_else(|| CodecError::Backend("missing KVTC calib".into()))?;
-                k.decode_layer(&enc, Some(blk.token_offset))?
-            } else {
-                decode_with_codec(&enc, self.head_dim, self.n_kv_heads)?
-            };
-            decoded_blocks.push(decoded);
-        }
-
-        Ok(SparseQueryOutput {
-            total_blocks,
-            selected_blocks: selected,
-            token_spans: spans,
-            decoded_blocks,
-        })
+        let plan = self.plan_query(
+            session_id, cache_salt, layer_id, query, top_ub, top_mid, expand_lo, expand_hi,
+            max_blocks,
+        )?;
+        execute_sparse_decode_plan(plan, kvtc)
     }
 
     pub fn purge_salt(&mut self, cache_salt: &[u8]) -> u64 {
@@ -299,6 +392,19 @@ impl SparseSessionStore {
         }
         removed
     }
+
+    pub fn purge_all(&mut self) -> u64 {
+        let mut removed = 0u64;
+        for (_, st) in self.layers.drain() {
+            for blk in st.blocks {
+                if let Some(p) = blk.disk_path {
+                    let _ = fs::remove_file(p);
+                }
+                removed += 1;
+            }
+        }
+        removed
+    }
 }
 
 fn extract_keys_f32(
@@ -316,7 +422,6 @@ fn extract_keys_f32(
         )));
     }
     let mut out = vec![0.0f32; t_blk * d_cat];
-    // Input is [2, H, T, D] BF16 -> take K half (first half) and transpose to [T, H*D] f32
     for h in 0..n_kv_heads {
         for t in 0..t_blk {
             for d in 0..head_dim {
