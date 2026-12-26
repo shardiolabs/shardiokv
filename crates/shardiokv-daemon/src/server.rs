@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rayon::prelude::*;
 use shardiokv_core::{
     CodecId, PROTOCOL_VERSION, PoolKind, RetentionMode, WireRequest, WireResponse,
 };
@@ -338,9 +339,9 @@ fn dispatch(
             let head_dim = conn_head_dim;
             let n_kv_heads = conn_n_kv_heads;
             let default_slot_bytes = st.cfg.slot_bytes;
-            let mut total_raw = 0u64;
-            let mut total_comp = 0u64;
 
+            // 1. Gather raw payloads from registered memfd pools.
+            let mut gathered = Vec::with_capacity(transfers.len());
             for tr in transfers {
                 let raw = match st.pools.get(&tr.pool_id) {
                     Some(reg) => {
@@ -362,47 +363,65 @@ fn dispatch(
                         };
                     }
                 };
+                gathered.push((tr, raw));
+            }
 
-                let t0 = Instant::now();
-                let encoded = if codec_id == CodecId::KvtcPerLayer
-                    && tr.channel == shardiokv_core::ChannelKind::AttentionKv
-                {
-                    let Some(kvtc) = st.kvtc.as_ref() else {
-                        return WireResponse::Error {
-                            code: "missing_calib".into(),
-                            message: "KVTC codec requested without loaded .skvcalib".into(),
-                        };
-                    };
-                    match kvtc.encode_layer(
-                        tr.channel,
-                        usize::from(tr.layer_group_id),
-                        tr.rope_offset,
-                        &raw,
-                    ) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            return WireResponse::Error {
-                                code: "encode_failed".into(),
-                                message: e.to_string(),
-                            };
-                        }
-                    }
-                } else {
-                    match encode_with_codec(codec_id, tr.channel, &raw, head_dim, n_kv_heads) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            return WireResponse::Error {
-                                code: "encode_failed".into(),
-                                message: e.to_string(),
-                            };
-                        }
-                    }
+            if codec_id == CodecId::KvtcPerLayer
+                && gathered
+                    .iter()
+                    .any(|(tr, _)| tr.channel == shardiokv_core::ChannelKind::AttentionKv)
+                && st.kvtc.is_none()
+            {
+                return WireResponse::Error {
+                    code: "missing_calib".into(),
+                    message: "KVTC codec requested without loaded .skvcalib".into(),
                 };
-                let elapsed_us = t0.elapsed().as_micros() as u64;
+            }
+
+            // 2. Encode all chunks in parallel across CPU cores (or cuBLAS for KVTC).
+            let kvtc_ref = st.kvtc.as_ref();
+            let encoded_res: Result<Vec<_>, String> = gathered
+                .into_par_iter()
+                .map(|(tr, raw)| {
+                    let t0 = Instant::now();
+                    let encoded = if codec_id == CodecId::KvtcPerLayer
+                        && tr.channel == shardiokv_core::ChannelKind::AttentionKv
+                    {
+                        kvtc_ref
+                            .expect("checked above")
+                            .encode_layer(
+                                tr.channel,
+                                usize::from(tr.layer_group_id),
+                                tr.rope_offset,
+                                &raw,
+                            )
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        encode_with_codec(codec_id, tr.channel, &raw, head_dim, n_kv_heads)
+                            .map_err(|e| e.to_string())?
+                    };
+                    let elapsed_us = t0.elapsed().as_micros() as u64;
+                    Ok((tr, encoded, elapsed_us))
+                })
+                .collect();
+
+            let encoded_items = match encoded_res {
+                Ok(v) => v,
+                Err(msg) => {
+                    return WireResponse::Error {
+                        code: "encode_failed".into(),
+                        message: msg,
+                    };
+                }
+            };
+
+            // 3. Insert compressed chunks into the arena.
+            let mut total_raw = 0u64;
+            let mut total_comp = 0u64;
+            for (tr, encoded, elapsed_us) in encoded_items {
                 st.arena.record_encode_us(elapsed_us);
                 total_raw += encoded.raw_bytes as u64;
                 total_comp += encoded.payload.len() as u64;
-
                 if let Err(e) = st
                     .arena
                     .insert(tr.key, &tr.cache_salt, tr.model_digest, encoded)
@@ -430,6 +449,8 @@ fn dispatch(
             let n_kv_heads = conn_n_kv_heads;
             let default_slot_bytes = st.cfg.slot_bytes;
 
+            // 1. Fetch all compressed chunks from the arena.
+            let mut fetched = Vec::with_capacity(transfers.len());
             for tr in transfers {
                 let encoded = match st.arena.get(&tr.key) {
                     Ok(Some(c)) => c,
@@ -446,37 +467,48 @@ fn dispatch(
                         };
                     }
                 };
-                let t0 = Instant::now();
-                let decoded = if encoded.codec == CodecId::KvtcPerLayer {
-                    let Some(kvtc) = st.kvtc.as_ref() else {
-                        return WireResponse::Error {
-                            code: "missing_calib".into(),
-                            message: "KVTC chunk cannot decode without loaded .skvcalib".into(),
-                        };
+                if encoded.codec == CodecId::KvtcPerLayer && st.kvtc.is_none() {
+                    return WireResponse::Error {
+                        code: "missing_calib".into(),
+                        message: "KVTC chunk cannot decode without loaded .skvcalib".into(),
                     };
-                    match kvtc.decode_layer(&encoded, Some(tr.rope_offset)) {
-                        Ok(d) => d,
-                        Err(e) => {
-                            return WireResponse::Error {
-                                code: "decode_failed".into(),
-                                message: e.to_string(),
-                            };
-                        }
-                    }
-                } else {
-                    match decode_with_codec(&encoded, head_dim, n_kv_heads) {
-                        Ok(d) => d,
-                        Err(e) => {
-                            return WireResponse::Error {
-                                code: "decode_failed".into(),
-                                message: e.to_string(),
-                            };
-                        }
-                    }
-                };
-                let elapsed_us = t0.elapsed().as_micros() as u64;
-                st.arena.record_decode_us(elapsed_us);
+                }
+                fetched.push((tr, encoded));
+            }
 
+            // 2. Decode all chunks in parallel across CPU cores (or cuBLAS for KVTC).
+            let kvtc_ref = st.kvtc.as_ref();
+            let decoded_res: Result<Vec<_>, String> = fetched
+                .into_par_iter()
+                .map(|(tr, encoded)| {
+                    let t0 = Instant::now();
+                    let decoded = if encoded.codec == CodecId::KvtcPerLayer {
+                        kvtc_ref
+                            .expect("checked above")
+                            .decode_layer(&encoded, Some(tr.rope_offset))
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        decode_with_codec(&encoded, head_dim, n_kv_heads)
+                            .map_err(|e| e.to_string())?
+                    };
+                    let elapsed_us = t0.elapsed().as_micros() as u64;
+                    Ok((tr, decoded, elapsed_us))
+                })
+                .collect();
+
+            let decoded_items = match decoded_res {
+                Ok(v) => v,
+                Err(msg) => {
+                    return WireResponse::Error {
+                        code: "decode_failed".into(),
+                        message: msg,
+                    };
+                }
+            };
+
+            // 3. Scatter decoded chunks back into registered memfd pools.
+            for (tr, decoded, elapsed_us) in decoded_items {
+                st.arena.record_decode_us(elapsed_us);
                 let Some(reg) = st.pools.get_mut(&tr.pool_id) else {
                     return WireResponse::Error {
                         code: "unknown_pool".into(),
