@@ -159,6 +159,7 @@ class ShardioKvClient:
                 "kind": "memfd",
                 "byte_len": int(pool.byte_len),
                 "ipc_handle": [],
+                "slot_bytes": int(pool.slot_bytes),
             },
             fd=pool.fd,
         )

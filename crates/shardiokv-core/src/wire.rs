@@ -60,6 +60,9 @@ pub enum WireRequest {
         byte_len: u64,
         /// For `CudaIpc`, the 64-byte raw `cudaIpcMemHandle_t`. Empty for `Memfd` (passed via `SCM_RIGHTS`).
         ipc_handle: Vec<u8>,
+        /// Optional per-pool slot stride in bytes; defaults to daemon `--slot-bytes` when omitted.
+        #[serde(default)]
+        slot_bytes: Option<u32>,
     },
     /// Must be invoked before engine sleep (`torch-memory-saver`) so IPC handles are released cleanly.
     UnregisterPool {

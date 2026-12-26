@@ -41,12 +41,17 @@ pub struct DaemonConfig {
     pub kvtc_calib_path: Option<PathBuf>,
 }
 
+struct RegisteredPool {
+    pool: MappedPool,
+    slot_bytes: Option<usize>,
+}
+
 struct DaemonState {
     cfg: DaemonConfig,
     arena: KvArena,
     kvtc: Option<KvtcPerLayerRustCodec>,
     sparse: SparseSessionStore,
-    pools: HashMap<u32, MappedPool>,
+    pools: HashMap<u32, RegisteredPool>,
     last_save_stats: HashMap<u64, (u64, u64)>,
 }
 
@@ -172,6 +177,10 @@ fn handle_connection(stream: UnixStream, state: Arc<Mutex<DaemonState>>) -> io::
     verify_peer_uid(&stream)?;
     stream.set_nonblocking(false)?;
     let mut authenticated = false;
+    let (mut conn_head_dim, mut conn_n_kv_heads) = {
+        let st = state.lock().unwrap();
+        (st.cfg.head_dim, st.cfg.n_kv_heads)
+    };
 
     while let Some((frame, attached_fd)) = recv_frame_with_fd(&stream, MAX_FRAME_BYTES)? {
         let req: WireRequest = match serde_json::from_slice(&frame) {
@@ -193,6 +202,7 @@ fn handle_connection(stream: UnixStream, state: Arc<Mutex<DaemonState>>) -> io::
                 WireRequest::Hello {
                     protocol_version,
                     launch_token_hex,
+                    layout,
                     preferred_codec,
                     ..
                 } => {
@@ -223,6 +233,12 @@ fn handle_connection(stream: UnixStream, state: Arc<Mutex<DaemonState>>) -> io::
                         return Ok(());
                     }
                     authenticated = true;
+                    if layout.head_dim > 0 {
+                        conn_head_dim = usize::from(layout.head_dim);
+                    }
+                    if layout.n_kv_heads > 0 {
+                        conn_n_kv_heads = usize::from(layout.n_kv_heads);
+                    }
                     let active_codec = match preferred_codec {
                         CodecId::Passthrough | CodecId::TurboQuant35 => preferred_codec,
                         CodecId::KvtcPerLayer if st.kvtc.is_some() => CodecId::KvtcPerLayer,
@@ -252,7 +268,7 @@ fn handle_connection(stream: UnixStream, state: Arc<Mutex<DaemonState>>) -> io::
             continue;
         }
 
-        let resp = dispatch(req, attached_fd, &state);
+        let resp = dispatch(req, attached_fd, &state, conn_head_dim, conn_n_kv_heads);
         send_resp(&stream, &resp)?;
     }
 
@@ -263,6 +279,8 @@ fn dispatch(
     req: WireRequest,
     attached_fd: Option<std::os::unix::io::OwnedFd>,
     state: &Arc<Mutex<DaemonState>>,
+    conn_head_dim: usize,
+    conn_n_kv_heads: usize,
 ) -> WireResponse {
     match req {
         WireRequest::Hello { .. } => WireResponse::Error {
@@ -273,6 +291,7 @@ fn dispatch(
             pool_id,
             kind,
             byte_len,
+            slot_bytes,
             ..
         } => match kind {
             PoolKind::Memfd => {
@@ -284,7 +303,13 @@ fn dispatch(
                 };
                 match MappedPool::from_fd(fd, byte_len as usize) {
                     Ok(pool) => {
-                        state.lock().unwrap().pools.insert(pool_id, pool);
+                        state.lock().unwrap().pools.insert(
+                            pool_id,
+                            RegisteredPool {
+                                pool,
+                                slot_bytes: slot_bytes.filter(|&s| s > 0).map(|s| s as usize),
+                            },
+                        );
                         WireResponse::Ok
                     }
                     Err(e) => WireResponse::Error {
@@ -310,23 +335,26 @@ fn dispatch(
         WireRequest::StartSave { op_id, transfers } => {
             let mut st = state.lock().unwrap();
             let codec_id = st.cfg.codec;
-            let head_dim = st.cfg.head_dim;
-            let n_kv_heads = st.cfg.n_kv_heads;
-            let slot_bytes = st.cfg.slot_bytes;
+            let head_dim = conn_head_dim;
+            let n_kv_heads = conn_n_kv_heads;
+            let default_slot_bytes = st.cfg.slot_bytes;
             let mut total_raw = 0u64;
             let mut total_comp = 0u64;
 
             for tr in transfers {
                 let raw = match st.pools.get(&tr.pool_id) {
-                    Some(pool) => match pool.gather_slots(&tr.slot_ids, slot_bytes) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            return WireResponse::Error {
-                                code: "gather_failed".into(),
-                                message: e.to_string(),
-                            };
+                    Some(reg) => {
+                        let slot_bytes = reg.slot_bytes.unwrap_or(default_slot_bytes);
+                        match reg.pool.gather_slots(&tr.slot_ids, slot_bytes) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                return WireResponse::Error {
+                                    code: "gather_failed".into(),
+                                    message: e.to_string(),
+                                };
+                            }
                         }
-                    },
+                    }
                     None => {
                         return WireResponse::Error {
                             code: "unknown_pool".into(),
@@ -398,9 +426,9 @@ fn dispatch(
         }
         WireRequest::StartLoad { transfers, .. } => {
             let mut st = state.lock().unwrap();
-            let head_dim = st.cfg.head_dim;
-            let n_kv_heads = st.cfg.n_kv_heads;
-            let slot_bytes = st.cfg.slot_bytes;
+            let head_dim = conn_head_dim;
+            let n_kv_heads = conn_n_kv_heads;
+            let default_slot_bytes = st.cfg.slot_bytes;
 
             for tr in transfers {
                 let encoded = match st.arena.get(&tr.key) {
@@ -449,13 +477,14 @@ fn dispatch(
                 let elapsed_us = t0.elapsed().as_micros() as u64;
                 st.arena.record_decode_us(elapsed_us);
 
-                let Some(pool) = st.pools.get_mut(&tr.pool_id) else {
+                let Some(reg) = st.pools.get_mut(&tr.pool_id) else {
                     return WireResponse::Error {
                         code: "unknown_pool".into(),
                         message: format!("pool {} not registered", tr.pool_id),
                     };
                 };
-                if let Err(e) = pool.scatter_slots(&tr.slot_ids, slot_bytes, &decoded) {
+                let slot_bytes = reg.slot_bytes.unwrap_or(default_slot_bytes);
+                if let Err(e) = reg.pool.scatter_slots(&tr.slot_ids, slot_bytes, &decoded) {
                     return WireResponse::Error {
                         code: "scatter_failed".into(),
                         message: e.to_string(),
@@ -487,20 +516,23 @@ fn dispatch(
             ..
         } => {
             let mut st = state.lock().unwrap();
-            let slot_bytes = st.cfg.slot_bytes;
+            let default_slot_bytes = st.cfg.slot_bytes;
             let codec_id = st.cfg.codec;
             let mut blocks_raw = Vec::with_capacity(slot_ids.len());
             for &sid in &slot_ids {
                 let raw = match st.pools.get(&pool_id) {
-                    Some(pool) => match pool.gather_slots(&[sid], slot_bytes) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            return WireResponse::Error {
-                                code: "gather_failed".into(),
-                                message: e.to_string(),
-                            };
+                    Some(reg) => {
+                        let slot_bytes = reg.slot_bytes.unwrap_or(default_slot_bytes);
+                        match reg.pool.gather_slots(&[sid], slot_bytes) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                return WireResponse::Error {
+                                    code: "gather_failed".into(),
+                                    message: e.to_string(),
+                                };
+                            }
                         }
-                    },
+                    }
                     None => {
                         return WireResponse::Error {
                             code: "unknown_pool".into(),
@@ -547,7 +579,7 @@ fn dispatch(
             cache_salt,
         } => {
             let mut st = state.lock().unwrap();
-            let slot_bytes = st.cfg.slot_bytes;
+            let default_slot_bytes = st.cfg.slot_bytes;
             let max_blocks = dst_slot_ids.len();
             let qout = {
                 let DaemonState { sparse, kvtc, .. } = &*st;
@@ -572,15 +604,16 @@ fn dispatch(
                     }
                 }
             };
-            let Some(pool) = st.pools.get_mut(&pool_id) else {
+            let Some(reg) = st.pools.get_mut(&pool_id) else {
                 return WireResponse::Error {
                     code: "unknown_pool".into(),
                     message: format!("pool {pool_id} not registered"),
                 };
             };
+            let slot_bytes = reg.slot_bytes.unwrap_or(default_slot_bytes);
             let mut bytes_loaded = 0u64;
             for (i, blk) in qout.decoded_blocks.iter().enumerate() {
-                if let Err(e) = pool.scatter_slots(&[dst_slot_ids[i]], slot_bytes, blk) {
+                if let Err(e) = reg.pool.scatter_slots(&[dst_slot_ids[i]], slot_bytes, blk) {
                     return WireResponse::Error {
                         code: "scatter_failed".into(),
                         message: e.to_string(),
@@ -746,6 +779,7 @@ mod tests {
                     kind: PoolKind::Memfd,
                     byte_len: pool_bytes as u64,
                     ipc_handle: vec![],
+                    slot_bytes: Some(slot_bytes as u32),
                 },
                 Some(memfd.as_raw_fd()),
             ),
@@ -880,6 +914,7 @@ mod tests {
                     kind: PoolKind::Memfd,
                     byte_len: pool_bytes as u64,
                     ipc_handle: vec![],
+                    slot_bytes: Some(slot_bytes as u32),
                 },
                 Some(wake_fd.as_raw_fd()),
             ),
