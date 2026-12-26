@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/shardiokv-core",
     "crates/shardiokv-daemon",
+    "crates/shardiokv-capi",
 ]
 
 [workspace.package]

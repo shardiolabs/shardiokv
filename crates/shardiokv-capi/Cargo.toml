@@ -1,0 +1,18 @@
+[package]
+name = "shardiokv-capi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-Python C/C++ shared library client (`libshardiokv_client.so`) for llama.cpp and TensorFold."
+
+[lib]
+name = "shardiokv_client"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+blake3.workspace = true
+libc = "0.2"
+serde_json = "1.0"
+shardiokv-core = { path = "../shardiokv-core" }
+shardiokv-daemon = { path = "../shardiokv-daemon" }

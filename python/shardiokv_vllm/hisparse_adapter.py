@@ -1,20 +1,69 @@
-"""Phase 2 Sparse Offload Bridge (`DC-Box` + compressed L2 NVMe + HiSparse page loading).
+"""Phase 2 Sparse Offload Bridge (`DC-Box` + compressed L2 NVMe + vLLM MultiConnector/HiSparse).
 
 Connects sparse-attention models (Qwen4-35B-A3B QSA, DeepSeek MLA, or dense GQA with
 page-level Top-K retrieval) to `shardiokv-daemon`'s `SparseAppendBlocks` and
 `SparseQueryBlocks` RPCs over zero-copy `memfd`, keeping GPU VRAM O(1) while storing
-cold blocks compressed (`TurboQuant35` 4.3x or `KVTC` 14-20x) on `0600` NVMe (`DONTNEED`).
+cold blocks compressed (`TurboQuant35` ~3.5-4.3x or `KVTC` 14-20x) on `0600` NVMe (`DONTNEED`).
+
+Also provides `build_hisparse_multiconnector_config()` to compose `ShardioKVConnector`
+cleanly with vLLM's `MultiConnector` / `HiSparseConnector`.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
 from .client import MemfdPool, ShardioKvClient
+
+
+def build_hisparse_multiconnector_config(
+    *,
+    socket_path: str | Path,
+    token_file: str | Path,
+    codec: str = "TurboQuant35",
+    chunk_blocks: int = 4,
+    include_hisparse: bool = True,
+    hisparse_extra_config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build a vLLM V1 `MultiConnector` dict composing `HiSparseConnector` + `ShardioKVConnector`."""
+    connectors: List[Dict[str, Any]] = []
+    if include_hisparse:
+        connectors.append(
+            {
+                "kv_connector": "HiSparseConnector",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": dict(hisparse_extra_config or {}),
+            }
+        )
+    connectors.append(
+        {
+            "kv_connector": "ShardioKVConnector",
+            "kv_connector_module_path": "shardiokv_vllm.connector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {
+                "socket_path": str(socket_path),
+                "token_file": str(token_file),
+                "codec": codec,
+                "chunk_blocks": int(chunk_blocks),
+            },
+        }
+    )
+    return {
+        "kv_connector": "MultiConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "connectors": connectors,
+        },
+    }
+
+
+def render_hisparse_multiconnector_json(**kwargs: Any) -> str:
+    return json.dumps(build_hisparse_multiconnector_config(**kwargs))
 
 
 class ShardioSparseOffloadClient:
@@ -96,6 +145,35 @@ class ShardioSparseOffloadClient:
             total_comp += cb
         return total_indexed, total_raw, total_comp
 
+    def offload_vllm_paged_blocks(
+        self,
+        *,
+        session_id: str,
+        layer_id: int,
+        vllm_kv_layer: torch.Tensor,
+        block_ids: Sequence[int],
+        base_token_offset: int,
+        cache_salt: bytes = b"",
+    ) -> Tuple[int, int, int]:
+        """Evict cold vLLM paged KV blocks (`[B, H, N, 2*D]` or `[2, B, N, H, D]`) straight to `DC-Box` + L2."""
+        idx = torch.tensor(list(block_ids), dtype=torch.long, device=vllm_kv_layer.device)
+        if vllm_kv_layer.ndim == 5 and vllm_kv_layer.shape[0] == 2:
+            # [2, n_b, N, H, D] -> [n_b, 2, H, N, D]
+            blocks = vllm_kv_layer[:, idx].permute(1, 0, 3, 2, 4).contiguous()
+        elif vllm_kv_layer.ndim == 4:
+            # [n_b, H, N, 2*D] -> [n_b, 2, H, N, D]
+            n_b, h, n, c = vllm_kv_layer[idx].shape
+            blocks = vllm_kv_layer[idx].reshape(n_b, h, n, 2, c // 2).permute(0, 3, 1, 2, 4).contiguous()
+        else:
+            raise ValueError(f"Unsupported vLLM paged KV shape: {tuple(vllm_kv_layer.shape)}")
+        return self.append_cold_blocks(
+            session_id=session_id,
+            layer_id=layer_id,
+            kv_blocks=blocks,
+            base_token_offset=base_token_offset,
+            cache_salt=cache_salt,
+        )
+
     def query_and_load_blocks(
         self,
         *,
@@ -141,6 +219,48 @@ class ShardioSparseOffloadClient:
         if device is not None:
             tensor = tensor.to(device)
         return resp, tensor
+
+    def query_into_vllm_scratch(
+        self,
+        *,
+        session_id: str,
+        layer_id: int,
+        query: torch.Tensor,
+        vllm_scratch_kv: torch.Tensor,
+        dst_block_ids: Sequence[int],
+        top_ub: int = 4,
+        top_mid: int = 2,
+        expand_lo: int = -1,
+        expand_hi: int = 4,
+        cache_salt: bytes = b"",
+    ) -> Dict[str, Any]:
+        """DC-Box prune + scatter surviving compressed blocks straight into O(1) GPU scratch slots."""
+        resp, loaded = self.query_and_load_blocks(
+            session_id=session_id,
+            layer_id=layer_id,
+            query=query,
+            top_ub=top_ub,
+            top_mid=top_mid,
+            expand_lo=expand_lo,
+            expand_hi=expand_hi,
+            max_blocks=len(dst_block_ids),
+            cache_salt=cache_salt,
+            device=vllm_scratch_kv.device,
+        )
+        n_sel = int(loaded.shape[0])
+        if n_sel == 0:
+            return resp
+        idx = torch.tensor(list(dst_block_ids[:n_sel]), dtype=torch.long, device=vllm_scratch_kv.device)
+        if vllm_scratch_kv.ndim == 5 and vllm_scratch_kv.shape[0] == 2:
+            # [n_sel, 2, H, N, D] -> [2, n_sel, N, H, D]
+            vllm_scratch_kv[:, idx] = loaded.permute(1, 0, 3, 2, 4).contiguous()
+        elif vllm_scratch_kv.ndim == 4:
+            # [n_sel, 2, H, N, D] -> [n_sel, H, N, 2*D]
+            n_s, _, h, n, d = loaded.shape
+            vllm_scratch_kv[idx] = loaded.permute(0, 2, 3, 1, 4).reshape(n_s, h, n, 2 * d).contiguous()
+        else:
+            raise ValueError(f"Unsupported vLLM scratch KV shape: {tuple(vllm_scratch_kv.shape)}")
+        return resp
 
     def close(self) -> None:
         if self._pool is not None:
