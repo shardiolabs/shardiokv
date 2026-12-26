@@ -47,7 +47,12 @@ def http_json(url: str, payload: dict | None = None, timeout: float = 120.0) -> 
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         body = resp.read().decode("utf-8")
-        return json.loads(body) if body.strip() else {}
+        if not body.strip():
+            return {}
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError:
+            return {"raw": body.strip()}
 
 
 def wait_health(base_url: str, proc: subprocess.Popen, timeout_s: float = 180.0) -> None:
@@ -147,7 +152,8 @@ def run_live_sglang(kv_cache_dtype: str = "auto", codec: str = "turboquant35") -
                 "--hicache-write-policy", "write_through",
                 "--hicache-storage-backend", "dynamic",
                 "--hicache-storage-backend-extra-config", extra_cfg,
-                "--disable-cuda-graph",
+                "--disable-decode-cuda-graph",
+                "--disable-prefill-cuda-graph",
                 "--log-level", "warning",
             ]
             log_path = Path(td) / "sglang.log"
