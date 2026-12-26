@@ -979,8 +979,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._save_recurrent_layers_if_needed()
         total_raw = 0
         total_comp = 0
+        # Live vLLM uses non-blocking timeout_ms=0 so background Rayon compression
+        # overlaps with decode/response; subsequent BatchExists/StartLoad/Metrics
+        # synchronize on the daemon's in-flight save barrier automatically.
+        wait_timeout = 30000 if self._standalone else 0
         for op_id in self._active_save_ops:
-            r, c = self.client.wait_save(op_id, timeout_ms=30000)
+            r, c = self.client.wait_save(op_id, timeout_ms=wait_timeout)
             total_raw += r
             total_comp += c
         self._active_save_ops.clear()

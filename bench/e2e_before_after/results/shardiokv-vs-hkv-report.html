@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Shardio KV vs HorizonKV (HKV v0.2.0) — Measured Comparison</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    color: var(--foreground, #111827);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap { width: 100%; display: flex; flex-direction: column; gap: 14px; }
+  .subtitle { font-size: 12px; color: var(--muted-foreground, #6b7280); margin: 0; }
+  .panel {
+    background: var(--card, rgba(128,128,128,0.08));
+    border: 1px solid var(--border, rgba(128,128,128,0.22));
+    border-radius: var(--radius, 8px);
+    padding: 14px 16px;
+  }
+  .panel h3 { margin: 0 0 2px 0; font-size: 13px; font-weight: 600; }
+  .panel .cap { margin: 0 0 10px 0; font-size: 11px; color: var(--muted-foreground, #6b7280); }
+  .grid2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 620px) { .grid2 { grid-template-columns: 1fr; } }
+  .legend {
+    display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 8px;
+    font-size: 11px; color: var(--muted-foreground, #6b7280);
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+  .table-wrap { overflow-x: auto; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  th, td {
+    padding: 7px 8px;
+    text-align: left;
+    border-bottom: 1px solid var(--border, rgba(128,128,128,0.2));
+    vertical-align: top;
+  }
+  th {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted-foreground, #6b7280);
+    white-space: nowrap;
+  }
+  td.mono { font-family: var(--font-mono, ui-monospace, monospace); font-size: 11.5px; }
+  .win { color: var(--success, #10b981); font-weight: 600; }
+  .warn { color: var(--warning, #f59e0b); font-weight: 600; }
+  .info { color: var(--info, #3b82f6); font-weight: 600; }
+  .pill {
+    display: inline-block; padding: 1px 7px; border-radius: 999px;
+    font-size: 10.5px; font-weight: 600;
+  }
+  .pill-ok { background: var(--accent-surface, rgba(16,185,129,0.16)); color: var(--success, #10b981); }
+  .pill-warn { background: var(--warning-surface, rgba(245,158,11,0.16)); color: var(--warning, #f59e0b); }
+  .pill-info { background: rgba(59,130,246,0.16); color: var(--info, #3b82f6); }
+  .scorecard {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 600px) { .scorecard { grid-template-columns: 1fr; } }
+  .box {
+    background: var(--card, rgba(128,128,128,0.06));
+    border: 1px solid var(--border, rgba(128,128,128,0.2));
+    border-radius: var(--radius, 8px);
+    padding: 11px 13px;
+    font-size: 12px;
+  }
+  .box h4 { margin: 0 0 6px 0; font-size: 12.5px; }
+  .box ul { margin: 0; padding-left: 16px; color: var(--muted-foreground, #6b7280); }
+  .box li { margin-bottom: 4px; }
+  .box strong { color: var(--foreground, #111827); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <p class="subtitle">
+    Direct comparison grounded in our own live measurements: <strong>HKV v0.2.0</strong> (RTX 4090 CUDA MLA 610K&times;8L) vs <strong>Shardio KV</strong> (RTX 4090 Qwen3-1.7B + DC-Box + GB10 Qwen3.8-27B-NVFP4)
+  </p>
+
+  <div class="grid2">
+    <div class="panel">
+      <h3>KV Compression Ratio vs BF16 Baseline (Higher is Better)</h3>
+      <p class="cap">Measured storage reduction per attention KV token (all &ge;99% / 100% NIAH recall)</p>
+      <svg id="chart-comp" viewBox="0 0 330 190" style="width:100%;height:190px;display:block;"></svg>
+    </div>
+
+    <div class="panel">
+      <h3>Capability Coverage Matrix</h3>
+      <p class="cap">Where each system operates today across the KV-cache stack</p>
+      <svg id="chart-caps" viewBox="0 0 330 190" style="width:100%;height:190px;display:block;"></svg>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h3>Head-to-Head Matrix: Shardio KV vs HorizonKV (HKV v0.2.0)</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Dimension</th>
+            <th>HorizonKV (<code>ashhart/HKV</code> v0.2.0)</th>
+            <th>Shardio KV (<code>shardiokv</code>)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Primary Layer</strong></td>
+            <td>In-engine sparse attention kernel + NVMe paging</td>
+            <td>Standalone Rust daemon (L1 RAM + L2 NVMe + DC-Box sparse RPCs)</td>
+          </tr>
+          <tr>
+            <td><strong>Engine Independence</strong></td>
+            <td><span class="pill pill-warn">Coupled</span> Custom Metal/CUDA attention path</td>
+            <td><span class="pill pill-ok">Drop-in</span> Unmodified vLLM 0.35/0.36 &amp; SGLang 1.0.1 (zero PyTorch C++ ABI)</td>
+          </tr>
+          <tr>
+            <td><strong>Active Decode VRAM</strong></td>
+            <td class="mono"><span class="win">O(1) 4.66 MiB</span> (610K&times;8L CUDA) / 10&ndash;57 MiB (1M Metal)</td>
+            <td class="mono"><span class="warn">Phase 1: Full GPU KV</span> on warm restore &middot; Phase 2 DC-Box RPCs ready for sparse attn</td>
+          </tr>
+          <tr>
+            <td><strong>Attention KV Compression</strong></td>
+            <td class="mono">~1.76&ndash;2.0&times; (<code>int8</code> + <code>.box</code>: 5.36 GiB &rarr; 3.05 GiB)</td>
+            <td class="mono"><span class="win">4.07&ndash;4.39&times;</span> TurboQuant35 (0-calib) &middot; <span class="win">14.1&ndash;17.0&times;</span> KVTC+cuBLAS</td>
+          </tr>
+          <tr>
+            <td><strong>Hybrid GDN / Mamba Safety</strong></td>
+            <td>Keeps recurrent state in engine (Metal Qwen4-35B-A3B)</td>
+            <td class="mono"><span class="win">O(1) 147 MB lossless</span> boundary state + 4.07&times; attn (proven live on 27B GB10)</td>
+          </tr>
+          <tr>
+            <td><strong>Cold-to-Warm Speedup</strong></td>
+            <td class="mono">Cold query: 773 ms (8L CUDA) / ~5.8s est. 60L</td>
+            <td class="mono"><span class="win">5.26&times; faster</span> at 32K on 27B GB10 (25.69s &rarr; 4.88s, 6,709 tok/s)</td>
+          </tr>
+          <tr>
+            <td><strong>DC-Box Sparse Pruning</strong></td>
+            <td class="mono"><span class="win">99.83% pruned</span>, 64/64 recall (Python/CUDA)</td>
+            <td class="mono"><span class="win">99.41% pruned</span>, 8/8 + 8/8 span recall, 3.40&times; NVMe, 37.2 ms (Rust)</td>
+          </tr>
+          <tr>
+            <td><strong>Multi-Tenant &amp; Security</strong></td>
+            <td>Single-session; no <code>cache_salt</code>, quotas, or auth</td>
+            <td><span class="pill pill-ok">Production</span> <code>cache_salt</code> isolation, per-salt quotas, <code>SO_PEERCRED</code>, <code>retention: zero</code>, Keystone ADR 0059</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="scorecard">
+    <div class="box">
+      <h4 class="info">Where HKV Wins Today</h4>
+      <ul>
+        <li><strong>Single-session 256K&ndash;1M active VRAM:</strong> replaces the inner attention loop so only Top-K blocks ever enter GPU VRAM (<code>4.66 MiB</code> in our 610K MLA CUDA run; <code>0 MiB</code> host RAM).</li>
+        <li><strong>Zero host-RAM overhead:</strong> streams directly from NVMe into scratch VRAM on every decode step.</li>
+      </ul>
+    </div>
+    <div class="box">
+      <h4 class="win">Where Shardio KV Wins Today</h4>
+      <ul>
+        <li><strong>Works on real serving engines today:</strong> drop-in for unmodified vLLM &amp; SGLang across x86_64 and ARM64 GB10 with zero PyTorch C++ ABI coupling.</li>
+        <li><strong>2&ndash;8.5&times; denser storage + multi-tenant prefix reuse:</strong> <code>4.1&times;</code> zero-calib / <code>17&times;</code> KVTC, <code>5.26&times;</code> 32K warm speedup on 27B, strict <code>cache_salt</code> isolation, and async background compression.</li>
+        <li><strong>Best-of-both roadmap:</strong> Phase 2 already embeds HKV&rsquo;s <code>DC-Box</code> bound inside Rust <code>shardiokv-daemon</code> over compressed blocks&mdash;wiring it into vLLM/SGLang sparse attention closes the remaining O(1)-VRAM gap.</li>
+      </ul>
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  const ns = "http://www.w3.org/2000/svg";
+  function el(tag, attrs, text) {
+    const n = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, String(v));
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+
+  // Chart 1: Horizontal bar chart of KV compression ratios
+  {
+    const svg = document.getElementById("chart-comp");
+    const items = [
+      { label: "BF16 Baseline", val: 1.0,  note: "1.0x",  color: "var(--muted-foreground, #6b7280)" },
+      { label: "HKV int8 + .box", val: 1.76, note: "1.76x (NVMe)", color: "var(--chart-4, #f59e0b)" },
+      { label: "Shardio TQ3.5 (27B)", val: 4.07, note: "4.07x (0-calib)", color: "var(--chart-2, #3b82f6)" },
+      { label: "Shardio TQ3.5 (1.7B)", val: 4.39, note: "4.39x (0-calib)", color: "var(--chart-1, #6366f1)" },
+      { label: "Shardio KVTC-16x", val: 14.08, note: "14.1x (0.6s cal)", color: "var(--success, #10b981)" },
+      { label: "Shardio KVTC-20x", val: 16.88, note: "16.9x (cuBLAS)", color: "var(--success, #10b981)" }
+    ];
+    const padL = 112, padR = 72, padT = 8, rowH = 29, maxV = 18;
+    const barMaxW = 330 - padL - padR;
+    items.forEach((it, i) => {
+      const y = padT + i * rowH;
+      svg.appendChild(el("text", { x: padL - 6, y: y + 14, "text-anchor": "end", fill: "var(--foreground, #111827)", "font-size": 10 }, it.label));
+      svg.appendChild(el("rect", { x: padL, y: y + 3, width: barMaxW, height: 15, rx: 3, fill: "var(--secondary, rgba(128,128,128,0.14))" }));
+      const w = Math.max(4, (it.val / maxV) * barMaxW);
+      svg.appendChild(el("rect", { x: padL, y: y + 3, width: w, height: 15, rx: 3, fill: it.color }));
+      svg.appendChild(el("text", {
+        x: padL + w + 5, y: y + 14, fill: "var(--foreground, #111827)",
+        "font-size": 9.5, "font-weight": 600, "font-family": "var(--font-mono, monospace)"
+      }, it.note));
+    });
+  }
+
+  // Chart 2: Side-by-side capability bars (0-5 scale)
+  {
+    const svg = document.getElementById("chart-caps");
+    const axes = [
+      { name: "Engine Independence", hkv: 1, skv: 5 },
+      { name: "Multi-Tenant Security", hkv: 1, skv: 5 },
+      { name: "Storage Compression", hkv: 2, skv: 5 },
+      { name: "Warm Prefix Speedup", hkv: 3, skv: 5 },
+      { name: "O(1) Active Decode VRAM", hkv: 5, skv: 2 }
+    ];
+    const padL = 126, padR = 16, padT = 22, rowH = 32;
+    const wMax = 330 - padL - padR;
+    // Legend
+    svg.appendChild(el("rect", { x: padL, y: 4, width: 9, height: 9, rx: 2, fill: "var(--chart-4, #f59e0b)" }));
+    svg.appendChild(el("text", { x: padL + 13, y: 12, fill: "var(--muted-foreground, #6b7280)", "font-size": 9.5 }, "HKV v0.2.0"));
+    svg.appendChild(el("rect", { x: padL + 78, y: 4, width: 9, height: 9, rx: 2, fill: "var(--success, #10b981)" }));
+    svg.appendChild(el("text", { x: padL + 91, y: 12, fill: "var(--muted-foreground, #6b7280)", "font-size": 9.5 }, "Shardio KV (today)"));
+
+    axes.forEach((a, i) => {
+      const y = padT + i * rowH;
+      svg.appendChild(el("text", { x: padL - 6, y: y + 14, "text-anchor": "end", fill: "var(--foreground, #111827)", "font-size": 10 }, a.name));
+      // HKV bar
+      svg.appendChild(el("rect", { x: padL, y: y + 2, width: (a.hkv / 5) * wMax, height: 8, rx: 2, fill: "var(--chart-4, #f59e0b)" }));
+      // SKV bar
+      svg.appendChild(el("rect", { x: padL, y: y + 12, width: (a.skv / 5) * wMax, height: 8, rx: 2, fill: "var(--success, #10b981)" }));
+    });
+  }
+})();
+</script>
+</body>
+</html>
