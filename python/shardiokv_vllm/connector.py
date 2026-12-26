@@ -252,6 +252,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._active_load_ops: Dict[str, int] = {}
         self._active_save_ops: List[int] = []
         self._requests_need_load: Dict[str, Tuple[int, bytes]] = {}
+        self._requests_skip_store: set[str] = set()
         self._req_salts: Dict[str, bytes] = {}
 
         if not self._standalone and role == KVConnectorRole.WORKER:
@@ -477,6 +478,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
         matched_tokens = matched_chunks * self.chunk_tokens
         new_matched = max(0, matched_tokens - int(num_computed_tokens))
+        if not isinstance(request, (list, tuple)):
+            req_id = getattr(request, "request_id", None)
+            if req_id is not None and new_matched == 0 and matched_chunks >= max_chunks and int(num_computed_tokens) > 0:
+                # Already present in both local GPU prefix cache and shardiokv-daemon; skip redundant re-save.
+                self._requests_skip_store.add(req_id)
         if os.environ.get("SHARDIOKV_DEBUG"):
             print(
                 f"[SHARDIOKV_DBG match] len={len(token_ids)} chunk_tok={self.chunk_tokens} "
@@ -518,22 +524,32 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             token_ids = list(new_req.prompt_token_ids or [])
             group_block_ids = [list(g) for g in new_req.block_ids]
             req_id = new_req.req_id
+            attn_cap = (
+                len(group_block_ids[self._attn_group_id]) // self._chunk_blocks
+                if self._attn_group_id < len(group_block_ids)
+                else 0
+            )
             if req_id in self._requests_need_load:
                 n_chunks, salt = self._requests_need_load.pop(req_id)
                 self._req_salts.pop(req_id, None)
-                meta.requests.append(
-                    VllmReqTransfer(
-                        req_id=req_id,
-                        token_ids=token_ids,
-                        group_block_ids=group_block_ids,
-                        cache_salt=salt,
-                        is_store=False,
-                        num_chunks=n_chunks,
+                n_chunks = min(n_chunks, attn_cap)
+                if n_chunks > 0:
+                    meta.requests.append(
+                        VllmReqTransfer(
+                            req_id=req_id,
+                            token_ids=token_ids,
+                            group_block_ids=group_block_ids,
+                            cache_salt=salt,
+                            is_store=False,
+                            num_chunks=n_chunks,
+                        )
                     )
-                )
             else:
                 salt = self._req_salts.pop(req_id, self._extract_salt(new_req))
-                n_chunks = len(token_ids) // self.chunk_tokens
+                if req_id in self._requests_skip_store:
+                    self._requests_skip_store.discard(req_id)
+                    continue
+                n_chunks = min(len(token_ids) // self.chunk_tokens, attn_cap)
                 if n_chunks > 0:
                     meta.requests.append(
                         VllmReqTransfer(

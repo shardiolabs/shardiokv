@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Qwen3.8-27B-NVFP4 on NVIDIA GB10 — Before vs After Shardio KV</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    color: var(--foreground, #111827);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap { width: 100%; display: flex; flex-direction: column; gap: 14px; }
+  .subtitle {
+    font-size: 12px;
+    color: var(--muted-foreground, #6b7280);
+    margin: 0;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 600px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .kpi {
+    background: var(--card, rgba(128,128,128,0.08));
+    border: 1px solid var(--border, rgba(128,128,128,0.22));
+    border-radius: var(--radius, 8px);
+    padding: 12px 14px;
+  }
+  .kpi-label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted-foreground, #6b7280);
+    margin-bottom: 4px;
+  }
+  .kpi-val {
+    font-size: 22px;
+    font-weight: 700;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    line-height: 1.15;
+  }
+  .kpi-sub {
+    font-size: 11px;
+    color: var(--muted-foreground, #6b7280);
+    margin-top: 4px;
+  }
+  .accent-ok { color: var(--success, #10b981); }
+  .accent-info { color: var(--info, #3b82f6); }
+  .accent-primary { color: var(--primary, #6366f1); }
+
+  .charts-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 640px) {
+    .charts-row { grid-template-columns: 1fr; }
+  }
+  .panel {
+    background: var(--card, rgba(128,128,128,0.08));
+    border: 1px solid var(--border, rgba(128,128,128,0.22));
+    border-radius: var(--radius, 8px);
+    padding: 14px 16px;
+  }
+  .panel h3 {
+    margin: 0 0 2px 0;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .panel .cap {
+    margin: 0 0 10px 0;
+    font-size: 11px;
+    color: var(--muted-foreground, #6b7280);
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 8px;
+    font-size: 11px;
+    color: var(--muted-foreground, #6b7280);
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+
+  .table-wrap { overflow-x: auto; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  th, td {
+    padding: 7px 8px;
+    text-align: right;
+    border-bottom: 1px solid var(--border, rgba(128,128,128,0.2));
+    white-space: nowrap;
+  }
+  th:first-child, td:first-child { text-align: left; font-family: var(--font-sans, system-ui, sans-serif); font-weight: 600; }
+  th {
+    font-family: var(--font-sans, system-ui, sans-serif);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted-foreground, #6b7280);
+  }
+  .badge-pass {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 600;
+    background: var(--accent-surface, rgba(16,185,129,0.16));
+    color: var(--success, #10b981);
+  }
+  .mem-bar-row {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    margin-top: 6px;
+  }
+  .mem-item { display: flex; flex-direction: column; gap: 3px; }
+  .mem-head {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11.5px;
+  }
+  .mem-track {
+    height: 18px;
+    border-radius: 4px;
+    background: var(--secondary, rgba(128,128,128,0.15));
+    overflow: hidden;
+    display: flex;
+  }
+  .mem-seg { height: 100%; }
+  .notes {
+    font-size: 11.5px;
+    color: var(--muted-foreground, #6b7280);
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 600px) {
+    .notes { grid-template-columns: 1fr; }
+  }
+  .note-box {
+    background: var(--card, rgba(128,128,128,0.06));
+    border: 1px solid var(--border, rgba(128,128,128,0.2));
+    border-radius: var(--radius, 8px);
+    padding: 10px 12px;
+  }
+  .note-box strong { color: var(--foreground, #111827); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <p class="subtitle">
+    Live GPU benchmark · <strong>RadixArk/Qwen3.8-27B-NVFP4-BF16-LMHead</strong> (27B hybrid: 16 full-attention + 48 linear-attention GDN layers) · NVIDIA GB10 (121 GiB unified, aarch64) · vLLM 0.35.0 + <code>shardiokv-daemon</code> (Rayon multi-core)
+  </p>
+
+  <div class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">32K Warm Speedup</div>
+      <div class="kpi-val accent-ok">5.26&times;</div>
+      <div class="kpi-sub">25.69s &rarr; 4.88s (6,709 tok/s)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">32K RAM Footprint</div>
+      <div class="kpi-val accent-info">645 MB</div>
+      <div class="kpi-sub">vs 2,175 MB raw (3.37&times;) &middot; 4.07&times; attn</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">32K Sessions / 32 GiB</div>
+      <div class="kpi-val accent-primary">~50</div>
+      <div class="kpi-sub">vs ~15 raw &middot; vs 4 naive all-block</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">NIAH &amp; Salt Isolation</div>
+      <div class="kpi-val accent-ok">4/4 &middot; 0</div>
+      <div class="kpi-sub">100% exact recall &middot; 0 cross-salt leaks</div>
+    </div>
+  </div>
+
+  <div class="charts-row">
+    <div class="panel">
+      <h3>Warm Turn Latency After GPU Eviction (Lower is Better)</h3>
+      <p class="cap">End-to-end latency incl. 32-token decode across 4K &ndash; 32K contexts</p>
+      <div class="legend">
+        <span><i class="dot" style="background:var(--destructive, #ef4444)"></i>Before: Baseline vLLM (Recompute)</span>
+        <span><i class="dot" style="background:var(--chart-2, #60a5fa)"></i>Passthrough (1.0&times; RAM)</span>
+        <span><i class="dot" style="background:var(--success, #10b981)"></i>After: Shardio KV TurboQuant35</span>
+      </div>
+      <svg id="chart-latency" viewBox="0 0 330 205" style="width:100%;height:205px;display:block;"></svg>
+    </div>
+
+    <div class="panel">
+      <h3>External Host Memory per Context (MB, Lower is Better)</h3>
+      <p class="cap">Compressed full-attention KV + O(1) 147 MB lossless GDN boundary state</p>
+      <div class="legend">
+        <span><i class="dot" style="background:var(--chart-4, #f59e0b)"></i>Uncompressed Offload (1.0&times;)</span>
+        <span><i class="dot" style="background:var(--success, #10b981)"></i>Shardio KV TurboQuant35 (Total)</span>
+        <span><i class="dot" style="background:var(--chart-1, #818cf8)"></i>O(1) Lossless GDN State (147 MB)</span>
+      </div>
+      <svg id="chart-memory" viewBox="0 0 330 205" style="width:100%;height:205px;display:block;"></svg>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h3>32K Context Storage Anatomy &amp; Multi-Tenant Capacity (32 GiB External RAM Pool)</h3>
+    <p class="cap">Why hybrid models need both Attention KV compression and O(1) boundary-only lossless GDN checkpoints</p>
+    <div class="mem-bar-row">
+      <div class="mem-item">
+        <div class="mem-head">
+          <span><strong>Naive All-Block Hybrid Offload</strong> (39 attn blocks + 39 GDN blocks)</span>
+          <span style="font-family:var(--font-mono,monospace)">7,758 MB &middot; ~4 sessions / 32 GiB</span>
+        </div>
+        <div class="mem-track">
+          <div class="mem-seg" style="width:26.1%;background:var(--chart-4, #f59e0b)" title="Raw Attention KV: 2,028 MB"></div>
+          <div class="mem-seg" style="width:73.9%;background:var(--destructive, #ef4444);opacity:0.75" title="Redundant 39x GDN checkpoints: 5,730 MB"></div>
+        </div>
+      </div>
+      <div class="mem-item">
+        <div class="mem-head">
+          <span><strong>Uncompressed Passthrough + O(1) GDN</strong> (39 raw attn + 1 GDN)</span>
+          <span style="font-family:var(--font-mono,monospace)">2,175 MB &middot; ~15 sessions / 32 GiB</span>
+        </div>
+        <div class="mem-track">
+          <div class="mem-seg" style="width:26.1%;background:var(--chart-2, #60a5fa)" title="Raw Attention KV: 2,028 MB"></div>
+          <div class="mem-seg" style="width:1.9%;background:var(--chart-1, #818cf8)" title="O(1) Lossless GDN State: 147 MB"></div>
+        </div>
+      </div>
+      <div class="mem-item">
+        <div class="mem-head">
+          <span><strong>After: Shardio KV TurboQuant35 + O(1) Lossless GDN</strong> (4.07&times; attn + 1 GDN)</span>
+          <span style="font-family:var(--font-mono,monospace);color:var(--success,#10b981);font-weight:700">645 MB (12.0&times; vs naive / 3.37&times; vs O(1)) &middot; ~50 sessions</span>
+        </div>
+        <div class="mem-track">
+          <div class="mem-seg" style="width:6.4%;background:var(--success, #10b981)" title="Compressed Attention KV (incl. chunk-0 verbatim): 498 MB"></div>
+          <div class="mem-seg" style="width:1.9%;background:var(--chart-1, #818cf8)" title="O(1) Lossless GDN State: 147 MB"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h3>Measured Numbers &mdash; Qwen3.8-27B-NVFP4 on NVIDIA GB10</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Context</th>
+            <th>Before Warm</th>
+            <th>Passthrough Warm</th>
+            <th>After TQ3.5 Warm</th>
+            <th>Speedup</th>
+            <th>Warm tok/s</th>
+            <th>Raw MB</th>
+            <th>Stored MB</th>
+            <th>Total / Attn Ratio</th>
+            <th>Hits</th>
+            <th>Recall</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>4K (4,099)</td>
+            <td>3.068s</td>
+            <td>2.032s</td>
+            <td><strong>2.276s</strong></td>
+            <td class="accent-ok"><strong>1.35&times;</strong></td>
+            <td>1,801</td>
+            <td>354.8</td>
+            <td><strong>234.0</strong></td>
+            <td>1.52&times; / 2.38&times;</td>
+            <td>112</td>
+            <td><span class="badge-pass">PASS</span></td>
+          </tr>
+          <tr>
+            <td>8K (8,173)</td>
+            <td>6.505s</td>
+            <td>2.208s</td>
+            <td><strong>2.598s</strong></td>
+            <td class="accent-ok"><strong>2.50&times;</strong></td>
+            <td>3,146</td>
+            <td>614.8</td>
+            <td><strong>292.8</strong></td>
+            <td>2.10&times; / 3.21&times;</td>
+            <td>192</td>
+            <td><span class="badge-pass">PASS</span></td>
+          </tr>
+          <tr>
+            <td>16K (16,371)</td>
+            <td>12.845s</td>
+            <td>3.097s</td>
+            <td><strong>3.394s</strong></td>
+            <td class="accent-ok"><strong>3.78&times;</strong></td>
+            <td>4,823</td>
+            <td>1,134.8</td>
+            <td><strong>410.2</strong></td>
+            <td>2.77&times; / 3.75&times;</td>
+            <td>352</td>
+            <td><span class="badge-pass">PASS</span></td>
+          </tr>
+          <tr>
+            <td>32K (32,751)</td>
+            <td>25.691s</td>
+            <td>4.882s</td>
+            <td><strong>4.882s</strong></td>
+            <td class="accent-ok"><strong>5.26&times;</strong></td>
+            <td><strong>6,709</strong></td>
+            <td>2,174.8</td>
+            <td><strong>645.0</strong></td>
+            <td><strong>3.37&times; / 4.07&times;</strong></td>
+            <td>672</td>
+            <td><span class="badge-pass">PASS</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="notes">
+    <div class="note-box">
+      <strong>Zero decode overhead at 32K:</strong> Rayon parallel TurboQuant35 decoding matched uncompressed Passthrough to the millisecond (<code>4.882s</code> vs <code>4.882s</code>) while storing <strong>3.37&times;</strong> less total RAM (<strong>4.07&times;</strong> on full-attention KV; <strong>4.20&times;</strong> on non-sink chunks).
+    </div>
+    <div class="note-box">
+      <strong>Cold-turn tradeoff &amp; next step:</strong> Synchronous compression on the first (cold) 32K turn added <code>+18.0s</code> (<code>25.7s &rarr; 43.7s</code>). Moving <code>StartSave</code> compression to an async background worker in <code>shardiokv-daemon</code> will remove that cold-turn penalty while keeping the <strong>5.26&times;</strong> warm speedup.
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  const ctxs = ["4K", "8K", "16K", "32K"];
+  const baseW = [3.068, 6.505, 12.845, 25.691];
+  const passW = [2.032, 2.208, 3.097, 4.882];
+  const tqW   = [2.276, 2.598, 3.394, 4.882];
+
+  const rawMB = [354.81, 614.81, 1134.81, 2174.81];
+  const tqMB  = [234.04, 292.75, 410.18, 645.03];
+  const gdnMB = [146.81, 146.81, 146.81, 146.81];
+
+  const ns = "http://www.w3.org/2000/svg";
+  function el(tag, attrs, text) {
+    const n = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, String(v));
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+
+  // Chart 1: Warm Latency grouped bar chart
+  {
+    const svg = document.getElementById("chart-latency");
+    const padL = 36, padR = 10, padT = 14, padB = 26, W = 330, H = 205;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const maxY = 28;
+    for (let yv = 0; yv <= 28; yv += 7) {
+      const y = padT + plotH * (1 - yv / maxY);
+      svg.appendChild(el("line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "var(--border, rgba(128,128,128,0.25))", "stroke-dasharray": yv ? "2,2" : "" }));
+      svg.appendChild(el("text", { x: padL - 5, y: y + 3.5, "text-anchor": "end", fill: "var(--muted-foreground, #6b7280)", "font-size": 9.5, "font-family": "var(--font-mono, monospace)" }, yv + "s"));
+    }
+    const gW = plotW / ctxs.length;
+    const barW = 14;
+    const series = [
+      { data: baseW, color: "var(--destructive, #ef4444)" },
+      { data: passW, color: "var(--chart-2, #60a5fa)" },
+      { data: tqW,   color: "var(--success, #10b981)" }
+    ];
+    ctxs.forEach((lbl, i) => {
+      const gx = padL + i * gW + gW / 2;
+      svg.appendChild(el("text", { x: gx, y: H - 7, "text-anchor": "middle", fill: "var(--foreground, #111827)", "font-size": 10.5, "font-weight": 600 }, lbl));
+      series.forEach((s, si) => {
+        const v = s.data[i];
+        const bh = Math.max(2, (v / maxY) * plotH);
+        const bx = gx - (series.length * (barW + 2)) / 2 + si * (barW + 2);
+        const by = padT + plotH - bh;
+        svg.appendChild(el("rect", { x: bx, y: by, width: barW, height: bh, rx: 2, fill: s.color }));
+        if (si === 0 || si === 2) {
+          svg.appendChild(el("text", {
+            x: bx + barW / 2, y: by - 3, "text-anchor": "middle",
+            fill: si === 2 ? "var(--success, #10b981)" : "var(--muted-foreground, #6b7280)",
+            "font-size": 8.5, "font-weight": si === 2 ? 700 : 500, "font-family": "var(--font-mono, monospace)"
+          }, v.toFixed(1) + "s"));
+        }
+      });
+    });
+  }
+
+  // Chart 2: Memory Footprint line/area comparison
+  {
+    const svg = document.getElementById("chart-memory");
+    const padL = 42, padR = 14, padT = 14, padB = 26, W = 330, H = 205;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const maxY = 2400;
+    for (let yv = 0; yv <= 2400; yv += 600) {
+      const y = padT + plotH * (1 - yv / maxY);
+      svg.appendChild(el("line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "var(--border, rgba(128,128,128,0.25))", "stroke-dasharray": yv ? "2,2" : "" }));
+      svg.appendChild(el("text", { x: padL - 5, y: y + 3.5, "text-anchor": "end", fill: "var(--muted-foreground, #6b7280)", "font-size": 9.5, "font-family": "var(--font-mono, monospace)" }, yv));
+    }
+    const xs = ctxs.map((_, i) => padL + (plotW * i) / (ctxs.length - 1));
+    ctxs.forEach((lbl, i) => {
+      svg.appendChild(el("text", { x: xs[i], y: H - 7, "text-anchor": "middle", fill: "var(--foreground, #111827)", "font-size": 10.5, "font-weight": 600 }, lbl));
+    });
+    function drawLine(arr, color, dash, labelOffset) {
+      const pts = arr.map((v, i) => [xs[i], padT + plotH * (1 - v / maxY)]);
+      const d = pts.map((p, i) => (i ? "L" : "M") + p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ");
+      svg.appendChild(el("path", { d, fill: "none", stroke: color, "stroke-width": 2.4, "stroke-dasharray": dash || "" }));
+      pts.forEach((p, i) => {
+        svg.appendChild(el("circle", { cx: p[0], cy: p[1], r: 3.3, fill: color }));
+        if (labelOffset !== null) {
+          svg.appendChild(el("text", {
+            x: p[0] + (i === 3 ? -6 : i === 0 ? 6 : 0),
+            y: p[1] + labelOffset,
+            "text-anchor": i === 3 ? "end" : i === 0 ? "start" : "middle",
+            fill: color, "font-size": 9, "font-weight": 700, "font-family": "var(--font-mono, monospace)"
+          }, Math.round(arr[i]) + "MB"));
+        }
+      });
+    }
+    drawLine(rawMB, "var(--chart-4, #f59e0b)", "", -7);
+    drawLine(tqMB,  "var(--success, #10b981)", "", -7);
+    drawLine(gdnMB, "var(--chart-1, #818cf8)", "4,3", null);
+    svg.appendChild(el("text", {
+      x: xs[2], y: padT + plotH * (1 - 147 / maxY) + 12,
+      "text-anchor": "middle", fill: "var(--chart-1, #818cf8)", "font-size": 8.5, "font-family": "var(--font-mono, monospace)"
+    }, "O(1) GDN: 147MB"));
+  }
+})();
+</script>
+</body>
+</html>
