@@ -15,24 +15,33 @@ Modern long-context inference hits two hard walls on prosumer and workstation GP
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete Phase B codec analysis and Phase A wire-protocol specification.
 
 - **Core crate (`crates/shardiokv-core`)**: Canonical BLAKE3 `ChunkKey` derivation with mandatory `cache_salt`, `model_digest`, `kv_layout_fingerprint`, `channel_kind` (enforcing lossless storage for hybrid GDN/SSM recurrent states and sink/tail protection windows), `RetentionMode::Zero` guards, `DC-Box` (`B=16` exact `[bmin, bmax]` + midpoint sparse block index), `KvCodec` trait, and `WireRequest`/`WireResponse` v1 types.
-- **Rust daemon (`crates/shardiokv-daemon`)**: Standalone zero-Python UDS server (`0700` dir, `0600` socket, `SO_PEERCRED` UID verification, constant-time launch-token auth) with zero-copy `memfd` (`SCM_RIGHTS`) shared memory pools, synchronous hard per-salt quotas, LRU eviction + optional `0600` L2 NVMe spillover (`posix_fadvise(POSIX_FADV_DONTNEED)`), native Rust `TurboQuant35` (chunk-centered 2-pass Hadamard + 3-bit Lloyd-Max + 1-bit QJL) and `Passthrough` codecs, and clean `UnregisterPool` sleep/wake survival.
-- **Pure-Python vLLM V1 connector (`python/shardiokv_vllm/`)**: Zero-C++-ABI `KVConnectorBase_V1` shim speaking UDS + `memfd` (`SCM_RIGHTS`) to `shardiokv-daemon`.
+- **Rust daemon (`crates/shardiokv-daemon`)**: Standalone zero-Python UDS server (`0700` dir, `0600` socket, `SO_PEERCRED` UID verification, constant-time launch-token auth) with zero-copy `memfd` (`SCM_RIGHTS`) shared memory pools, synchronous hard per-salt quotas, LRU eviction + optional `0600` L2 NVMe spillover (`posix_fadvise(POSIX_FADV_DONTNEED)`), native Rust `TurboQuant35`, runtime `dlopen` **cuBLAS GPU-accelerated `KVTC`** (with `rayon` CPU fallback), Phase 2 `DC-Box` sparse block RPCs, and clean `UnregisterPool` sleep/wake survival.
+- **Engine connector shims (zero PyTorch C++ ABI build)**:
+  - **vLLM 0.36.0 (`python/shardiokv_vllm/`)**: live `KVConnectorBase_V1` + Phase 2 `ShardioSparseOffloadClient` (`HiSparse` / `DC-Box` bridge).
+  - **SGLang 1.0.1 (`python/shardiokv_sglang/`)**: live `HiCacheStorage` L3 backend talking to the exact same Rust daemon.
 - **Pluggable codecs**:
   - `Passthrough` — mandatory lossless channel for hybrid recurrent states (e.g. Qwen4-35B-A3B Gated DeltaNet layers) and sink/tail tokens.
   - `TurboQuantStorage` (arXiv:2504.19874) — zero-calibration day-1 default (chunk-centered orthogonal rotation + 3-bit Lloyd-Max + 1-bit QJL).
-  - `KvtcStorage` (arXiv:2511.01815) — calibrated high-density tier (un-RoPE + per-layer PCA + DP bit allocation + DEFLATE/nvCOMP).
+  - `KvtcStorage` (arXiv:2511.01815) — calibrated high-density tier (un-RoPE + per-layer PCA on cuBLAS GPU + DP bit allocation + `flate2` DEFLATE).
 - **Milestone 0 benchmark (`bench/m0_codec_bench/`)**: End-to-end live-model GPU benchmark plus independent RTX 4090 CUDA MLA baseline ([rtx4090-hkv-cuda-mla-baseline.md](bench/m0_codec_bench/results/rtx4090-hkv-cuda-mla-baseline.md)).
 - **KVTC calibration CLI (`python/shardiokv_calibrate.py`)**: One-time per-model un-RoPE + per-layer PCA calibration tool writing compact `.skvcalib` binary artifacts consumed directly by `shardiokv-daemon --codec kvtc --kvtc-calib <path>` (zero Python inside the daemon).
 
-## Live vLLM 0.36.0 + `shardiokv-daemon` E2E Results (`RTX 4090 Laptop`, `Qwen/Qwen3-1.7B`)
+## Live Multi-Engine E2E Results (`RTX 4090 Laptop`)
 
-Verified end-to-end via [test_live_vllm_server_e2e.py](python/tests/test_live_vllm_server_e2e.py) with `enable_prefix_caching=False` (100% of warm KV hits loaded from `shardiokv-daemon` over UDS + zero-copy `memfd`, chunk 0 protected verbatim as `SinkTailVerbatim`, secret passcode `SHARDIO-849201` buried inside middle compressed chunks):
+### 1. Live vLLM 0.36.0 + `shardiokv-daemon` (`Qwen/Qwen3-1.7B`)
 
-| Codec in `shardiokv-daemon` | Stored Bytes (`raw → compressed`) | Effective / Compressed-Chunk Ratio | External Hits | Warm Secret Recall | `cache_salt` Isolation | Daemon Decode p50 (CPU Rust) |
+Verified via [test_live_vllm_server_e2e.py](python/tests/test_live_vllm_server_e2e.py) with `enable_prefix_caching=False` (100% of warm KV hits loaded from `shardiokv-daemon` over UDS + zero-copy `memfd`, chunk 0 protected verbatim as `SinkTailVerbatim`, secret passcode `SHARDIO-849201` buried inside middle compressed chunks):
+
+| Codec in `shardiokv-daemon` | Stored Bytes (`raw → compressed`) | Overall / Compressed-Chunk Ratio | External Hits | Warm Recall | `cache_salt` Isolation | Daemon Decode p50 |
 |---|---:|---:|---:|---:|---:|---:|
 | `Passthrough` | 95.42 MB → 95.42 MB | 1.00× / 1.00× | **364/364** | **Exact** (`SHARDIO-849201`) | **0 leaks** | ~0.05 ms |
-| `TurboQuant35` (zero-calib) | 95.42 MB → 29.02 MB | **3.29×** / **4.06×** | **364/364** | **Exact** (`SHARDIO-849201`) | **0 leaks** | 3.02 ms |
-| `KvtcPerLayer` (`16×` calib, 4.9s) | 95.42 MB → **12.51 MB** | **7.63×** / **17.04×** | **364/364** | **Exact** (`SHARDIO-849201`) | **0 leaks** | 40.5 ms *(single-thread CPU; cuBLAS GPU path next)* |
+| `TurboQuant35` (zero-calib, CPU Rust) | 95.42 MB → 29.02 MB | **3.29×** / **4.06×** | **364/364** | **Exact** (`SHARDIO-849201`) | **0 leaks** | 3.02 ms |
+| `KvtcPerLayer` (`16×` calib, **cuBLAS GPU**) | 95.42 MB → **12.51 MB** | **7.63×** / **17.04×** | **364/364** | **Exact** (`SHARDIO-849201`) | **0 leaks** | **0.85 ms** *(47.5× faster than CPU)* |
+
+### 2. SGLang 1.0.1 `HiCacheStorage` & Phase 2 `DC-Box` Compressed NVMe Sparse Offload
+
+- **SGLang 1.0.1 `HiCacheStorage`** ([test_sglang_hicache_e2e.py](python/tests/test_sglang_hicache_e2e.py)): `PASS` on CUDA against the exact same `shardiokv-daemon` binary — `4.06×` compression, `min_cos = 0.99799`, strict `cache_salt` isolation.
+- **Phase 2 `DC-Box` Compressed NVMe Sparse Offload** ([test_sparse_dcbox_e2e.py](python/tests/test_sparse_dcbox_e2e.py)): `16,384` tokens (`1,024` `B=16` blocks) spilled to `0600` L2 NVMe (`POSIX_FADV_DONTNEED`) at **`3.40×` compressed** — **`99.41%` block pruning**, **`8/8` planted needles**, **`8/8` cross-block `[-1..+4]` spans**, **`37.2 ms`** avg query, strict `cache_salt` isolation.
 
 ## Milestone 0 Live GPU Results (`RTX 4090 Laptop`, `Qwen/Qwen3-1.7B`)
 

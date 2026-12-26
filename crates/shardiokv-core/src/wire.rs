@@ -43,7 +43,7 @@ pub struct TransferSpec {
 }
 
 /// Control-plane requests sent over the authenticated UDS control socket.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WireRequest {
     Hello {
@@ -89,6 +89,34 @@ pub enum WireRequest {
     Purge {
         scope: PurgeScope,
     },
+    /// Phase 2 sparse offload: index cold blocks with `DC-Box` (`B=16`) and store compressed.
+    SparseAppendBlocks {
+        session_id: String,
+        layer_id: u16,
+        pool_id: u32,
+        slot_ids: Vec<u32>,
+        token_offset: u32,
+        tokens_per_block: u16,
+        #[serde(default)]
+        cache_salt: Vec<u8>,
+        #[serde(default)]
+        model_digest: Digest32,
+    },
+    /// Phase 2 sparse offload: prune cold blocks via `DC-Box` (`UB U Midpoint`), decode surviving
+    /// compressed blocks into `dst_slot_ids`, and return coalesced token spans.
+    SparseQueryBlocks {
+        session_id: String,
+        layer_id: u16,
+        query: Vec<f32>,
+        top_ub: usize,
+        top_mid: usize,
+        expand_lo: i32,
+        expand_hi: i32,
+        pool_id: u32,
+        dst_slot_ids: Vec<u32>,
+        #[serde(default)]
+        cache_salt: Vec<u8>,
+    },
     Metrics,
 }
 
@@ -129,6 +157,18 @@ pub enum WireResponse {
     Purged {
         chunks_removed: u64,
         bytes_freed: u64,
+    },
+    SparseAppendAck {
+        blocks_indexed: u32,
+        raw_bytes: u64,
+        compressed_bytes: u64,
+    },
+    SparseQueryResult {
+        total_blocks: u32,
+        selected_blocks: Vec<u32>,
+        token_spans: Vec<(u32, u32)>,
+        prune_ratio: f32,
+        bytes_loaded: u64,
     },
     Metrics(ShardioKvMetrics),
     Error {

@@ -20,6 +20,7 @@ use crate::arena::{ArenaConfig, ArenaError, KvArena};
 use crate::codecs::{decode_with_codec, encode_with_codec};
 use crate::kvtc::{KvtcCalibration, KvtcPerLayerRustCodec};
 use crate::shm::{MappedPool, recv_frame_with_fd, send_frame_with_fd, verify_peer_uid};
+use crate::sparse::SparseSessionStore;
 
 /// Maximum control frame size (16 MiB).
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -44,6 +45,7 @@ struct DaemonState {
     cfg: DaemonConfig,
     arena: KvArena,
     kvtc: Option<KvtcPerLayerRustCodec>,
+    sparse: SparseSessionStore,
     pools: HashMap<u32, MappedPool>,
     last_save_stats: HashMap<u64, (u64, u64)>,
 }
@@ -100,10 +102,12 @@ impl ShardioKvServer {
         let socket_path = cfg.socket_path.clone();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
+        let sparse = SparseSessionStore::new(cfg.head_dim, cfg.n_kv_heads, cfg.l2_dir.clone());
         let state = Arc::new(Mutex::new(DaemonState {
             cfg,
             arena,
             kvtc,
+            sparse,
             pools: HashMap::new(),
             last_save_stats: HashMap::new(),
         }));
@@ -463,10 +467,138 @@ fn dispatch(
         WireRequest::WaitLayer { .. } => WireResponse::Ok,
         WireRequest::Purge { scope } => {
             let mut st = state.lock().unwrap();
-            let (chunks_removed, bytes_freed) = st.arena.purge(&scope);
+            let (mut chunks_removed, bytes_freed) = st.arena.purge(&scope);
+            if let shardiokv_core::PurgeScope::Salt(salt) = &scope {
+                chunks_removed += st.sparse.purge_salt(salt);
+            }
             WireResponse::Purged {
                 chunks_removed,
                 bytes_freed,
+            }
+        }
+        WireRequest::SparseAppendBlocks {
+            session_id,
+            layer_id,
+            pool_id,
+            slot_ids,
+            token_offset,
+            tokens_per_block,
+            cache_salt,
+            ..
+        } => {
+            let mut st = state.lock().unwrap();
+            let slot_bytes = st.cfg.slot_bytes;
+            let codec_id = st.cfg.codec;
+            let mut blocks_raw = Vec::with_capacity(slot_ids.len());
+            for &sid in &slot_ids {
+                let raw = match st.pools.get(&pool_id) {
+                    Some(pool) => match pool.gather_slots(&[sid], slot_bytes) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return WireResponse::Error {
+                                code: "gather_failed".into(),
+                                message: e.to_string(),
+                            };
+                        }
+                    },
+                    None => {
+                        return WireResponse::Error {
+                            code: "unknown_pool".into(),
+                            message: format!("pool {pool_id} not registered"),
+                        };
+                    }
+                };
+                blocks_raw.push(raw);
+            }
+            let DaemonState { sparse, kvtc, .. } = &mut *st;
+            match sparse.append_blocks(
+                &session_id,
+                &cache_salt,
+                layer_id,
+                &blocks_raw,
+                token_offset,
+                tokens_per_block,
+                codec_id,
+                kvtc.as_ref(),
+            ) {
+                Ok((blocks_indexed, raw_bytes, compressed_bytes)) => {
+                    WireResponse::SparseAppendAck {
+                        blocks_indexed,
+                        raw_bytes,
+                        compressed_bytes,
+                    }
+                }
+                Err(e) => WireResponse::Error {
+                    code: "sparse_append_failed".into(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        WireRequest::SparseQueryBlocks {
+            session_id,
+            layer_id,
+            query,
+            top_ub,
+            top_mid,
+            expand_lo,
+            expand_hi,
+            pool_id,
+            dst_slot_ids,
+            cache_salt,
+        } => {
+            let mut st = state.lock().unwrap();
+            let slot_bytes = st.cfg.slot_bytes;
+            let max_blocks = dst_slot_ids.len();
+            let qout = {
+                let DaemonState { sparse, kvtc, .. } = &*st;
+                match sparse.query_blocks(
+                    &session_id,
+                    &cache_salt,
+                    layer_id,
+                    &query,
+                    top_ub,
+                    top_mid,
+                    expand_lo,
+                    expand_hi,
+                    max_blocks,
+                    kvtc.as_ref(),
+                ) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        return WireResponse::Error {
+                            code: "sparse_query_failed".into(),
+                            message: e.to_string(),
+                        };
+                    }
+                }
+            };
+            let Some(pool) = st.pools.get_mut(&pool_id) else {
+                return WireResponse::Error {
+                    code: "unknown_pool".into(),
+                    message: format!("pool {pool_id} not registered"),
+                };
+            };
+            let mut bytes_loaded = 0u64;
+            for (i, blk) in qout.decoded_blocks.iter().enumerate() {
+                if let Err(e) = pool.scatter_slots(&[dst_slot_ids[i]], slot_bytes, blk) {
+                    return WireResponse::Error {
+                        code: "scatter_failed".into(),
+                        message: e.to_string(),
+                    };
+                }
+                bytes_loaded += blk.len() as u64;
+            }
+            let prune_ratio = if qout.total_blocks == 0 {
+                0.0
+            } else {
+                1.0 - (qout.selected_blocks.len() as f32 / qout.total_blocks as f32)
+            };
+            WireResponse::SparseQueryResult {
+                total_blocks: qout.total_blocks,
+                selected_blocks: qout.selected_blocks,
+                token_spans: qout.token_spans,
+                prune_ratio,
+                bytes_loaded,
             }
         }
         WireRequest::Metrics => {

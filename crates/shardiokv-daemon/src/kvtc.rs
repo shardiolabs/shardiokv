@@ -10,11 +10,15 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::Mutex;
 
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
+use rayon::prelude::*;
 use shardiokv_core::{ChannelKind, CodecError, CodecId, Digest32, EncodedChunk};
+
+use crate::cuda_blas::{CudaBlas, GpuBuf};
 
 /// Optimal N(0, 1) Lloyd-Max centroids for 1..=4 bits.
 const LM1: [f32; 2] = [-0.797_884_6, 0.797_884_6];
@@ -170,6 +174,8 @@ pub struct LayerPca {
     pub bit_alloc: Vec<u8>,
     /// Row-major `[d_cat, rank]` orthonormal PCA basis.
     pub basis: Vec<f32>,
+    /// Transposed `[rank, d_cat]` basis for contiguous SIMD CPU encode dot products.
+    pub basis_t: Vec<f32>,
 }
 
 /// Complete per-model KVTC calibration loaded from `.skvcalib`.
@@ -249,6 +255,12 @@ impl KvtcCalibration {
                     basis.push(bf16_to_f32(bf));
                     pos += 2;
                 }
+                let mut basis_t = vec![0.0f32; rank * d_cat];
+                for j in 0..d_cat {
+                    for c in 0..rank {
+                        basis_t[c * d_cat + j] = basis[j * rank + c];
+                    }
+                }
 
                 let lp = LayerPca {
                     d_cat,
@@ -257,6 +269,7 @@ impl KvtcCalibration {
                     stds,
                     bit_alloc,
                     basis,
+                    basis_t,
                 };
                 if is_v == 0 {
                     layers_k.push(lp);
@@ -323,15 +336,30 @@ fn apply_rope_inplace(
     }
 }
 
-/// Native Rust KVTC codec bound to a loaded [`KvtcCalibration`].
+struct GpuKvtcState {
+    blas: CudaBlas,
+    bases_k: Vec<GpuBuf>,
+    bases_v: Vec<GpuBuf>,
+    scratch_a: GpuBuf,
+    scratch_c: GpuBuf,
+}
+
+/// Native Rust KVTC codec bound to a loaded [`KvtcCalibration`] with optional cuBLAS GPU offload
+/// and `rayon`-parallel CPU fallback.
 pub struct KvtcPerLayerRustCodec {
     calib: KvtcCalibration,
     lut: [Vec<f32>; 9],
+    gpu: Option<Mutex<GpuKvtcState>>,
 }
 
 impl KvtcPerLayerRustCodec {
     #[must_use]
     pub fn new(calib: KvtcCalibration) -> Self {
+        Self::with_gpu(calib, true)
+    }
+
+    #[must_use]
+    pub fn with_gpu(calib: KvtcCalibration, enable_gpu: bool) -> Self {
         let lut = [
             vec![],
             centroids_for_bits(1),
@@ -343,12 +371,161 @@ impl KvtcPerLayerRustCodec {
             vec![],
             centroids_for_bits(8),
         ];
-        Self { calib, lut }
+
+        let gpu = if enable_gpu {
+            Self::init_gpu(&calib).map(Mutex::new)
+        } else {
+            None
+        };
+
+        Self { calib, lut, gpu }
+    }
+
+    fn init_gpu(calib: &KvtcCalibration) -> Option<GpuKvtcState> {
+        let blas = CudaBlas::try_load()?;
+        let mut bases_k = Vec::with_capacity(calib.n_layers);
+        let mut bases_v = Vec::with_capacity(calib.n_layers);
+        for l in 0..calib.n_layers {
+            bases_k.push(blas.upload_f32(&calib.layers_k[l].basis)?);
+            bases_v.push(blas.upload_f32(&calib.layers_v[l].basis)?);
+        }
+        let d_cat = calib.n_kv_heads * calib.head_dim;
+        // Reusable scratch for up to 1024 tokens per chunk (~4 MiB)
+        let scratch_elems = 1024 * d_cat;
+        let scratch_a = blas.alloc_f32(scratch_elems)?;
+        let scratch_c = blas.alloc_f32(scratch_elems)?;
+        Some(GpuKvtcState {
+            blas,
+            bases_k,
+            bases_v,
+            scratch_a,
+            scratch_c,
+        })
+    }
+
+    #[must_use]
+    pub fn gpu_enabled(&self) -> bool {
+        self.gpu.is_some()
     }
 
     #[must_use]
     pub fn calib_digest(&self) -> Digest32 {
         self.calib.digest
+    }
+
+    /// Computes `proj [t_len, rank] = centered [t_len, d_cat] @ basis [d_cat, rank]` on GPU cuBLAS
+    /// or `rayon`-parallel CPU fallback.
+    fn project_forward(
+        &self,
+        layer_id: usize,
+        is_v: bool,
+        t_len: usize,
+        centered: &[f32],
+        lp: &LayerPca,
+    ) -> Vec<f32> {
+        let r = lp.rank;
+        let d_cat = lp.d_cat;
+        if let Some(gpu_mu) = &self.gpu
+            && let Ok(mut g) = gpu_mu.lock()
+            && centered.len() <= g.scratch_a.len()
+            && t_len * r <= g.scratch_c.len()
+        {
+            let GpuKvtcState {
+                blas,
+                bases_k,
+                bases_v,
+                scratch_a,
+                scratch_c,
+            } = &mut *g;
+            let basis_gpu = if is_v {
+                &bases_v[layer_id]
+            } else {
+                &bases_k[layer_id]
+            };
+            if blas.copy_h2d(centered, scratch_a).is_some()
+                && blas.sgemm_rm(t_len, r, d_cat, scratch_a, basis_gpu, scratch_c)
+            {
+                let mut proj = vec![0.0f32; t_len * r];
+                if blas.copy_d2h(scratch_c, &mut proj).is_some() {
+                    return proj;
+                }
+            }
+        }
+
+        // Rayon-parallel cache-contiguous CPU fallback using transposed `basis_t [r, d_cat]`
+        let mut proj = vec![0.0f32; t_len * r];
+        proj.par_chunks_mut(r).enumerate().for_each(|(t, out_row)| {
+            let row = &centered[t * d_cat..(t + 1) * d_cat];
+            for (c, out_c) in out_row.iter_mut().enumerate() {
+                let b_col = &lp.basis_t[c * d_cat..(c + 1) * d_cat];
+                let mut acc = 0.0f32;
+                for (&x, &b) in row.iter().zip(b_col) {
+                    acc += x * b;
+                }
+                *out_c = acc;
+            }
+        });
+        proj
+    }
+
+    /// Computes `out [t_len, d_cat] = coeff [t_len, rank] @ basis^T [rank, d_cat] + mean` on GPU
+    /// cuBLAS or `rayon`-parallel CPU fallback.
+    fn project_inverse(
+        &self,
+        layer_id: usize,
+        is_v: bool,
+        t_len: usize,
+        coeff: &[f32],
+        lp: &LayerPca,
+        out_mat: &mut [f32],
+    ) {
+        let r = lp.rank;
+        let d_cat = lp.d_cat;
+        if let Some(gpu_mu) = &self.gpu
+            && let Ok(mut g) = gpu_mu.lock()
+            && coeff.len() <= g.scratch_a.len()
+            && out_mat.len() <= g.scratch_c.len()
+        {
+            let GpuKvtcState {
+                blas,
+                bases_k,
+                bases_v,
+                scratch_a,
+                scratch_c,
+            } = &mut *g;
+            let basis_gpu = if is_v {
+                &bases_v[layer_id]
+            } else {
+                &bases_k[layer_id]
+            };
+            if blas.copy_h2d(coeff, scratch_a).is_some()
+                && blas.sgemm_rm_bt(t_len, d_cat, r, scratch_a, basis_gpu, scratch_c)
+                && blas.copy_d2h(scratch_c, out_mat).is_some()
+            {
+                for row in out_mat.chunks_exact_mut(d_cat) {
+                    for (v, &m) in row.iter_mut().zip(&lp.mean) {
+                        *v += m;
+                    }
+                }
+                return;
+            }
+        }
+
+        // Rayon-parallel CPU fallback
+        out_mat
+            .par_chunks_mut(d_cat)
+            .enumerate()
+            .for_each(|(t, out_row)| {
+                let c_row = &coeff[t * r..(t + 1) * r];
+                for (j, out_val) in out_row.iter_mut().enumerate() {
+                    let mut acc = lp.mean[j];
+                    let b_row = &lp.basis[j * r..(j + 1) * r];
+                    for (&cv, &bv) in c_row.iter().zip(b_row) {
+                        acc += cv * bv;
+                    }
+                    *out_val = acc;
+                }
+            });
     }
 
     /// Encodes a `[2, H, T, D]` BF16 layer chunk at `layer_id` and `rope_offset`.
@@ -415,28 +592,28 @@ impl KvtcPerLayerRustCodec {
         }
 
         let mut bw = BitWriter::with_capacity(raw.len() / 12);
-        for (mat, lp) in [
-            (&k_mat, &self.calib.layers_k[layer_id]),
-            (&v_mat, &self.calib.layers_v[layer_id]),
+        let mut centered = vec![0.0f32; t_len * d_cat];
+        for (is_v, mat, lp) in [
+            (false, &k_mat, &self.calib.layers_k[layer_id]),
+            (true, &v_mat, &self.calib.layers_v[layer_id]),
         ] {
             let r = lp.rank;
-            // Project (mat[t] - mean) @ basis[:, c] / stds[c]
-            let mut centered = vec![0.0f32; d_cat];
             for t in 0..t_len {
-                let row = &mat[t * d_cat..(t + 1) * d_cat];
+                let src = &mat[t * d_cat..(t + 1) * d_cat];
+                let dst = &mut centered[t * d_cat..(t + 1) * d_cat];
                 for j in 0..d_cat {
-                    centered[j] = row[j] - lp.mean[j];
+                    dst[j] = src[j] - lp.mean[j];
                 }
-                for c in 0..r {
+            }
+            let proj = self.project_forward(layer_id, is_v, t_len, &centered, lp);
+            for t in 0..t_len {
+                let p_row = &proj[t * r..(t + 1) * r];
+                for (c, &pv) in p_row.iter().enumerate() {
                     let b = lp.bit_alloc[c];
                     if b == 0 {
                         continue;
                     }
-                    let mut acc = 0.0f32;
-                    for (j, &cv) in centered.iter().enumerate() {
-                        acc += cv * lp.basis[j * r + c];
-                    }
-                    let z = acc / lp.stds[c].max(1e-7);
+                    let z = pv / lp.stds[c].max(1e-7);
                     let q = quantize_scalar(z, &self.lut[usize::from(b)]);
                     bw.write(q, b);
                 }
@@ -502,14 +679,15 @@ impl KvtcPerLayerRustCodec {
         let mut k_mat = vec![0.0f32; t_len * d_cat];
         let mut v_mat = vec![0.0f32; t_len * d_cat];
 
-        for (mat, lp) in [
-            (&mut k_mat, &self.calib.layers_k[layer_id]),
-            (&mut v_mat, &self.calib.layers_v[layer_id]),
+        for (is_v, mat, lp) in [
+            (false, &mut k_mat, &self.calib.layers_k[layer_id]),
+            (true, &mut v_mat, &self.calib.layers_v[layer_id]),
         ] {
             let r = lp.rank;
-            let mut coeff = vec![0.0f32; r];
+            let mut coeff = vec![0.0f32; t_len * r];
             for t in 0..t_len {
-                for (c, slot) in coeff.iter_mut().enumerate() {
+                let c_row = &mut coeff[t * r..(t + 1) * r];
+                for (c, slot) in c_row.iter_mut().enumerate() {
                     let b = lp.bit_alloc[c];
                     if b == 0 {
                         *slot = 0.0;
@@ -518,16 +696,8 @@ impl KvtcPerLayerRustCodec {
                         *slot = self.lut[usize::from(b)][idx] * lp.stds[c];
                     }
                 }
-                let out_row = &mut mat[t * d_cat..(t + 1) * d_cat];
-                for (j, out_val) in out_row.iter_mut().enumerate() {
-                    let mut acc = lp.mean[j];
-                    let b_row = &lp.basis[j * r..(j + 1) * r];
-                    for (&cv, &bv) in coeff.iter().zip(b_row) {
-                        acc += cv * bv;
-                    }
-                    *out_val = acc;
-                }
             }
+            self.project_inverse(layer_id, is_v, t_len, &coeff, lp, mat);
         }
 
         if self.calib.use_unrope {

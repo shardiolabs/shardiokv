@@ -205,6 +205,67 @@ class ShardioKvClient:
         resp = self._rpc({"op": "purge", "scope": {"salt": list(cache_salt)}})
         return int(resp["chunks_removed"]), int(resp["bytes_freed"])
 
+    def sparse_append_blocks(
+        self,
+        *,
+        session_id: str,
+        layer_id: int,
+        pool_id: int,
+        slot_ids: Sequence[int],
+        token_offset: int,
+        tokens_per_block: int = 16,
+        cache_salt: bytes = b"",
+        model_digest: Optional[List[int]] = None,
+    ) -> Tuple[int, int, int]:
+        resp = self._rpc(
+            {
+                "op": "sparse_append_blocks",
+                "session_id": session_id,
+                "layer_id": int(layer_id),
+                "pool_id": int(pool_id),
+                "slot_ids": [int(s) for s in slot_ids],
+                "token_offset": int(token_offset),
+                "tokens_per_block": int(tokens_per_block),
+                "cache_salt": list(cache_salt),
+                "model_digest": model_digest if model_digest is not None else [0] * 32,
+            }
+        )
+        return (
+            int(resp["blocks_indexed"]),
+            int(resp["raw_bytes"]),
+            int(resp["compressed_bytes"]),
+        )
+
+    def sparse_query_blocks(
+        self,
+        *,
+        session_id: str,
+        layer_id: int,
+        query: Sequence[float],
+        top_ub: int,
+        top_mid: int,
+        expand_lo: int,
+        expand_hi: int,
+        pool_id: int,
+        dst_slot_ids: Sequence[int],
+        cache_salt: bytes = b"",
+    ) -> Dict[str, Any]:
+        return self._rpc(
+            {
+                "op": "sparse_query_blocks",
+                "session_id": session_id,
+                "layer_id": int(layer_id),
+                "query": [float(x) for x in query],
+                "top_ub": int(top_ub),
+                "top_mid": int(top_mid),
+                "expand_lo": int(expand_lo),
+                "expand_hi": int(expand_hi),
+                "pool_id": int(pool_id),
+                "dst_slot_ids": [int(s) for s in dst_slot_ids],
+                "cache_salt": list(cache_salt),
+            }
+        )
+
     def metrics(self) -> Dict[str, Any]:
         return self._rpc({"op": "metrics"})
 
