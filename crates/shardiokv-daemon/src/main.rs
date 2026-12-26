@@ -22,8 +22,10 @@ fn main() {
     let mut l1_mib: u64 = 1024;
     let mut per_salt_mib: Option<u64> = None;
     let mut l2_dir: Option<PathBuf> = None;
+    let mut kvtc_calib_path: Option<PathBuf> = None;
     let mut codec = CodecId::TurboQuant35;
     let mut head_dim: usize = 128;
+    let mut n_kv_heads: usize = 8;
     let mut slot_bytes: usize = 16 * 1024;
     let mut retention = RetentionMode::Standard;
 
@@ -50,11 +52,16 @@ fn main() {
                 i += 1;
                 l2_dir = args.get(i).map(PathBuf::from);
             }
+            "--kvtc-calib" => {
+                i += 1;
+                kvtc_calib_path = args.get(i).map(PathBuf::from);
+            }
             "--codec" => {
                 i += 1;
                 codec = match args.get(i).map(String::as_str) {
                     Some("passthrough") => CodecId::Passthrough,
                     Some("turboquant35") => CodecId::TurboQuant35,
+                    Some("kvtc") => CodecId::KvtcPerLayer,
                     other => {
                         eprintln!("unsupported --codec: {other:?}");
                         std::process::exit(2);
@@ -64,6 +71,10 @@ fn main() {
             "--head-dim" => {
                 i += 1;
                 head_dim = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(128);
+            }
+            "--n-kv-heads" => {
+                i += 1;
+                n_kv_heads = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(8);
             }
             "--slot-bytes" => {
                 i += 1;
@@ -117,7 +128,9 @@ fn main() {
         retention,
         codec,
         head_dim,
+        n_kv_heads,
         slot_bytes,
+        kvtc_calib_path,
     };
 
     let mut server = ShardioKvServer::start(cfg).unwrap_or_else(|e| {

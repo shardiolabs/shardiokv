@@ -1,0 +1,569 @@
+//! Native Rust KVTC (`KV Cache Transform Coding`, arXiv:2511.01815) codec.
+//!
+//! Loads a binary `.skvcalib` calibration artifact produced once per model by
+//! `python/shardiokv_calibrate.py` and performs:
+//!   1. Exact inverse RoPE on Keys (using `rope_theta` and `TransferSpec.rope_offset`)
+//!   2. Per-layer PCA projection `(X - mean) @ basis / stds`
+//!   3. DP-allocated variable-bitwidth Lloyd-Max quantization (1/2/3/4/6/8 bits per PC)
+//!   4. Tight bit-packing + fast DEFLATE entropy coding (`flate2`)
+
+use std::fs;
+use std::io::{Read, Write};
+use std::path::Path;
+
+use flate2::Compression;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use shardiokv_core::{ChannelKind, CodecError, CodecId, Digest32, EncodedChunk};
+
+/// Optimal N(0, 1) Lloyd-Max centroids for 1..=4 bits.
+const LM1: [f32; 2] = [-0.797_884_6, 0.797_884_6];
+const LM2: [f32; 4] = [-1.510_417_6, -0.452_780_04, 0.452_780_04, 1.510_417_6];
+const LM3: [f32; 8] = [
+    -2.151_945_6,
+    -1.343_909_3,
+    -0.756_005_2,
+    -0.245_094_2,
+    0.245_094_2,
+    0.756_005_2,
+    1.343_909_3,
+    2.151_945_6,
+];
+const LM4: [f32; 16] = [
+    -2.732_593,
+    -2.069_019_8,
+    -1.618_049_1,
+    -1.256_157_3,
+    -0.942_343_9,
+    -0.656_758_1,
+    -0.388_049_2,
+    -0.128_397_84,
+    0.128_397_84,
+    0.388_049_2,
+    0.656_758_1,
+    0.942_343_9,
+    1.256_157_3,
+    1.618_049_1,
+    2.069_019_8,
+    2.732_593,
+];
+
+#[inline]
+fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits(u32::from(bits) << 16)
+}
+
+#[inline]
+fn f32_to_bf16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let rounding = 0x7FFF + ((bits >> 16) & 1);
+    ((bits.wrapping_add(rounding)) >> 16) as u16
+}
+
+fn centroids_for_bits(bits: u8) -> Vec<f32> {
+    match bits {
+        1 => LM1.to_vec(),
+        2 => LM2.to_vec(),
+        3 => LM3.to_vec(),
+        4 => LM4.to_vec(),
+        6 => (0..64).map(|i| -3.5 + 7.0 * (i as f32) / 63.0).collect(),
+        8 => (0..256).map(|i| -3.5 + 7.0 * (i as f32) / 255.0).collect(),
+        _ => vec![0.0],
+    }
+}
+
+#[inline]
+fn quantize_scalar(val: f32, centroids: &[f32]) -> u8 {
+    // Binary search on sorted centroids
+    let mut lo = 0usize;
+    let mut hi = centroids.len() - 1;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let thresh = 0.5 * (centroids[mid] + centroids[mid + 1]);
+        if val >= thresh {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo as u8
+}
+
+/// Bit-level writer for arbitrary 1..=8 bit streams.
+struct BitWriter {
+    bytes: Vec<u8>,
+    acc: u32,
+    bits_in_acc: u8,
+}
+
+impl BitWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(cap),
+            acc: 0,
+            bits_in_acc: 0,
+        }
+    }
+
+    #[inline]
+    fn write(&mut self, val: u8, bits: u8) {
+        self.acc |= u32::from(val) << self.bits_in_acc;
+        self.bits_in_acc += bits;
+        while self.bits_in_acc >= 8 {
+            self.bytes.push((self.acc & 0xFF) as u8);
+            self.acc >>= 8;
+            self.bits_in_acc -= 8;
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.bits_in_acc > 0 {
+            self.bytes.push((self.acc & 0xFF) as u8);
+        }
+        self.bytes
+    }
+}
+
+/// Bit-level reader matching [`BitWriter`].
+struct BitReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    acc: u32,
+    bits_in_acc: u8,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            acc: 0,
+            bits_in_acc: 0,
+        }
+    }
+
+    #[inline]
+    fn read(&mut self, bits: u8) -> Result<u8, CodecError> {
+        while self.bits_in_acc < bits {
+            if self.pos >= self.bytes.len() {
+                return Err(CodecError::Backend("truncated KVTC bitstream".into()));
+            }
+            self.acc |= u32::from(self.bytes[self.pos]) << self.bits_in_acc;
+            self.pos += 1;
+            self.bits_in_acc += 8;
+        }
+        let mask = (1u32 << bits) - 1;
+        let val = (self.acc & mask) as u8;
+        self.acc >>= bits;
+        self.bits_in_acc -= bits;
+        Ok(val)
+    }
+}
+
+/// One layer's PCA calibration (either K or V).
+#[derive(Debug, Clone)]
+pub struct LayerPca {
+    pub d_cat: usize,
+    pub rank: usize,
+    pub mean: Vec<f32>,
+    pub stds: Vec<f32>,
+    pub bit_alloc: Vec<u8>,
+    /// Row-major `[d_cat, rank]` orthonormal PCA basis.
+    pub basis: Vec<f32>,
+}
+
+/// Complete per-model KVTC calibration loaded from `.skvcalib`.
+#[derive(Debug, Clone)]
+pub struct KvtcCalibration {
+    pub digest: Digest32,
+    pub n_layers: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub rope_theta: f64,
+    pub use_unrope: bool,
+    pub target_ratio: f32,
+    pub layers_k: Vec<LayerPca>,
+    pub layers_v: Vec<LayerPca>,
+}
+
+impl KvtcCalibration {
+    /// Loads and verifies a `.skvcalib` binary calibration file.
+    pub fn load_file(path: &Path) -> Result<Self, CodecError> {
+        let bytes = fs::read(path)
+            .map_err(|e| CodecError::Backend(format!("failed to read {}: {e}", path.display())))?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CodecError> {
+        if bytes.len() < 32 || &bytes[0..4] != b"SKVC" {
+            return Err(CodecError::Backend("invalid .skvcalib magic".into()));
+        }
+        let digest = *blake3::hash(bytes).as_bytes();
+        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        if version != 1 {
+            return Err(CodecError::Backend(format!(
+                "unsupported .skvcalib version {version}"
+            )));
+        }
+        let n_layers = u16::from_le_bytes(bytes[8..10].try_into().unwrap()) as usize;
+        let n_kv_heads = u16::from_le_bytes(bytes[10..12].try_into().unwrap()) as usize;
+        let head_dim = u16::from_le_bytes(bytes[12..14].try_into().unwrap()) as usize;
+        let use_unrope = bytes[14] != 0;
+        let rope_theta = f64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let target_ratio = f32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        let d_cat = n_kv_heads * head_dim;
+
+        let mut pos = 28usize;
+        let mut layers_k = Vec::with_capacity(n_layers);
+        let mut layers_v = Vec::with_capacity(n_layers);
+
+        for _layer in 0..n_layers {
+            for is_v in 0..2 {
+                if pos + 2 > bytes.len() {
+                    return Err(CodecError::Backend("truncated layer header".into()));
+                }
+                let rank = u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
+                pos += 2;
+
+                let need = d_cat * 4 + rank * 4 + rank + d_cat * rank * 2;
+                if pos + need > bytes.len() {
+                    return Err(CodecError::Backend("truncated layer calibration".into()));
+                }
+
+                let mut mean = Vec::with_capacity(d_cat);
+                for _ in 0..d_cat {
+                    mean.push(f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()));
+                    pos += 4;
+                }
+                let mut stds = Vec::with_capacity(rank);
+                for _ in 0..rank {
+                    stds.push(f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()));
+                    pos += 4;
+                }
+                let bit_alloc = bytes[pos..pos + rank].to_vec();
+                pos += rank;
+
+                let mut basis = Vec::with_capacity(d_cat * rank);
+                for _ in 0..(d_cat * rank) {
+                    let bf = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+                    basis.push(bf16_to_f32(bf));
+                    pos += 2;
+                }
+
+                let lp = LayerPca {
+                    d_cat,
+                    rank,
+                    mean,
+                    stds,
+                    bit_alloc,
+                    basis,
+                };
+                if is_v == 0 {
+                    layers_k.push(lp);
+                } else {
+                    layers_v.push(lp);
+                }
+            }
+        }
+
+        Ok(Self {
+            digest,
+            n_layers,
+            n_kv_heads,
+            head_dim,
+            rope_theta,
+            use_unrope,
+            target_ratio,
+            layers_k,
+            layers_v,
+        })
+    }
+}
+
+/// Applies RoPE (`sign = +1.0`) or exact inverse RoPE (`sign = -1.0`) in-place on `k`
+/// of shape `[T, H, D]` (rotate_half convention matching HuggingFace / vLLM).
+fn apply_rope_inplace(
+    k: &mut [f32],
+    t_len: usize,
+    n_heads: usize,
+    head_dim: usize,
+    rope_offset: u32,
+    rope_theta: f64,
+    sign: f32,
+) {
+    let half = head_dim / 2;
+    let mut inv_freq = Vec::with_capacity(half);
+    for i in 0..half {
+        let exp = (2 * i) as f64 / (head_dim as f64);
+        inv_freq.push(1.0 / rope_theta.powf(exp));
+    }
+
+    let mut cos_buf = vec![0.0f32; half];
+    let mut sin_buf = vec![0.0f32; half];
+
+    for t in 0..t_len {
+        let pos = f64::from(rope_offset) + (t as f64);
+        for i in 0..half {
+            let angle = pos * inv_freq[i];
+            cos_buf[i] = angle.cos() as f32;
+            sin_buf[i] = (angle.sin() as f32) * sign;
+        }
+        for h in 0..n_heads {
+            let base = (t * n_heads + h) * head_dim;
+            for i in 0..half {
+                let x1 = k[base + i];
+                let x2 = k[base + half + i];
+                let c = cos_buf[i];
+                let s = sin_buf[i];
+                // rotate_half([x1, x2]) = [-x2, x1]
+                k[base + i] = x1 * c - x2 * s;
+                k[base + half + i] = x2 * c + x1 * s;
+            }
+        }
+    }
+}
+
+/// Native Rust KVTC codec bound to a loaded [`KvtcCalibration`].
+pub struct KvtcPerLayerRustCodec {
+    calib: KvtcCalibration,
+    lut: [Vec<f32>; 9],
+}
+
+impl KvtcPerLayerRustCodec {
+    #[must_use]
+    pub fn new(calib: KvtcCalibration) -> Self {
+        let lut = [
+            vec![],
+            centroids_for_bits(1),
+            centroids_for_bits(2),
+            centroids_for_bits(3),
+            centroids_for_bits(4),
+            vec![],
+            centroids_for_bits(6),
+            vec![],
+            centroids_for_bits(8),
+        ];
+        Self { calib, lut }
+    }
+
+    #[must_use]
+    pub fn calib_digest(&self) -> Digest32 {
+        self.calib.digest
+    }
+
+    /// Encodes a `[2, H, T, D]` BF16 layer chunk at `layer_id` and `rope_offset`.
+    pub fn encode_layer(
+        &self,
+        channel: ChannelKind,
+        layer_id: usize,
+        rope_offset: u32,
+        raw: &[u8],
+    ) -> Result<EncodedChunk, CodecError> {
+        if channel != ChannelKind::AttentionKv {
+            return Err(CodecError::UnsupportedChannel {
+                codec: CodecId::KvtcPerLayer,
+                channel,
+            });
+        }
+        if layer_id >= self.calib.n_layers {
+            return Err(CodecError::Backend(format!(
+                "layer_id {layer_id} out of range (n_layers={})",
+                self.calib.n_layers
+            )));
+        }
+        let h = self.calib.n_kv_heads;
+        let d = self.calib.head_dim;
+        let d_cat = h * d;
+        let tok_bytes = 2 * d_cat * 2; // K + V in BF16
+        if raw.is_empty() || !raw.len().is_multiple_of(tok_bytes) {
+            return Err(CodecError::Backend(format!(
+                "raw len {} not a multiple of token KV bytes {tok_bytes}",
+                raw.len()
+            )));
+        }
+        let t_len = raw.len() / tok_bytes;
+        let half_bytes = raw.len() / 2;
+
+        // Input layout is [2, H, T, D] BF16 -> unpack K and V to [T, H*D] f32
+        let mut k_mat = vec![0.0f32; t_len * d_cat];
+        let mut v_mat = vec![0.0f32; t_len * d_cat];
+        for head in 0..h {
+            for t in 0..t_len {
+                for di in 0..d {
+                    let src_idx = ((head * t_len + t) * d + di) * 2;
+                    let dst_idx = (t * h + head) * d + di;
+                    k_mat[dst_idx] =
+                        bf16_to_f32(u16::from_le_bytes([raw[src_idx], raw[src_idx + 1]]));
+                    v_mat[dst_idx] = bf16_to_f32(u16::from_le_bytes([
+                        raw[half_bytes + src_idx],
+                        raw[half_bytes + src_idx + 1],
+                    ]));
+                }
+            }
+        }
+
+        if self.calib.use_unrope {
+            apply_rope_inplace(
+                &mut k_mat,
+                t_len,
+                h,
+                d,
+                rope_offset,
+                self.calib.rope_theta,
+                -1.0,
+            );
+        }
+
+        let mut bw = BitWriter::with_capacity(raw.len() / 12);
+        for (mat, lp) in [
+            (&k_mat, &self.calib.layers_k[layer_id]),
+            (&v_mat, &self.calib.layers_v[layer_id]),
+        ] {
+            let r = lp.rank;
+            // Project (mat[t] - mean) @ basis[:, c] / stds[c]
+            let mut centered = vec![0.0f32; d_cat];
+            for t in 0..t_len {
+                let row = &mat[t * d_cat..(t + 1) * d_cat];
+                for j in 0..d_cat {
+                    centered[j] = row[j] - lp.mean[j];
+                }
+                for c in 0..r {
+                    let b = lp.bit_alloc[c];
+                    if b == 0 {
+                        continue;
+                    }
+                    let mut acc = 0.0f32;
+                    for (j, &cv) in centered.iter().enumerate() {
+                        acc += cv * lp.basis[j * r + c];
+                    }
+                    let z = acc / lp.stds[c].max(1e-7);
+                    let q = quantize_scalar(z, &self.lut[usize::from(b)]);
+                    bw.write(q, b);
+                }
+            }
+        }
+
+        let packed = bw.finish();
+        // Fast DEFLATE entropy coding (mirrors nvCOMP DEFLATE)
+        let mut enc = ZlibEncoder::new(Vec::with_capacity(packed.len()), Compression::fast());
+        enc.write_all(&packed)
+            .map_err(|e| CodecError::Backend(format!("deflate encode error: {e}")))?;
+        let deflated = enc
+            .finish()
+            .map_err(|e| CodecError::Backend(format!("deflate finish error: {e}")))?;
+
+        // Header: magic(4) + layer_id(2) + t_len(4) + rope_offset(4) + deflated_bytes
+        let mut payload = Vec::with_capacity(14 + deflated.len());
+        payload.extend_from_slice(b"KVTC");
+        payload.extend_from_slice(&(layer_id as u16).to_le_bytes());
+        payload.extend_from_slice(&(t_len as u32).to_le_bytes());
+        payload.extend_from_slice(&rope_offset.to_le_bytes());
+        payload.extend_from_slice(&deflated);
+
+        Ok(EncodedChunk {
+            codec: CodecId::KvtcPerLayer,
+            channel,
+            raw_bytes: raw.len(),
+            payload,
+        })
+    }
+
+    /// Decodes a `KVTC` payload back into `[2, H, T, D]` BF16 bytes (re-applying RoPE at `rope_offset`).
+    pub fn decode_layer(
+        &self,
+        encoded: &EncodedChunk,
+        override_rope_offset: Option<u32>,
+    ) -> Result<Vec<u8>, CodecError> {
+        if encoded.codec != CodecId::KvtcPerLayer {
+            return Err(CodecError::CodecMismatch {
+                expected: CodecId::KvtcPerLayer,
+                actual: encoded.codec,
+            });
+        }
+        let p = &encoded.payload;
+        if p.len() < 14 || &p[0..4] != b"KVTC" {
+            return Err(CodecError::Backend("corrupt KVTC header".into()));
+        }
+        let layer_id = u16::from_le_bytes(p[4..6].try_into().unwrap()) as usize;
+        let t_len = u32::from_le_bytes(p[6..10].try_into().unwrap()) as usize;
+        let stored_offset = u32::from_le_bytes(p[10..14].try_into().unwrap());
+        let rope_offset = override_rope_offset.unwrap_or(stored_offset);
+
+        let mut dec = ZlibDecoder::new(&p[14..]);
+        let mut packed = Vec::new();
+        dec.read_to_end(&mut packed)
+            .map_err(|e| CodecError::Backend(format!("deflate decode error: {e}")))?;
+
+        let h = self.calib.n_kv_heads;
+        let d = self.calib.head_dim;
+        let d_cat = h * d;
+        let mut br = BitReader::new(&packed);
+
+        let mut k_mat = vec![0.0f32; t_len * d_cat];
+        let mut v_mat = vec![0.0f32; t_len * d_cat];
+
+        for (mat, lp) in [
+            (&mut k_mat, &self.calib.layers_k[layer_id]),
+            (&mut v_mat, &self.calib.layers_v[layer_id]),
+        ] {
+            let r = lp.rank;
+            let mut coeff = vec![0.0f32; r];
+            for t in 0..t_len {
+                for (c, slot) in coeff.iter_mut().enumerate() {
+                    let b = lp.bit_alloc[c];
+                    if b == 0 {
+                        *slot = 0.0;
+                    } else {
+                        let idx = usize::from(br.read(b)?);
+                        *slot = self.lut[usize::from(b)][idx] * lp.stds[c];
+                    }
+                }
+                let out_row = &mut mat[t * d_cat..(t + 1) * d_cat];
+                for (j, out_val) in out_row.iter_mut().enumerate() {
+                    let mut acc = lp.mean[j];
+                    let b_row = &lp.basis[j * r..(j + 1) * r];
+                    for (&cv, &bv) in coeff.iter().zip(b_row) {
+                        acc += cv * bv;
+                    }
+                    *out_val = acc;
+                }
+            }
+        }
+
+        if self.calib.use_unrope {
+            apply_rope_inplace(
+                &mut k_mat,
+                t_len,
+                h,
+                d,
+                rope_offset,
+                self.calib.rope_theta,
+                1.0,
+            );
+        }
+
+        // Repack [T, H*D] -> [2, H, T, D] BF16
+        let half_bytes = t_len * d_cat * 2;
+        let mut out = vec![0u8; half_bytes * 2];
+        for head in 0..h {
+            for t in 0..t_len {
+                for di in 0..d {
+                    let dst_idx = ((head * t_len + t) * d + di) * 2;
+                    let src_idx = (t * h + head) * d + di;
+                    out[dst_idx..dst_idx + 2]
+                        .copy_from_slice(&f32_to_bf16(k_mat[src_idx]).to_le_bytes());
+                    out[half_bytes + dst_idx..half_bytes + dst_idx + 2]
+                        .copy_from_slice(&f32_to_bf16(v_mat[src_idx]).to_le_bytes());
+                }
+            }
+        }
+
+        if out.len() != encoded.raw_bytes {
+            return Err(CodecError::LengthMismatch {
+                expected: encoded.raw_bytes,
+                actual: out.len(),
+            });
+        }
+        Ok(out)
+    }
+}

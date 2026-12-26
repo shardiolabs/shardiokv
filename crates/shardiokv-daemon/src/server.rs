@@ -18,6 +18,7 @@ use shardiokv_core::{
 
 use crate::arena::{ArenaConfig, ArenaError, KvArena};
 use crate::codecs::{decode_with_codec, encode_with_codec};
+use crate::kvtc::{KvtcCalibration, KvtcPerLayerRustCodec};
 use crate::shm::{MappedPool, recv_frame_with_fd, send_frame_with_fd, verify_peer_uid};
 
 /// Maximum control frame size (16 MiB).
@@ -33,12 +34,16 @@ pub struct DaemonConfig {
     pub retention: RetentionMode,
     pub codec: CodecId,
     pub head_dim: usize,
+    pub n_kv_heads: usize,
     pub slot_bytes: usize,
+    /// Optional path to a `.skvcalib` file when `codec == CodecId::KvtcPerLayer`.
+    pub kvtc_calib_path: Option<PathBuf>,
 }
 
 struct DaemonState {
     cfg: DaemonConfig,
     arena: KvArena,
+    kvtc: Option<KvtcPerLayerRustCodec>,
     pools: HashMap<u32, MappedPool>,
     last_save_stats: HashMap<u64, (u64, u64)>,
 }
@@ -66,6 +71,20 @@ impl ShardioKvServer {
             other => io::Error::other(other.to_string()),
         })?;
 
+        let kvtc = if let Some(path) = &cfg.kvtc_calib_path {
+            let calib = KvtcCalibration::load_file(path)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            Some(KvtcPerLayerRustCodec::new(calib))
+        } else {
+            None
+        };
+        if cfg.codec == CodecId::KvtcPerLayer && kvtc.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CodecId::KvtcPerLayer requires --kvtc-calib <path>",
+            ));
+        }
+
         if let Some(parent) = cfg.socket_path.parent() {
             fs::create_dir_all(parent)?;
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
@@ -84,6 +103,7 @@ impl ShardioKvServer {
         let state = Arc::new(Mutex::new(DaemonState {
             cfg,
             arena,
+            kvtc,
             pools: HashMap::new(),
             last_save_stats: HashMap::new(),
         }));
@@ -201,6 +221,7 @@ fn handle_connection(stream: UnixStream, state: Arc<Mutex<DaemonState>>) -> io::
                     authenticated = true;
                     let active_codec = match preferred_codec {
                         CodecId::Passthrough | CodecId::TurboQuant35 => preferred_codec,
+                        CodecId::KvtcPerLayer if st.kvtc.is_some() => CodecId::KvtcPerLayer,
                         _ => st.cfg.codec,
                     };
                     send_resp(
@@ -286,6 +307,7 @@ fn dispatch(
             let mut st = state.lock().unwrap();
             let codec_id = st.cfg.codec;
             let head_dim = st.cfg.head_dim;
+            let n_kv_heads = st.cfg.n_kv_heads;
             let slot_bytes = st.cfg.slot_bytes;
             let mut total_raw = 0u64;
             let mut total_comp = 0u64;
@@ -310,13 +332,38 @@ fn dispatch(
                 };
 
                 let t0 = Instant::now();
-                let encoded = match encode_with_codec(codec_id, tr.channel, &raw, head_dim) {
-                    Ok(c) => c,
-                    Err(e) => {
+                let encoded = if codec_id == CodecId::KvtcPerLayer
+                    && tr.channel == shardiokv_core::ChannelKind::AttentionKv
+                {
+                    let Some(kvtc) = st.kvtc.as_ref() else {
                         return WireResponse::Error {
-                            code: "encode_failed".into(),
-                            message: e.to_string(),
+                            code: "missing_calib".into(),
+                            message: "KVTC codec requested without loaded .skvcalib".into(),
                         };
+                    };
+                    match kvtc.encode_layer(
+                        tr.channel,
+                        usize::from(tr.layer_group_id),
+                        tr.rope_offset,
+                        &raw,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return WireResponse::Error {
+                                code: "encode_failed".into(),
+                                message: e.to_string(),
+                            };
+                        }
+                    }
+                } else {
+                    match encode_with_codec(codec_id, tr.channel, &raw, head_dim, n_kv_heads) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return WireResponse::Error {
+                                code: "encode_failed".into(),
+                                message: e.to_string(),
+                            };
+                        }
                     }
                 };
                 let elapsed_us = t0.elapsed().as_micros() as u64;
@@ -348,6 +395,7 @@ fn dispatch(
         WireRequest::StartLoad { transfers, .. } => {
             let mut st = state.lock().unwrap();
             let head_dim = st.cfg.head_dim;
+            let n_kv_heads = st.cfg.n_kv_heads;
             let slot_bytes = st.cfg.slot_bytes;
 
             for tr in transfers {
@@ -367,13 +415,31 @@ fn dispatch(
                     }
                 };
                 let t0 = Instant::now();
-                let decoded = match decode_with_codec(&encoded, head_dim) {
-                    Ok(d) => d,
-                    Err(e) => {
+                let decoded = if encoded.codec == CodecId::KvtcPerLayer {
+                    let Some(kvtc) = st.kvtc.as_ref() else {
                         return WireResponse::Error {
-                            code: "decode_failed".into(),
-                            message: e.to_string(),
+                            code: "missing_calib".into(),
+                            message: "KVTC chunk cannot decode without loaded .skvcalib".into(),
                         };
+                    };
+                    match kvtc.decode_layer(&encoded, Some(tr.rope_offset)) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            return WireResponse::Error {
+                                code: "decode_failed".into(),
+                                message: e.to_string(),
+                            };
+                        }
+                    }
+                } else {
+                    match decode_with_codec(&encoded, head_dim, n_kv_heads) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            return WireResponse::Error {
+                                code: "decode_failed".into(),
+                                message: e.to_string(),
+                            };
+                        }
                     }
                 };
                 let elapsed_us = t0.elapsed().as_micros() as u64;
@@ -467,7 +533,9 @@ mod tests {
             retention: RetentionMode::Standard,
             codec: CodecId::TurboQuant35,
             head_dim,
+            n_kv_heads: 8,
             slot_bytes,
+            kvtc_calib_path: None,
         };
         let mut srv = ShardioKvServer::start(cfg).unwrap();
 

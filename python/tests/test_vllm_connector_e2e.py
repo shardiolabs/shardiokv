@@ -150,11 +150,11 @@ def main() -> None:
             attn_ratio = slot_bytes / attn_comp_b
             assert attn_ratio > 3.5, f"expected >3.5x compression, got {attn_ratio:.2f}x"
 
-            # Verify strict salt isolation
-            matched_a, hit_a = conn.get_num_new_matched_tokens(prompt_tokens, 0, cache_salt=b"tenant-alpha")
-            matched_b, hit_b = conn.get_num_new_matched_tokens(prompt_tokens, 0, cache_salt=b"tenant-beta")
-            assert (matched_a, hit_a) == (16, True)
-            assert (matched_b, hit_b) == (0, False)
+            # Verify strict salt isolation (vLLM V1 returns (matched_tokens, load_async=False))
+            matched_a, async_a = conn.get_num_new_matched_tokens(prompt_tokens, 0, cache_salt=b"tenant-alpha")
+            matched_b, async_b = conn.get_num_new_matched_tokens(prompt_tokens, 0, cache_salt=b"tenant-beta")
+            assert (matched_a, async_a) == (16, False)
+            assert (matched_b, async_b) == (0, False)
 
             # Simulate Keystone engine sleep (unregister memfd slab) -> wake (register fresh slab)
             conn.unregister_kv_caches()
@@ -192,8 +192,8 @@ def main() -> None:
             assert metrics["lookup_hits"] == 2
             removed, freed = conn.client.purge_salt(b"tenant-alpha")
             assert removed == 2 and freed > 0
-            matched_after, hit_after = conn.get_num_new_matched_tokens(prompt_tokens, 0, cache_salt=b"tenant-alpha")
-            assert (matched_after, hit_after) == (0, False)
+            matched_after, async_after = conn.get_num_new_matched_tokens(prompt_tokens, 0, cache_salt=b"tenant-alpha")
+            assert (matched_after, async_after) == (0, False)
 
             conn.close()
             print(

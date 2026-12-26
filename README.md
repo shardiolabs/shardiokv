@@ -22,6 +22,17 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete Phase B codec 
   - `TurboQuantStorage` (arXiv:2504.19874) — zero-calibration day-1 default (chunk-centered orthogonal rotation + 3-bit Lloyd-Max + 1-bit QJL).
   - `KvtcStorage` (arXiv:2511.01815) — calibrated high-density tier (un-RoPE + per-layer PCA + DP bit allocation + DEFLATE/nvCOMP).
 - **Milestone 0 benchmark (`bench/m0_codec_bench/`)**: End-to-end live-model GPU benchmark plus independent RTX 4090 CUDA MLA baseline ([rtx4090-hkv-cuda-mla-baseline.md](bench/m0_codec_bench/results/rtx4090-hkv-cuda-mla-baseline.md)).
+- **KVTC calibration CLI (`python/shardiokv_calibrate.py`)**: One-time per-model un-RoPE + per-layer PCA calibration tool writing compact `.skvcalib` binary artifacts consumed directly by `shardiokv-daemon --codec kvtc --kvtc-calib <path>` (zero Python inside the daemon).
+
+## Live vLLM 0.36.0 + `shardiokv-daemon` E2E Results (`RTX 4090 Laptop`, `Qwen/Qwen3-1.7B`)
+
+Verified end-to-end via [test_live_vllm_server_e2e.py](python/tests/test_live_vllm_server_e2e.py) with `enable_prefix_caching=False` (100% of warm KV hits loaded from `shardiokv-daemon` over UDS + zero-copy `memfd`, chunk 0 protected verbatim as `SinkTailVerbatim`, secret passcode `SHARDIO-849201` buried inside middle compressed chunks):
+
+| Codec in `shardiokv-daemon` | Stored Bytes (`raw → compressed`) | Effective / Compressed-Chunk Ratio | External Hits | Warm Secret Recall | `cache_salt` Isolation | Daemon Decode p50 (CPU Rust) |
+|---|---:|---:|---:|---:|---:|---:|
+| `Passthrough` | 95.42 MB → 95.42 MB | 1.00× / 1.00× | **364/364** | **Exact** (`SHARDIO-849201`) | **0 leaks** | ~0.05 ms |
+| `TurboQuant35` (zero-calib) | 95.42 MB → 29.02 MB | **3.29×** / **4.06×** | **364/364** | **Exact** (`SHARDIO-849201`) | **0 leaks** | 3.02 ms |
+| `KvtcPerLayer` (`16×` calib, 4.9s) | 95.42 MB → **12.51 MB** | **7.63×** / **17.04×** | **364/364** | **Exact** (`SHARDIO-849201`) | **0 leaks** | 40.5 ms *(single-thread CPU; cuBLAS GPU path next)* |
 
 ## Milestone 0 Live GPU Results (`RTX 4090 Laptop`, `Qwen/Qwen3-1.7B`)
 

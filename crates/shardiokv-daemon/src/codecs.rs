@@ -154,6 +154,7 @@ fn unpack_3bit(bytes: &[u8], count: usize, out: &mut [u8]) {
 #[derive(Debug, Clone)]
 pub struct TurboQuant35RustCodec {
     pub head_dim: usize,
+    pub n_kv_heads: usize,
     pub enable_qjl: bool,
     s1: Vec<f32>,
     s2: Vec<f32>,
@@ -161,7 +162,7 @@ pub struct TurboQuant35RustCodec {
 }
 
 impl TurboQuant35RustCodec {
-    pub fn new(head_dim: usize, enable_qjl: bool) -> Result<Self, CodecError> {
+    pub fn new(head_dim: usize, n_kv_heads: usize, enable_qjl: bool) -> Result<Self, CodecError> {
         if head_dim == 0 || !head_dim.is_power_of_two() {
             return Err(CodecError::Backend(format!(
                 "head_dim must be a power of two, got {head_dim}"
@@ -169,6 +170,7 @@ impl TurboQuant35RustCodec {
         }
         Ok(Self {
             head_dim,
+            n_kv_heads: n_kv_heads.max(1),
             enable_qjl,
             s1: rademacher_signs(head_dim, 0x51A0_0001),
             s2: rademacher_signs(head_dim, 0x51A0_0002),
@@ -200,30 +202,49 @@ impl KvCodec for TurboQuant35RustCodec {
         }
         let n_vecs = raw.len() / vec_bytes;
         let sqrt_d = (d as f32).sqrt();
+        // Expect layout [2, H, T, D] (all K grouped by head, then all V grouped by head).
+        // Per-head mean centering is mandatory for QK-Norm / Qwen3 Keys (proven in M0).
+        let k_vecs = if n_vecs >= 2 && n_vecs.is_multiple_of(2) {
+            n_vecs / 2
+        } else {
+            n_vecs
+        };
+        let n_groups = if n_vecs.is_multiple_of(2 * self.n_kv_heads) {
+            2 * self.n_kv_heads
+        } else if n_vecs.is_multiple_of(2) {
+            2
+        } else {
+            1
+        };
+        let vecs_per_group = n_vecs / n_groups;
 
-        // 1. Convert BF16 -> f32 and compute chunk per-coordinate mean
-        let mut mean = vec![0.0f32; d];
+        // 1. Convert BF16 -> f32 and compute one mean vector per (K/V, head) group
+        let mut means = vec![0.0f32; n_groups * d];
         let mut floats = vec![0.0f32; n_vecs * d];
         for v in 0..n_vecs {
+            let g = v / vecs_per_group;
+            let m_off = g * d;
             for i in 0..d {
                 let off = (v * d + i) * 2;
                 let val = bf16_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
                 floats[v * d + i] = val;
-                mean[i] += val;
+                means[m_off + i] += val;
             }
         }
-        let inv_n = 1.0 / (n_vecs as f32);
-        for m in &mut mean {
-            *m *= inv_n;
+        let inv_g = 1.0 / (vecs_per_group as f32);
+        for m in &mut means {
+            *m *= inv_g;
         }
 
-        // Header: magic(4) + n_vecs(4) + dim(2) + flags(2) + mean(dim*2 BF16)
-        let mut payload = Vec::with_capacity(12 + d * 2 + n_vecs * (d / 2 + 4));
-        payload.extend_from_slice(b"TQ35");
+        // Header: magic(4) + n_vecs(4) + k_vecs(4) + dim(2) + n_groups(2) + flags(2) + means(n_groups*d*2)
+        let mut payload = Vec::with_capacity(18 + n_groups * d * 2 + n_vecs * (d / 2 + 4));
+        payload.extend_from_slice(b"TQ37");
         payload.extend_from_slice(&(n_vecs as u32).to_le_bytes());
+        payload.extend_from_slice(&(k_vecs as u32).to_le_bytes());
         payload.extend_from_slice(&(d as u16).to_le_bytes());
+        payload.extend_from_slice(&(n_groups as u16).to_le_bytes());
         payload.extend_from_slice(&(u16::from(self.enable_qjl)).to_le_bytes());
-        for &m in &mean {
+        for &m in &means {
             payload.extend_from_slice(&f32_to_bf16(m).to_le_bytes());
         }
 
@@ -232,6 +253,9 @@ impl KvCodec for TurboQuant35RustCodec {
         let mut idx3 = vec![0u8; d];
 
         for v in 0..n_vecs {
+            let is_k = v < k_vecs;
+            let g = v / vecs_per_group;
+            let mean = &means[g * d..(g + 1) * d];
             let row = &floats[v * d..(v + 1) * d];
             let mut norm_sq = 0.0f32;
             for i in 0..d {
@@ -252,7 +276,7 @@ impl KvCodec for TurboQuant35RustCodec {
             payload.extend_from_slice(&f32_to_bf16(norm).to_le_bytes());
             pack_3bit(&idx3, &mut payload);
 
-            if self.enable_qjl {
+            if self.enable_qjl && is_k {
                 let mut r_sq = 0.0f32;
                 for i in 0..d {
                     let r = buf[i] - (LLOYD_MAX_3B[usize::from(idx3[i])] / sqrt_d);
@@ -265,7 +289,6 @@ impl KvCodec for TurboQuant35RustCodec {
                 }
                 fwht_inplace(&mut res);
                 payload.extend_from_slice(&f32_to_bf16(r_norm).to_le_bytes());
-                // Pack 1-bit signs (d / 8 bytes)
                 for chunk in res.chunks(8) {
                     let mut byte = 0u8;
                     for (bit, &val) in chunk.iter().enumerate() {
@@ -294,24 +317,26 @@ impl KvCodec for TurboQuant35RustCodec {
             });
         }
         let p = &encoded.payload;
-        if p.len() < 12 || &p[0..4] != b"TQ35" {
-            return Err(CodecError::Backend("corrupt TQ35 header".into()));
+        if p.len() < 18 || &p[0..4] != b"TQ37" {
+            return Err(CodecError::Backend("corrupt TQ37 header".into()));
         }
         let n_vecs = u32::from_le_bytes(p[4..8].try_into().unwrap()) as usize;
-        let d = u16::from_le_bytes(p[8..10].try_into().unwrap()) as usize;
-        let has_qjl = u16::from_le_bytes(p[10..12].try_into().unwrap()) != 0;
-        if d != self.head_dim {
+        let k_vecs = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
+        let d = u16::from_le_bytes(p[12..14].try_into().unwrap()) as usize;
+        let n_groups = u16::from_le_bytes(p[14..16].try_into().unwrap()) as usize;
+        let has_qjl = u16::from_le_bytes(p[16..18].try_into().unwrap()) != 0;
+        if d != self.head_dim || n_groups == 0 || !n_vecs.is_multiple_of(n_groups) {
             return Err(CodecError::Backend(format!(
-                "head_dim mismatch: header {d}, codec {}",
-                self.head_dim
+                "invalid TQ37 geometry: dim={d}, n_vecs={n_vecs}, n_groups={n_groups}"
             )));
         }
-        let mut pos = 12usize;
-        if p.len() < pos + d * 2 {
-            return Err(CodecError::Backend("truncated TQ35 mean".into()));
+        let vecs_per_group = n_vecs / n_groups;
+        let mut pos = 18usize;
+        if p.len() < pos + n_groups * d * 2 {
+            return Err(CodecError::Backend("truncated TQ37 means".into()));
         }
-        let mut mean = vec![0.0f32; d];
-        for m in &mut mean {
+        let mut means = vec![0.0f32; n_groups * d];
+        for m in &mut means {
             *m = bf16_to_f32(u16::from_le_bytes([p[pos], p[pos + 1]]));
             pos += 2;
         }
@@ -326,9 +351,12 @@ impl KvCodec for TurboQuant35RustCodec {
         let mut buf = vec![0.0f32; d];
         let mut qjl_buf = vec![0.0f32; d];
 
-        for _ in 0..n_vecs {
+        for v in 0..n_vecs {
+            let is_k = v < k_vecs;
+            let g = v / vecs_per_group;
+            let mean = &means[g * d..(g + 1) * d];
             if pos + 2 + packed3_len > p.len() {
-                return Err(CodecError::Backend("truncated TQ35 vector".into()));
+                return Err(CodecError::Backend("truncated TQ37 vector".into()));
             }
             let norm = bf16_to_f32(u16::from_le_bytes([p[pos], p[pos + 1]]));
             pos += 2;
@@ -339,9 +367,9 @@ impl KvCodec for TurboQuant35RustCodec {
                 buf[i] = LLOYD_MAX_3B[usize::from(idx3[i])] / sqrt_d;
             }
 
-            if has_qjl {
+            if has_qjl && is_k {
                 if pos + 2 + qjl_sign_len > p.len() {
-                    return Err(CodecError::Backend("truncated TQ35 QJL".into()));
+                    return Err(CodecError::Backend("truncated TQ37 QJL".into()));
                 }
                 let r_norm = bf16_to_f32(u16::from_le_bytes([p[pos], p[pos + 1]]));
                 pos += 2;
@@ -384,6 +412,7 @@ pub fn encode_with_codec(
     channel: ChannelKind,
     raw: &[u8],
     head_dim: usize,
+    n_kv_heads: usize,
 ) -> Result<EncodedChunk, CodecError> {
     let effective = if matches!(
         channel,
@@ -397,7 +426,7 @@ pub fn encode_with_codec(
     match effective {
         CodecId::Passthrough => PassthroughCodec.encode(channel, raw),
         CodecId::TurboQuant35 => {
-            let c = TurboQuant35RustCodec::new(head_dim, true)?;
+            let c = TurboQuant35RustCodec::new(head_dim, n_kv_heads, true)?;
             c.encode(channel, raw)
         }
         other => Err(CodecError::Backend(format!(
@@ -407,11 +436,15 @@ pub fn encode_with_codec(
 }
 
 /// Dispatches decoding according to `encoded.codec`.
-pub fn decode_with_codec(encoded: &EncodedChunk, head_dim: usize) -> Result<Vec<u8>, CodecError> {
+pub fn decode_with_codec(
+    encoded: &EncodedChunk,
+    head_dim: usize,
+    n_kv_heads: usize,
+) -> Result<Vec<u8>, CodecError> {
     match encoded.codec {
         CodecId::Passthrough => PassthroughCodec.decode(encoded),
         CodecId::TurboQuant35 => {
-            let c = TurboQuant35RustCodec::new(head_dim, true)?;
+            let c = TurboQuant35RustCodec::new(head_dim, n_kv_heads, true)?;
             c.decode(encoded)
         }
         other => Err(CodecError::Backend(format!(
@@ -427,7 +460,7 @@ mod tests {
     #[test]
     fn turboquant35_rust_roundtrips_bf16_with_high_cosine_and_compression() {
         let d = 128;
-        let n_vecs = 256;
+        let n_vecs = 1024; // 64 tokens x 8 KV heads x (K, V) = 256 KiB BF16 chunk
         let mut raw = Vec::with_capacity(n_vecs * d * 2);
         let mut s = 123456789u64;
         let mut ref_f32 = Vec::with_capacity(n_vecs * d);
@@ -444,7 +477,7 @@ mod tests {
             }
         }
 
-        let codec = TurboQuant35RustCodec::new(d, true).unwrap();
+        let codec = TurboQuant35RustCodec::new(d, 8, true).unwrap();
         let enc = codec.encode(ChannelKind::AttentionKv, &raw).unwrap();
         assert!(
             enc.compression_ratio() > 3.5,
