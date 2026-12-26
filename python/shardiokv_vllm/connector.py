@@ -82,15 +82,21 @@ except Exception:  # Standalone mode without vLLM imported
 
 @dataclass
 class VllmReqTransfer:
-    """Per-request chunk load/save metadata passed from Scheduler to Worker."""
+    """Per-request chunk load/save metadata passed from Scheduler to Worker.
+
+    Supports multi-turn growing-prefix agentic trajectories: a single turn can
+    restore `0..load_chunks` from `shardiokv-daemon` before forward AND asynchronously
+    persist newly computed delta chunks `store_start_chunk..total_chunks` after forward.
+    """
 
     req_id: str
     token_ids: List[int]
-    # Per KV-cache group block IDs (group 0 = attention; optional group 1 = Mamba/GDN)
+    # Per KV-cache group block IDs (group 0..k = Mamba/GDN, attn_group_id = full attention)
     group_block_ids: List[List[int]]
     cache_salt: bytes
-    is_store: bool
-    num_chunks: int
+    load_chunks: int
+    store_start_chunk: int
+    total_chunks: int
 
 
 @dataclass
@@ -529,19 +535,23 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 if self._attn_group_id < len(group_block_ids)
                 else 0
             )
+            total_chunks = min(len(token_ids) // self.chunk_tokens, attn_cap)
             if req_id in self._requests_need_load:
-                n_chunks, salt = self._requests_need_load.pop(req_id)
+                load_chunks, salt = self._requests_need_load.pop(req_id)
                 self._req_salts.pop(req_id, None)
-                n_chunks = min(n_chunks, attn_cap)
-                if n_chunks > 0:
+                self._requests_skip_store.discard(req_id)
+                load_chunks = min(load_chunks, attn_cap)
+                # Load cached prefix 0..load_chunks AND persist any newly appended delta chunks load_chunks..total_chunks!
+                if load_chunks > 0 or total_chunks > load_chunks:
                     meta.requests.append(
                         VllmReqTransfer(
                             req_id=req_id,
                             token_ids=token_ids,
                             group_block_ids=group_block_ids,
                             cache_salt=salt,
-                            is_store=False,
-                            num_chunks=n_chunks,
+                            load_chunks=load_chunks,
+                            store_start_chunk=load_chunks,
+                            total_chunks=total_chunks,
                         )
                     )
             else:
@@ -549,16 +559,16 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 if req_id in self._requests_skip_store:
                     self._requests_skip_store.discard(req_id)
                     continue
-                n_chunks = min(len(token_ids) // self.chunk_tokens, attn_cap)
-                if n_chunks > 0:
+                if total_chunks > 0:
                     meta.requests.append(
                         VllmReqTransfer(
                             req_id=req_id,
                             token_ids=token_ids,
                             group_block_ids=group_block_ids,
                             cache_salt=salt,
-                            is_store=True,
-                            num_chunks=n_chunks,
+                            load_chunks=0,
+                            store_start_chunk=0,
+                            total_chunks=total_chunks,
                         )
                     )
 
@@ -713,7 +723,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         attn_layers = self._iter_attention_layers(forward_context)
 
         for req in metadata.requests:
-            if req.is_store or req.num_chunks <= 0:
+            if req.load_chunks <= 0:
                 continue
             attn_blocks = req.group_block_ids[self._attn_group_id]
 
@@ -724,7 +734,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     req.token_ids,
                     cache_salt=req.cache_salt,
                     layer_group_id=lid,
-                    max_chunks=req.num_chunks,
+                    max_chunks=req.load_chunks,
                 )
                 for start_ci in range(0, len(keys), max_batch_chunks):
                     end_ci = min(len(keys), start_ci + max_batch_chunks)
@@ -756,7 +766,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
             # 2. Load ALL hybrid Mamba/GDN recurrent state groups 100% LOSSLESS (O(1) boundary checkpoint!).
             if self._mamba_groups and self._mamba_pool is not None:
-                last_ci = req.num_chunks - 1
+                last_ci = req.load_chunks - 1
                 for m_gid, m_bs, m_lnames in self._mamba_groups:
                     if m_gid >= len(req.group_block_ids) or m_bs <= 0:
                         continue
@@ -879,30 +889,36 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         max_batch_chunks = max(1, self._pool.num_slots // cb)
 
         for req in metadata.requests:
-            if not req.is_store or req.num_chunks <= 0:
+            if req.total_chunks <= req.store_start_chunk:
                 continue
             attn_blocks = req.group_block_ids[self._attn_group_id]
-            keys = self._chunk_keys_for_request(
+            all_keys = self._chunk_keys_for_request(
                 req.token_ids,
                 cache_salt=req.cache_salt,
                 layer_group_id=lid,
-                max_chunks=req.num_chunks,
+                max_chunks=req.total_chunks,
             )
-            total_blocks = len(keys) * cb
-            # Single GPU -> CPU copy for the entire layer!
-            kv_all_cpu = self._gather_attn_blocks_cpu(kv_layer, attn_blocks[:total_blocks])
-            chunk_blobs = self._pack_chunks_k_then_v(kv_all_cpu, len(keys), cb)
+            delta_start = req.store_start_chunk
+            delta_keys = all_keys[delta_start:]
+            if not delta_keys:
+                continue
+            blk_start = delta_start * cb
+            blk_end = req.total_chunks * cb
+            # Single GPU -> CPU copy for ONLY the newly computed delta chunks!
+            kv_delta_cpu = self._gather_attn_blocks_cpu(kv_layer, attn_blocks[blk_start:blk_end])
+            chunk_blobs = self._pack_chunks_k_then_v(kv_delta_cpu, len(delta_keys), cb)
 
-            for start_ci in range(0, len(keys), max_batch_chunks):
-                end_ci = min(len(keys), start_ci + max_batch_chunks)
+            for batch_off in range(0, len(delta_keys), max_batch_chunks):
+                batch_end = min(len(delta_keys), batch_off + max_batch_chunks)
                 transfers = []
-                joined = b"".join(chunk_blobs[start_ci:end_ci])
+                joined = b"".join(chunk_blobs[batch_off:batch_end])
                 self._pool.mm[: len(joined)] = joined
-                for bi, ci in enumerate(range(start_ci, end_ci)):
+                for bi, rel_i in enumerate(range(batch_off, batch_end)):
+                    ci = delta_start + rel_i
                     s0 = bi * cb
                     transfers.append(
                         {
-                            "key": keys[ci],
+                            "key": delta_keys[rel_i],
                             "channel": self._chunk_channel(ci),
                             "pool_id": self._pool_id,
                             "slot_ids": list(range(s0, s0 + cb)),
@@ -924,9 +940,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             return
 
         for req in metadata.requests:
-            if not req.is_store or req.num_chunks <= 0:
+            if req.total_chunks <= req.store_start_chunk or req.total_chunks <= 0:
                 continue
-            last_ci = req.num_chunks - 1
+            last_ci = req.total_chunks - 1
             for m_gid, m_bs, m_lnames in self._mamba_groups:
                 if m_gid >= len(req.group_block_ids) or m_bs <= 0:
                     continue
