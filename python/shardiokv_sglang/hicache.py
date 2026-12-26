@@ -2,11 +2,23 @@
 
 Eliminates SGLang's PyTorch/LMCache wheel ABI coupling: pure Python stdlib + zero-copy `memfd`
 (`SCM_RIGHTS`) slab speaking to the exact same compiled Rust `shardiokv-daemon` binary used by vLLM.
+
+Usage with SGLang 1.0.1 (`--enable-hierarchical-cache`):
+    --hicache-storage-backend dynamic
+    --hicache-storage-backend-extra-config '{
+        "backend_name": "shardiokv",
+        "module_path": "shardiokv_sglang.hicache",
+        "class_name": "ShardioHiCacheStorage",
+        "socket_path": "/run/shardiokv/shardiokv.sock",
+        "token_file": "/run/shardiokv/launch.token",
+        "codec": "TurboQuant35"
+    }'
 """
 
 from __future__ import annotations
 
 import hashlib
+import threading
 from pathlib import Path
 from typing import Any, List, Optional, Sequence
 
@@ -34,6 +46,7 @@ class ShardioHiCacheStorage(HiCacheStorage):
     def __init__(
         self,
         storage_config: Optional[Any] = None,
+        dynamic_kwargs: Optional[Any] = None,
         *,
         socket_path: Optional[str | Path] = None,
         token_file: Optional[str | Path] = None,
@@ -46,6 +59,7 @@ class ShardioHiCacheStorage(HiCacheStorage):
         preferred_codec: str = "TurboQuant35",
         cache_salt: bytes = b"",
     ):
+        _ = dynamic_kwargs
         extra = (getattr(storage_config, "extra_config", None) or {}) if storage_config else {}
         sock = socket_path or extra.get("socket_path")
         tfile = token_file or extra.get("token_file")
@@ -60,11 +74,13 @@ class ShardioHiCacheStorage(HiCacheStorage):
         self.head_dim = int(extra.get("head_dim", head_dim))
         self.n_kv_heads = int(extra.get("n_kv_heads", n_kv_heads))
         self.preferred_codec = str(extra.get("codec", preferred_codec))
-        self.default_salt = bytes(extra.get("cache_salt", cache_salt))
+        raw_salt = extra.get("cache_salt", cache_salt)
+        self.default_salt = raw_salt.encode("utf-8") if isinstance(raw_salt, str) else bytes(raw_salt)
+        self.mem_pool_host: Optional[Any] = None
 
         self.layout = {
             "engine_kind": "sglang",
-            "dtype": "bf16",
+            "dtype": str(extra.get("dtype", "bf16")),
             "layout_tag": "HICACHE_PAGE",
             "tp_size": int(getattr(storage_config, "tp_size", 1)) if storage_config else 1,
             "kv_rank": int(getattr(storage_config, "tp_rank", 0)) if storage_config else 0,
@@ -75,15 +91,62 @@ class ShardioHiCacheStorage(HiCacheStorage):
             repr(sorted(self.layout.items())).encode("utf-8")
         ).digest()
 
-        self.client = ShardioKvClient(sock, tok)
+        self._lock = threading.Lock()
+        self.client = ShardioKvClient(sock, tok, timeout_s=60.0)
         self.hello_ack = self.client.hello(
             engine_id=f"sglang:{model}",
             layout=self.layout,
             preferred_codec=self.preferred_codec,
         )
         self._pool_id = 101
+        self._pool: Optional[MemfdPool] = MemfdPool(
+            self.pool_slots, self.slot_bytes, name="shardiokv_sglang_slab"
+        )
+        self.client.register_memfd_pool(self._pool_id, self._pool)
+
+    def _ensure_pool_for_page_bytes(self, page_bytes: int) -> int:
+        """Resize/re-register the memfd pool cleanly if SGLang's page size differs from default slot_bytes."""
+        if page_bytes <= 0:
+            raise ValueError(f"Invalid SGLang page_bytes={page_bytes}")
+        if (
+            self._pool is not None
+            and page_bytes % self.slot_bytes == 0
+            and (page_bytes // self.slot_bytes) <= self._pool.num_slots
+        ):
+            return page_bytes // self.slot_bytes
+        # Re-register pool with exact page_bytes per slot (up to 32 pages per batch).
+        if self._pool is not None:
+            self.client.unregister_pool(self._pool_id)
+            self._pool.close()
+            self._pool_id += 1
+        self.slot_bytes = page_bytes
+        slots = max(4, min(32, (64 * 1024 * 1024) // max(page_bytes, 1)))
+        self.pool_slots = slots
         self._pool = MemfdPool(self.pool_slots, self.slot_bytes, name="shardiokv_sglang_slab")
         self.client.register_memfd_pool(self._pool_id, self._pool)
+        return 1
+
+    def register_mem_pool_host(self, mem_pool_host: Any) -> None:
+        self.mem_pool_host = mem_pool_host
+        try:
+            dummy = mem_pool_host.get_dummy_flat_data_page()
+            if dummy is not None and hasattr(dummy, "nbytes") and dummy.nbytes > 0:
+                with self._lock:
+                    self._ensure_pool_for_page_bytes(int(dummy.nbytes))
+        except Exception:
+            pass
+
+    def _resolve_channel(self, tensor_or_bytes: Any, channel: Optional[str]) -> str:
+        if channel is not None:
+            return channel
+        # Keep non-BF16 (e.g. FP8) pages lossless verbatim; BF16 pages matching codec alignment use AttentionKv.
+        if torch is not None and isinstance(tensor_or_bytes, torch.Tensor):
+            if tensor_or_bytes.dtype != torch.bfloat16:
+                return "SinkTailVerbatim"
+            # TurboQuant35 expects exact multiple of 2 * head_dim * 2 bytes (K+V pairs of head_dim bf16).
+            if tensor_or_bytes.nbytes % (4 * self.head_dim) != 0:
+                return "SinkTailVerbatim"
+        return "AttentionKv"
 
     def _key_bytes(self, key: str, salt: Optional[bytes] = None) -> List[int]:
         eff_salt = self.default_salt if salt is None else salt
@@ -113,12 +176,15 @@ class ShardioHiCacheStorage(HiCacheStorage):
 
     # -- SGLang HiCacheStorage abstract API ----------------------------------
     def exists(self, key: str, salt: Optional[bytes] = None) -> bool:
-        return self.client.batch_exists([self._key_bytes(key, salt=salt)])[0]
+        with self._lock:
+            return self.client.batch_exists([self._key_bytes(key, salt=salt)])[0]
 
     def batch_exists(self, keys: Sequence[str], extra_info: Optional[Any] = None) -> int:
+        _ = extra_info
         if not keys:
             return 0
-        present = self.client.batch_exists([self._key_bytes(k) for k in keys])
+        with self._lock:
+            present = self.client.batch_exists([self._key_bytes(k) for k in keys])
         hits = 0
         for ok in present:
             if ok:
@@ -135,35 +201,36 @@ class ShardioHiCacheStorage(HiCacheStorage):
         target_sizes: Optional[Any] = None,
         *,
         layer_group_id: int = 0,
-        channel: str = "AttentionKv",
+        channel: Optional[str] = None,
         salt: Optional[bytes] = None,
     ) -> bool:
         _ = (target_location, target_sizes)
         if value is None:
             return False
         raw = self._tensor_to_bytes(value)
-        n_slots = len(raw) // self.slot_bytes
-        if n_slots == 0 or len(raw) != n_slots * self.slot_bytes:
-            raise ValueError(f"SGLang page len {len(raw)} not a multiple of slot_bytes {self.slot_bytes}")
-        slot_ids = list(range(n_slots))
-        for s in slot_ids:
-            self._pool.write_slot(s, raw[s * self.slot_bytes : (s + 1) * self.slot_bytes])
+        ch = self._resolve_channel(value, channel)
         eff_salt = self.default_salt if salt is None else salt
-        op_id = self.client.start_save(
-            [
-                {
-                    "key": self._key_bytes(key, salt=eff_salt),
-                    "channel": channel,
-                    "pool_id": self._pool_id,
-                    "slot_ids": slot_ids,
-                    "layer_group_id": layer_group_id,
-                    "rope_offset": 0,
-                    "cache_salt": list(eff_salt),
-                    "model_digest": list(self.model_digest),
-                }
-            ]
-        )
-        self.client.wait_save(op_id)
+        with self._lock:
+            n_slots = self._ensure_pool_for_page_bytes(len(raw))
+            assert self._pool is not None
+            slot_ids = list(range(n_slots))
+            for s in slot_ids:
+                self._pool.write_slot(s, raw[s * self.slot_bytes : (s + 1) * self.slot_bytes])
+            op_id = self.client.start_save(
+                [
+                    {
+                        "key": self._key_bytes(key, salt=eff_salt),
+                        "channel": ch,
+                        "pool_id": self._pool_id,
+                        "slot_ids": slot_ids,
+                        "layer_group_id": layer_group_id,
+                        "rope_offset": 0,
+                        "cache_salt": list(eff_salt),
+                        "model_digest": list(self.model_digest),
+                    }
+                ]
+            )
+            self.client.wait_save(op_id, timeout_ms=0)
         return True
 
     def get(
@@ -174,33 +241,36 @@ class ShardioHiCacheStorage(HiCacheStorage):
         *,
         n_slots: int = 1,
         layer_group_id: int = 0,
-        channel: str = "AttentionKv",
+        channel: Optional[str] = None,
         salt: Optional[bytes] = None,
     ) -> Any:
         _ = target_sizes
-        if not self.exists(key, salt=salt):
-            return None
-        if target_location is not None and torch is not None and isinstance(target_location, torch.Tensor):
-            n_slots = (target_location.numel() * target_location.element_size()) // self.slot_bytes
-        slot_ids = list(range(max(1, n_slots)))
         eff_salt = self.default_salt if salt is None else salt
-        op_id = self.client.start_load(
-            request_id=f"sglang:{key[:16]}",
-            transfers=[
-                {
-                    "key": self._key_bytes(key, salt=eff_salt),
-                    "channel": channel,
-                    "pool_id": self._pool_id,
-                    "slot_ids": slot_ids,
-                    "layer_group_id": layer_group_id,
-                    "rope_offset": 0,
-                    "cache_salt": list(eff_salt),
-                    "model_digest": list(self.model_digest),
-                }
-            ],
-        )
-        self.client.wait_layer(op_id, layer_group_id)
-        raw = b"".join(self._pool.read_slot(s) for s in slot_ids)
+        ch = self._resolve_channel(target_location, channel)
+        with self._lock:
+            if not self.client.batch_exists([self._key_bytes(key, salt=eff_salt)])[0]:
+                return None
+            if target_location is not None and torch is not None and isinstance(target_location, torch.Tensor):
+                n_slots = self._ensure_pool_for_page_bytes(int(target_location.nbytes))
+            assert self._pool is not None
+            slot_ids = list(range(max(1, n_slots)))
+            op_id = self.client.start_load(
+                request_id=f"sglang:{key[:16]}",
+                transfers=[
+                    {
+                        "key": self._key_bytes(key, salt=eff_salt),
+                        "channel": ch,
+                        "pool_id": self._pool_id,
+                        "slot_ids": slot_ids,
+                        "layer_group_id": layer_group_id,
+                        "rope_offset": 0,
+                        "cache_salt": list(eff_salt),
+                        "model_digest": list(self.model_digest),
+                    }
+                ],
+            )
+            self.client.wait_layer(op_id, layer_group_id)
+            raw = b"".join(self._pool.read_slot(s) for s in slot_ids)
         return self._bytes_to_tensor(raw, target=target_location)
 
     def batch_set(
@@ -231,9 +301,14 @@ class ShardioHiCacheStorage(HiCacheStorage):
             out.append(self.get(k, target_location=tgt))
         return out
 
+    def clear(self) -> None:
+        with self._lock:
+            self.client.purge_salt(self.default_salt)
+
     def close(self) -> None:
-        if self._pool is not None:
-            self.client.unregister_pool(self._pool_id)
-            self._pool.close()
-            self._pool = None
-        self.client.close()
+        with self._lock:
+            if self._pool is not None:
+                self.client.unregister_pool(self._pool_id)
+                self._pool.close()
+                self._pool = None
+            self.client.close()

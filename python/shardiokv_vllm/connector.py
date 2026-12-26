@@ -17,9 +17,19 @@ Features:
 - Zero PyTorch C++ ABI build: pure Python stdlib + UDS + `memfd` (`SCM_RIGHTS`).
 - Batched per-layer GPU<->CPU copies and batched `StartSave`/`StartLoad` UDS RPCs
   (exploiting Rayon multi-core parallel compression/decompression in `shardiokv-daemon`).
-- Hybrid model safety (e.g. Qwen3.8-27B / Qwen4-35B-A3B): full-attention KV layers use
-  compressed `AttentionKv` (with chunk 0 verbatim `SinkTailVerbatim`), while linear-attention /
-  Mamba / Gated DeltaNet recurrent state groups stay 100% lossless on `RecurrentState`.
+- Multi-group heterogeneous attention (`SupportsHMA`):
+  - Full-attention BF16 groups: compressed `AttentionKv` (`TurboQuant35` / `KvtcPerLayer`),
+    with chunk 0 verbatim (`SinkTailVerbatim`) to protect attention sinks.
+  - Sliding-window attention (SWA) & mixed `head_dim` groups (e.g., Gemma 4 26B/31B,
+    Muse-Glimmer-1.5, GPT-OSS, MiMo): per-group `memfd` pools, trailing-window null-block
+    skipping, and boundary-window verification on prefix probe.
+  - Quantized KV dtypes (`fp8` / `fp8_e4m3` / `nvfp4_swa_fp8`) and 3D MLA latent caches
+    (DeepSeek-V4.1, GLM-5.3): bit-exact lossless storage (`SinkTailVerbatim`) with zero
+    re-quantization loss.
+  - Hybrid recurrent groups (Mamba / GDN / PLE short-conv, e.g. Qwen3.8, Qwen4, Nemotron):
+    100% lossless O(1) boundary checkpoints with disjoint `layer_group_id` namespaces.
+  - Multi-GPU tensor parallelism (`TP > 1`): per-rank `tp_size` / `kv_rank` layout keying.
+  - Speculative drafter layers (`mtp` / `dflash` / `dspark` / `eagle`): isolated namespace.
 """
 
 from __future__ import annotations
@@ -81,6 +91,26 @@ except Exception:  # Standalone mode without vLLM imported
 
 
 @dataclass
+class AttnGroupSpec:
+    """Per-KV-cache-group descriptor supporting heterogeneous attention, SWA, FP8/NVFP4, and MLA."""
+
+    group_id: int
+    block_size: int
+    layer_names: List[str]
+    sliding_window: Optional[int] = None
+    is_mla: bool = False
+    is_draft: bool = False
+    kv_dtype: str = "bf16"
+    n_kv_heads: int = 0
+    head_dim: int = 0
+    slot_bytes: int = 0
+    pool_id: int = 1
+    pool: Optional[MemfdPool] = None
+    chunk_blocks: int = 1
+    use_compressed: bool = True
+
+
+@dataclass
 class VllmReqTransfer:
     """Per-request chunk load/save metadata passed from Scheduler to Worker.
 
@@ -91,7 +121,6 @@ class VllmReqTransfer:
 
     req_id: str
     token_ids: List[int]
-    # Per KV-cache group block IDs (group 0..k = Mamba/GDN, attn_group_id = full attention)
     group_block_ids: List[List[int]]
     cache_salt: bytes
     load_chunks: int
@@ -104,8 +133,33 @@ class ShardioKVConnectorMetadata(KVConnectorMetadata):
     requests: List[VllmReqTransfer] = field(default_factory=list)
 
 
+def _normalize_dtype_tag(raw_dtype: Any, fallback: str = "bf16") -> str:
+    if raw_dtype is None:
+        return fallback
+    s = str(raw_dtype).lower()
+    if "nvfp4" in s or "fp4" in s:
+        return "nvfp4"
+    if "fp8" in s or "float8" in s or "e4m3" in s or "e5m2" in s:
+        return "fp8"
+    if "uint8" in s:
+        # vLLM stores FP8/NVFP4 packed caches in uint8 when native float8 dtype isn't used.
+        return "fp8"
+    if "bfloat16" in s or "bf16" in s:
+        return "bf16"
+    if "float16" in s or "fp16" in s or "half" in s:
+        return "fp16"
+    if "float32" in s or "fp32" in s:
+        return "fp32"
+    return fallback
+
+
+def _is_draft_layer_name(layer_name: str) -> bool:
+    low = layer_name.lower()
+    return any(tok in low for tok in (".mtp.", "mtp_layers", "draft_model", "dflash", "dspark", "eagle"))
+
+
 class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
-    """Production vLLM V1 KVConnectorBase_V1 (+ HMA hybrid support) talking to `shardiokv-daemon`."""
+    """Production vLLM V1 KVConnectorBase_V1 (+ HMA hybrid/SWA/FP8/MLA/TP) talking to `shardiokv-daemon`."""
 
     if _HAS_VLLM:
         _cache_hit_source = CacheHitSource.HOST
@@ -128,14 +182,21 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         slot_bytes: Optional[int] = None,
         pool_slots: int = 256,
         preferred_codec: Optional[str] = None,
+        tp_size: Optional[int] = None,
+        kv_rank: Optional[int] = None,
     ):
         self._standalone = vllm_config is None
+        self._attn_groups: List[AttnGroupSpec] = []
+        self._layer_to_group: Dict[str, AttnGroupSpec] = {}
+        self._primary_attn_group: Optional[AttnGroupSpec] = None
         self._attn_group_id: int = 0
-        self._mamba_groups: List[Tuple[int, int, List[str]]] = []
         self._attn_block_size: int = 16
         self._attn_layer_names: List[str] = []
+        self._mamba_groups: List[Tuple[int, int, List[str]]] = []
+        self._indexer_group_id: int = 0
         self._indexer_layer_names: List[str] = []
         self._probe_layer_id: int = 0
+        self._probe_group: Optional[AttnGroupSpec] = None
         self._registered_kv_caches: Dict[str, Any] = {}
         self._mamba_pool_id: int = 1000
         self._mamba_pool: Optional[MemfdPool] = None
@@ -145,6 +206,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._aux_pool: Optional[MemfdPool] = None
         self._aux_slot_bytes: int = 0
         self._aux_pool_slots: int = 64
+        self._next_attn_pool_id: int = 1
+        self._extra_pool_slots_override: Optional[int] = None
+        self._layer_name_to_id: Dict[str, int] = {}
+
+        resolved_tp_size = int(tp_size or 1)
+        resolved_kv_rank = int(kv_rank or 0)
 
         if not self._standalone:
             super().__init__(
@@ -161,18 +228,63 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 )
             launch_token_hex = Path(token_file).read_text(encoding="utf-8").strip()
             preferred_codec = extra.get("codec", "TurboQuant35")
+            if "pool_slots" in extra:
+                self._extra_pool_slots_override = int(extra["pool_slots"])
+
+            # Resolve real multi-GPU tensor parallel world size and rank.
+            try:
+                from vllm.distributed import (
+                    get_tensor_model_parallel_rank,
+                    get_tensor_model_parallel_world_size,
+                )
+
+                resolved_tp_size = int(get_tensor_model_parallel_world_size())
+                resolved_kv_rank = int(get_tensor_model_parallel_rank())
+            except Exception:
+                pc = getattr(vllm_config, "parallel_config", None)
+                resolved_tp_size = int(getattr(pc, "tensor_parallel_size", 1)) if pc is not None else 1
+                resolved_kv_rank = 0
+
             self._block_size = int(vllm_config.cache_config.block_size)
             self._attn_block_size = self._block_size
             self._chunk_blocks = int(extra.get("chunk_blocks", 4))
 
-            # Inspect ALL KV cache groups to support pure attention, hybrid GDN/Mamba, and Qwen4 QSA+Indexer models.
+            mc = vllm_config.model_config
+            model_id = str(mc.model)
+            hf = mc.hf_text_config
+            n_layers = int(hf.num_hidden_layers)
+            hf_n_kv_heads = int(getattr(hf, "num_key_value_heads", hf.num_attention_heads))
+            hf_head_dim = int(getattr(hf, "head_dim", hf.hidden_size // hf.num_attention_heads))
+            cache_kv_dtype_cfg = str(getattr(vllm_config.cache_config, "cache_dtype", "auto"))
+            model_dtype_tag = _normalize_dtype_tag(getattr(mc, "dtype", None), "bf16")
+            default_kv_dtype = (
+                model_dtype_tag if cache_kv_dtype_cfg == "auto" else _normalize_dtype_tag(cache_kv_dtype_cfg, model_dtype_tag)
+            )
+
+            # Inspect ALL KV cache groups: pure attention, SWA + global heterogeneous head_dim,
+            # FP8/NVFP4, 3D MLA, hybrid GDN/Mamba/PLE, QSA indexer, and speculative draft groups.
             groups = getattr(kv_cache_config, "kv_cache_groups", None) or []
             if os.environ.get("SHARDIOKV_DEBUG"):
                 g_summary = [
-                    (gid, type(getattr(g, "kv_cache_spec", None)).__name__, getattr(getattr(g, "kv_cache_spec", None), "block_size", None), list(getattr(g, "layer_names", []) or [])[:2])
+                    (
+                        gid,
+                        type(getattr(g, "kv_cache_spec", None)).__name__,
+                        getattr(getattr(g, "kv_cache_spec", None), "block_size", None),
+                        getattr(getattr(g, "kv_cache_spec", None), "sliding_window", None),
+                        getattr(getattr(g, "kv_cache_spec", None), "head_size", None),
+                        getattr(getattr(g, "kv_cache_spec", None), "dtype", None),
+                        list(getattr(g, "layer_names", []) or [])[:2],
+                    )
                     for gid, g in enumerate(groups)
                 ]
-                print(f"[SHARDIOKV_DBG groups] prefix_cacheable={getattr(kv_cache_config, 'prefix_cacheable_group_ids', None)} groups={g_summary}", flush=True)
+                print(
+                    f"[SHARDIOKV_DBG groups] tp={resolved_kv_rank}/{resolved_tp_size} "
+                    f"prefix_cacheable={getattr(kv_cache_config, 'prefix_cacheable_group_ids', None)} "
+                    f"groups={g_summary}",
+                    flush=True,
+                )
+
+            prefix_cacheable = getattr(kv_cache_config, "prefix_cacheable_group_ids", None)
             for gid, grp in enumerate(groups):
                 spec = getattr(grp, "kv_cache_spec", None)
                 spec_name = type(spec).__name__.lower() if spec is not None else ""
@@ -191,44 +303,115 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 )
                 if is_recurrent:
                     self._mamba_groups.append((gid, bs, layer_names))
-                elif is_transient_small:
                     continue
-                else:
-                    attn_only = [ln for ln in layer_names if "indexer" not in ln and "compressed_key" not in ln]
-                    idx_only = [ln for ln in layer_names if "indexer" in ln or "compressed_key" in ln]
-                    if attn_only:
-                        self._attn_group_id = gid
-                        self._attn_block_size = bs
-                        self._attn_layer_names = attn_only
-                        self._indexer_layer_names = idx_only
+                if is_transient_small:
+                    continue
+                if prefix_cacheable is not None and gid not in prefix_cacheable:
+                    # Skip non-prefix-cacheable transient groups (e.g., QSA raw_key_cache).
+                    continue
 
+                attn_only = [ln for ln in layer_names if "indexer" not in ln and "compressed_key" not in ln]
+                idx_only = [ln for ln in layer_names if "indexer" in ln or "compressed_key" in ln]
+                if idx_only:
+                    self._indexer_group_id = gid
+                    self._indexer_layer_names.extend(idx_only)
+                if not attn_only:
+                    continue
+
+                sw_raw = getattr(spec, "sliding_window", None)
+                sliding_window = int(sw_raw) if (sw_raw is not None and int(sw_raw) > 0) else None
+                is_mla = ("mla" in spec_name) or bool(getattr(spec, "use_mla", False))
+                is_draft = all(_is_draft_layer_name(ln) for ln in attn_only)
+                g_kvh = int(getattr(spec, "num_kv_heads", hf_n_kv_heads))
+                g_hd = int(getattr(spec, "head_size", hf_head_dim))
+                g_dtype = _normalize_dtype_tag(getattr(spec, "dtype", None), default_kv_dtype)
+                if "nvfp4" in cache_kv_dtype_cfg.lower() and sliding_window is None:
+                    g_dtype = "nvfp4"
+                elem_b = 1 if g_dtype in ("fp8", "nvfp4") else (4 if g_dtype == "fp32" else 2)
+                est_slot_bytes = (
+                    bs * g_hd * elem_b if is_mla else 2 * bs * max(1, g_kvh) * g_hd * elem_b
+                )
+
+                ag = AttnGroupSpec(
+                    group_id=gid,
+                    block_size=bs,
+                    layer_names=attn_only,
+                    sliding_window=sliding_window,
+                    is_mla=is_mla,
+                    is_draft=is_draft,
+                    kv_dtype=g_dtype,
+                    n_kv_heads=g_kvh,
+                    head_dim=g_hd,
+                    slot_bytes=est_slot_bytes,
+                    pool_id=self._next_attn_pool_id,
+                )
+                self._next_attn_pool_id += 1
+                self._attn_groups.append(ag)
+                for ln in attn_only:
+                    self._layer_to_group[ln] = ag
+
+            # Choose the primary full-attention group (grows O(T), gets TurboQuant35/KVTC when BF16).
+            full_target_groups = [g for g in self._attn_groups if g.sliding_window is None and not g.is_draft]
+            if full_target_groups:
+                self._primary_attn_group = full_target_groups[-1]
+            elif self._attn_groups:
+                self._primary_attn_group = self._attn_groups[-1]
+
+            if self._primary_attn_group is not None:
+                pg = self._primary_attn_group
+                self._attn_group_id = pg.group_id
+                self._attn_block_size = pg.block_size
+                n_kv_heads = pg.n_kv_heads
+                head_dim = pg.head_dim
+                dtype = pg.kv_dtype
+                slot_bytes = pg.slot_bytes
+            else:
+                n_kv_heads = hf_n_kv_heads
+                head_dim = hf_head_dim
+                dtype = default_kv_dtype
+                elem_b = 1 if dtype in ("fp8", "nvfp4") else 2
+                slot_bytes = 2 * self._attn_block_size * n_kv_heads * head_dim * elem_b
+
+            self._attn_layer_names = [ln for g in self._attn_groups for ln in g.layer_names]
+
+            # Align chunk_tokens across all attention groups and recurrent groups.
             base_chunk = self._attn_block_size * self._chunk_blocks
+            for g in self._attn_groups:
+                if g.block_size > 0:
+                    base_chunk = math.lcm(base_chunk, g.block_size)
             for _, mbs, _ in self._mamba_groups:
                 if mbs > 0:
                     base_chunk = math.lcm(base_chunk, mbs)
             self.chunk_tokens = base_chunk
             self._chunk_blocks = max(1, self.chunk_tokens // self._attn_block_size)
+            for g in self._attn_groups:
+                g.chunk_blocks = max(1, self.chunk_tokens // g.block_size)
+                # Compressed AttentionKv requires BF16 K+V matching negotiated (head_dim, n_kv_heads).
+                g.use_compressed = (
+                    g.kv_dtype == "bf16"
+                    and not g.is_mla
+                    and not g.is_draft
+                    and g.head_dim == int(head_dim)
+                    and g.n_kv_heads == int(n_kv_heads)
+                )
 
-            mc = vllm_config.model_config
-            model_id = str(mc.model)
-            hf = mc.hf_text_config
-            n_layers = int(hf.num_hidden_layers)
-            n_kv_heads = int(getattr(hf, "num_key_value_heads", hf.num_attention_heads))
-            head_dim = int(getattr(hf, "head_dim", hf.hidden_size // hf.num_attention_heads))
-            elem_bytes = 2  # bf16 / fp16
-            slot_bytes = 2 * self._attn_block_size * n_kv_heads * head_dim * elem_bytes
             default_slots = 32 if slot_bytes >= 1024 * 1024 else 256
             pool_slots = max(int(extra.get("pool_slots", default_slots)), self._chunk_blocks * 4)
 
-            # Determine the last full-attention layer ID for existence probing.
-            layer_types = getattr(hf, "layer_types", None)
-            if self._attn_layer_names:
-                self._probe_layer_id = self._parse_layer_idx(self._attn_layer_names[-1], n_layers - 1)
-            elif layer_types:
-                full_idxs = [i for i, t in enumerate(layer_types) if "full" in str(t) or "attention" == str(t)]
-                self._probe_layer_id = full_idxs[-1] if full_idxs else (n_layers - 1)
+            # Determine the probe layer (first owner layer of primary full-attention group,
+            # avoiding Gemma-4-style trailing KV-shared alias layers).
+            if self._primary_attn_group is not None and self._primary_attn_group.layer_names:
+                self._probe_group = self._primary_attn_group
+                self._probe_layer_id = self._attn_layer_id(
+                    self._primary_attn_group.layer_names[0], self._primary_attn_group
+                )
             else:
-                self._probe_layer_id = n_layers - 1
+                layer_types = getattr(hf, "layer_types", None)
+                if layer_types:
+                    full_idxs = [i for i, t in enumerate(layer_types) if "full" in str(t) or "attention" == str(t)]
+                    self._probe_layer_id = full_idxs[-1] if full_idxs else (n_layers - 1)
+                else:
+                    self._probe_layer_id = n_layers - 1
         else:
             self._vllm_config = None
             self._role = role
@@ -248,16 +431,18 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self.n_layers = int(n_layers)
         self.n_kv_heads = int(n_kv_heads)
         self.head_dim = int(head_dim)
-        self.dtype = dtype
+        self.dtype = str(dtype)
         self.slot_bytes = int(slot_bytes)
         self.preferred_codec = str(preferred_codec)
+        self.tp_size = resolved_tp_size
+        self.kv_rank = resolved_kv_rank
 
         self.layout = {
             "engine_kind": "vllm",
-            "dtype": dtype,
+            "dtype": self.dtype,
             "layout_tag": "K_THEN_V_NHD",
-            "tp_size": 1,
-            "kv_rank": 0,
+            "tp_size": self.tp_size,
+            "kv_rank": self.kv_rank,
             "head_dim": self.head_dim,
             "n_kv_heads": self.n_kv_heads,
         }
@@ -267,7 +452,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
         self.client = ShardioKvClient(socket_path, launch_token_hex, timeout_s=60.0)
         self.hello_ack = self.client.hello(
-            engine_id=f"vllm:{model_id}",
+            engine_id=f"vllm:{model_id}:tp{self.kv_rank}of{self.tp_size}",
             layout=self.layout,
             preferred_codec=self.preferred_codec,
         )
@@ -275,7 +460,6 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._pool_id = 1
         self._pool: Optional[MemfdPool] = None
         self._pool_slots = int(pool_slots)
-        self._layer_name_to_id: Dict[str, int] = {}
         self._active_load_ops: Dict[str, int] = {}
         self._active_save_ops: List[int] = []
         self._saved_attn_layers_this_step: set[str] = set()
@@ -287,28 +471,68 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             self.register_kv_caches()
 
     # ------------------------------------------------------------------
-    # Pool lifecycle (supports Keystone sleep/wake & hybrid GDN/Mamba)
+    # Pool lifecycle (supports sleep/wake, multi-group SWA/FP8/MLA, hybrid)
     # ------------------------------------------------------------------
+    def _infer_layer_slot_bytes(self, layer: Any) -> Tuple[int, Optional[str], bool]:
+        """Return (slot_bytes, detected_dtype_tag, is_mla_3d) from a live PyTorch KV tensor."""
+        if layer is None or isinstance(layer, (list, tuple)) or not hasattr(layer, "shape"):
+            return 0, None, False
+        det_dtype = _normalize_dtype_tag(getattr(layer, "dtype", None), self.dtype)
+        if layer.ndim == 3:
+            # 3D MLA latent KV cache: [num_blocks, block_size, latent_dim]
+            return int(layer[0].numel() * layer.element_size()), det_dtype, True
+        if layer.ndim == 4:
+            return int(layer[0].numel() * layer.element_size()), det_dtype, False
+        if layer.ndim == 5 and layer.shape[0] == 2:
+            return int(2 * layer[0, 0].numel() * layer.element_size()), det_dtype, False
+        # Generic fallback: [num_blocks, ...]
+        return int(layer[0].numel() * layer.element_size()), det_dtype, False
+
     def register_kv_caches(self, kv_caches: Optional[Dict[str, Any]] = None) -> None:
-        if self._pool is not None:
+        if self._pool is not None or any(g.pool is not None for g in self._attn_groups):
             self.unregister_kv_caches()
+
         if kv_caches:
             self._registered_kv_caches = dict(kv_caches)
-            # Refresh attention slot_bytes from actual registered attention layer if available.
-            for lname in self._attn_layer_names or list(kv_caches.keys()):
-                layer = kv_caches.get(lname)
-                if layer is None or isinstance(layer, (list, tuple)):
-                    continue
-                if hasattr(layer, "shape") and len(layer.shape) == 4:
-                    # [num_blocks, H, N, 2*D]
-                    self.slot_bytes = int(layer[0].numel() * layer.element_size())
-                    break
-                if hasattr(layer, "shape") and len(layer.shape) == 5 and layer.shape[0] == 2:
-                    # [2, num_blocks, N, H, D]
-                    self.slot_bytes = int(2 * layer[0, 0].numel() * layer.element_size())
-                    break
 
-            # Detect Mamba/GDN recurrent state tensor size for lossless ChannelKind::RecurrentState pool.
+            # Register one appropriately sized MemfdPool per attention group.
+            for grp in self._attn_groups:
+                for lname in grp.layer_names:
+                    layer = kv_caches.get(lname)
+                    sb, det_dtype, is_mla = self._infer_layer_slot_bytes(layer)
+                    if sb > 0:
+                        grp.slot_bytes = sb
+                        if det_dtype is not None:
+                            if grp.kv_dtype != "nvfp4":
+                                grp.kv_dtype = det_dtype
+                        if is_mla:
+                            grp.is_mla = True
+                        grp.use_compressed = (
+                            grp.kv_dtype == "bf16"
+                            and not grp.is_mla
+                            and not grp.is_draft
+                            and grp.head_dim == self.head_dim
+                            and grp.n_kv_heads == self.n_kv_heads
+                            and layer.ndim in (4, 5)
+                        )
+                        break
+                default_slots = 32 if grp.slot_bytes >= 1024 * 1024 else 256
+                if self._extra_pool_slots_override is not None:
+                    g_slots = max(self._extra_pool_slots_override, grp.chunk_blocks * 4)
+                else:
+                    g_slots = max(default_slots, grp.chunk_blocks * 4)
+                grp.pool = MemfdPool(
+                    g_slots,
+                    max(1, grp.slot_bytes),
+                    name=f"shardiokv_attn_g{grp.group_id}",
+                )
+                self.client.register_memfd_pool(grp.pool_id, grp.pool)
+                if grp is self._primary_attn_group:
+                    self.slot_bytes = grp.slot_bytes
+                    self._pool = grp.pool
+                    self._pool_id = grp.pool_id
+
+            # Detect Mamba/GDN/PLE recurrent state tensor size for lossless ChannelKind::RecurrentState pool.
             if self._mamba_groups:
                 max_mamba_bytes = 0
                 for _, _, lnames in self._mamba_groups:
@@ -339,28 +563,55 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         )
                         self.client.register_memfd_pool(self._aux_pool_id, self._aux_pool)
 
-        self._pool = MemfdPool(self._pool_slots, self.slot_bytes)
-        self.client.register_memfd_pool(self._pool_id, self._pool)
+        # Standalone mode or pre-registration fallback before kv_caches dict is passed.
+        if self._pool is None:
+            self._pool = MemfdPool(self._pool_slots, self.slot_bytes)
+            self.client.register_memfd_pool(self._pool_id, self._pool)
+            if self._primary_attn_group is not None and self._primary_attn_group.pool is None:
+                self._primary_attn_group.pool = self._pool
+                self._primary_attn_group.pool_id = self._pool_id
+
         if os.environ.get("SHARDIOKV_DEBUG") and kv_caches:
-            attn_sample = [
-                (k, tuple(kv_caches[k].shape), str(kv_caches[k].dtype))
-                for k in self._attn_layer_names[:2]
-                if k in kv_caches
+            grp_dbg = [
+                (
+                    g.group_id,
+                    g.block_size,
+                    g.kv_dtype,
+                    g.sliding_window,
+                    g.is_mla,
+                    g.use_compressed,
+                    g.head_dim,
+                    g.n_kv_heads,
+                    g.slot_bytes,
+                    len(g.layer_names),
+                )
+                for g in self._attn_groups
             ]
             print(
-                f"[SHARDIOKV_DBG reg] attn_gid={self._attn_group_id} attn_bs={self._attn_block_size} "
-                f"chunk_tok={self.chunk_tokens} slot_bytes={self.slot_bytes} "
-                f"mamba_groups={[(g, b, len(l)) for g, b, l in self._mamba_groups]} "
-                f"mamba_slot={self._mamba_slot_bytes} attn_samples={attn_sample}",
+                f"[SHARDIOKV_DBG reg] chunk_tok={self.chunk_tokens} tp={self.kv_rank}/{self.tp_size} "
+                f"attn_groups={grp_dbg} mamba_groups={[(g, b, len(l)) for g, b, l in self._mamba_groups]}",
                 flush=True,
             )
 
     def unregister_kv_caches(self) -> None:
+        closed_pool_ids: set[int] = set()
+        for grp in self._attn_groups:
+            if grp.pool is not None:
+                if grp.pool_id not in closed_pool_ids:
+                    self.client.unregister_pool(grp.pool_id)
+                    grp.pool.close()
+                    closed_pool_ids.add(grp.pool_id)
+                grp.pool = None
+                grp.pool_id = self._next_attn_pool_id
+                self._next_attn_pool_id += 1
         if self._pool is not None:
-            self.client.unregister_pool(self._pool_id)
-            self._pool.close()
+            if self._pool_id not in closed_pool_ids:
+                self.client.unregister_pool(self._pool_id)
+                self._pool.close()
+                closed_pool_ids.add(self._pool_id)
             self._pool = None
-            self._pool_id += 1
+            self._pool_id = self._next_attn_pool_id
+            self._next_attn_pool_id += 1
         if self._mamba_pool is not None:
             self.client.unregister_pool(self._mamba_pool_id)
             self._mamba_pool.close()
@@ -385,6 +636,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 layer_name, len(self._layer_name_to_id)
             )
         return self._layer_name_to_id[layer_name]
+
+    def _attn_layer_id(self, layer_name: str, grp: Optional[AttnGroupSpec] = None) -> int:
+        lid = self._layer_id(layer_name)
+        if (grp is not None and grp.is_draft) or _is_draft_layer_name(layer_name):
+            return 30000 + lid
+        return lid
 
     def _recurrent_layer_id(self, layer_name: str) -> int:
         """Disjoint layer_group_id namespace for recurrent groups (GDN/Mamba vs PLE short_conv)."""
@@ -434,11 +691,16 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             return b""
         return salt.encode("utf-8") if isinstance(salt, str) else bytes(salt)
 
-    def _chunk_channel(self, chunk_idx: int) -> str:
-        """Keep chunk 0 verbatim (`SinkTailVerbatim`) to protect attention sinks (tokens 0..3)."""
+    def _chunk_channel_for_group(self, chunk_idx: int, grp: Optional[AttnGroupSpec] = None) -> str:
+        """Keep chunk 0 verbatim (`SinkTailVerbatim`), and force lossless verbatim for FP8/NVFP4/MLA/SWA-mismatch."""
+        if grp is not None and not grp.use_compressed:
+            return "SinkTailVerbatim"
         if not self._standalone and chunk_idx == 0:
             return "SinkTailVerbatim"
         return "AttentionKv"
+
+    def _chunk_channel(self, chunk_idx: int) -> str:
+        return self._chunk_channel_for_group(chunk_idx, self._primary_attn_group)
 
     def _chunk_keys_for_request(
         self,
@@ -447,13 +709,14 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         layer_group_id: int = 0,
         channel: Optional[str] = None,
         max_chunks: Optional[int] = None,
+        grp: Optional[AttnGroupSpec] = None,
     ) -> List[List[int]]:
         n_full = len(token_ids) // self.chunk_tokens
         if max_chunks is not None:
             n_full = min(n_full, max_chunks)
         keys: List[List[int]] = []
         for idx in range(n_full):
-            ch = channel if channel is not None else self._chunk_channel(idx)
+            ch = channel if channel is not None else self._chunk_channel_for_group(idx, grp)
             codec = "Passthrough" if ch != "AttentionKv" else self.preferred_codec
             prefix = token_ids[: (idx + 1) * self.chunk_tokens]
             keys.append(
@@ -496,9 +759,13 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         if max_chunks <= 0:
             return 0, False
 
-        # Probe last full-attention layer for longest contiguous prefix.
+        # 1. Probe primary full-attention layer for longest contiguous prefix.
         keys = self._chunk_keys_for_request(
-            token_ids, cache_salt=salt, layer_group_id=self._probe_layer_id, max_chunks=max_chunks
+            token_ids,
+            cache_salt=salt,
+            layer_group_id=self._probe_layer_id,
+            max_chunks=max_chunks,
+            grp=self._probe_group,
         )
         present = self.client.batch_exists(keys)
         attn_matched = 0
@@ -508,10 +775,34 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             else:
                 break
 
-        # For hybrid GDN/Mamba models, recurrent state is O(1) at any prefix boundary:
-        # find the deepest chunk <= attn_matched that has a saved lossless RecurrentState checkpoint.
+        # 2. Verify every SWA group has its trailing sliding window present at the matched boundary.
         matched_chunks = attn_matched
-        if self._mamba_groups and attn_matched > 0:
+        for swa_grp in self._attn_groups:
+            if matched_chunks <= 0:
+                break
+            if swa_grp.sliding_window is None or not swa_grp.layer_names:
+                continue
+            swa_lid = self._attn_layer_id(swa_grp.layer_names[0], swa_grp)
+            swa_keys = self._chunk_keys_for_request(
+                token_ids,
+                cache_salt=salt,
+                layer_group_id=swa_lid,
+                max_chunks=matched_chunks,
+                grp=swa_grp,
+            )
+            swa_present = self.client.batch_exists(swa_keys)
+            win_chunks = max(1, math.ceil(swa_grp.sliding_window / self.chunk_tokens))
+            best_c = 0
+            for c in range(matched_chunks, 0, -1):
+                start_w = max(0, c - win_chunks)
+                if all(swa_present[start_w:c]):
+                    best_c = c
+                    break
+            matched_chunks = best_c
+
+        # 3. For hybrid GDN/Mamba/PLE models, recurrent state is O(1) at any prefix boundary:
+        # find the deepest chunk <= matched_chunks that has a saved lossless RecurrentState checkpoint.
+        if self._mamba_groups and matched_chunks > 0:
             last_mamba_names = self._mamba_groups[-1][2]
             if last_mamba_names:
                 mamba_probe_lid = self._recurrent_layer_id(last_mamba_names[-1])
@@ -520,14 +811,15 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     cache_salt=salt,
                     layer_group_id=mamba_probe_lid,
                     channel="RecurrentState",
-                    max_chunks=attn_matched,
+                    max_chunks=matched_chunks,
                 )
                 mamba_present = self.client.batch_exists(mamba_keys)
-                matched_chunks = 0
+                new_best = 0
                 for idx in range(len(mamba_present) - 1, -1, -1):
                     if mamba_present[idx]:
-                        matched_chunks = idx + 1
+                        new_best = idx + 1
                         break
+                matched_chunks = new_best
 
         matched_tokens = matched_chunks * self.chunk_tokens
         new_matched = max(0, matched_tokens - int(num_computed_tokens))
@@ -550,7 +842,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         request: Any,
         block_ids: Tuple[List[int], ...],
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
-        """SupportsHMA hook: saves complete synchronously in wait_for_save(), so blocks can free immediately."""
+        """SupportsHMA hook: saves dispatch before returning from wait_for_save()."""
         return False, None
 
     def update_state_after_alloc(
@@ -588,7 +880,6 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 self._req_salts.pop(req_id, None)
                 self._requests_skip_store.discard(req_id)
                 load_chunks = min(load_chunks, attn_cap)
-                # Load cached prefix 0..load_chunks AND persist any newly appended delta chunks load_chunks..total_chunks!
                 if load_chunks > 0 or total_chunks > load_chunks:
                     meta.requests.append(
                         VllmReqTransfer(
@@ -623,21 +914,18 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         return meta
 
     # ------------------------------------------------------------------
-    # Worker-side tensor packing (4D [B,H,N,2*D] & 5D [2,B,N,H,D])
+    # Worker-side tensor packing (BF16 K-then-V + lossless raw FP8/NVFP4/MLA)
     # ------------------------------------------------------------------
-    def _pack_chunks_k_then_v(self, kv_all_cpu: Any, n_chunks: int, cb: int) -> List[bytes]:
-        """Pack [n_chunks * cb, ...] CPU tensor into per-chunk [2, H, cb, N, D] byte slabs.
-
-        Auto-detects both standardized vLLM 4D layouts:
-          - LBNHC (NHD): [B, N, H, 2*D]
-          - LBHNC (HND): [B, H, N, 2*D]
-        as well as 5D [2, B, N, H, D].
-        """
+    def _pack_chunks_k_then_v(
+        self, kv_all_cpu: Any, n_chunks: int, cb: int, grp: Optional[AttnGroupSpec] = None
+    ) -> List[bytes]:
+        """Pack [n_chunks * cb, ...] CPU tensor into per-chunk [2, H, cb, N, D] byte slabs."""
+        block_sz = grp.block_size if grp is not None else self._attn_block_size
+        kvh = grp.n_kv_heads if (grp is not None and grp.n_kv_heads > 0) else self.n_kv_heads
         if kv_all_cpu.ndim == 4:
             total_b, dim1, dim2, c = kv_all_cpu.shape
             d = c // 2
-            if dim1 == self._attn_block_size and dim2 == self.n_kv_heads:
-                # LBNHC (NHD): [total_b, N, H, 2*D] -> [n_chunks, 2, H, cb, N, D]
+            if dim1 == block_sz and dim2 == kvh:
                 t = (
                     kv_all_cpu.reshape(n_chunks, cb, dim1, dim2, 2, d)
                     .permute(0, 4, 3, 1, 2, 5)
@@ -646,7 +934,6 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     .numpy()
                 )
             else:
-                # LBHNC (HND): [total_b, H, N, 2*D] -> [n_chunks, 2, H, cb, N, D]
                 t = (
                     kv_all_cpu.reshape(n_chunks, cb, dim1, dim2, 2, d)
                     .permute(0, 4, 2, 1, 3, 5)
@@ -668,17 +955,23 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         raise ValueError(f"Unsupported attention KV cache tensor shape: {tuple(kv_all_cpu.shape)}")
 
     def _unpack_chunks_k_then_v(
-        self, raw_joined: bytes, n_chunks: int, cb: int, layer_shape: Tuple[int, ...], dtype: Any
+        self,
+        raw_joined: bytes,
+        n_chunks: int,
+        cb: int,
+        layer_shape: Tuple[int, ...],
+        dtype: Any,
+        grp: Optional[AttnGroupSpec] = None,
     ) -> Any:
+        block_sz = grp.block_size if grp is not None else self._attn_block_size
+        kvh = grp.n_kv_heads if (grp is not None and grp.n_kv_heads > 0) else self.n_kv_heads
         if len(layer_shape) == 4:
             _, dim1, dim2, c = layer_shape
             d = c // 2
-            if dim1 == self._attn_block_size and dim2 == self.n_kv_heads:
-                # LBNHC (NHD): [n_chunks, 2, H, cb, N, D] -> [n_chunks*cb, N, H, 2*D]
+            if dim1 == block_sz and dim2 == kvh:
                 n, h = dim1, dim2
                 t = torch.frombuffer(bytearray(raw_joined), dtype=dtype).reshape(n_chunks, 2, h, cb, n, d)
                 return t.permute(0, 3, 4, 2, 1, 5).reshape(n_chunks * cb, n, h, c).contiguous()
-            # LBHNC (HND): [n_chunks, 2, H, cb, N, D] -> [n_chunks*cb, H, N, 2*D]
             h, n = dim1, dim2
             t = torch.frombuffer(bytearray(raw_joined), dtype=dtype).reshape(n_chunks, 2, h, cb, n, d)
             return t.permute(0, 3, 2, 4, 1, 5).reshape(n_chunks * cb, h, n, c).contiguous()
@@ -687,6 +980,35 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             t = torch.frombuffer(bytearray(raw_joined), dtype=dtype).reshape(n_chunks, 2, h, cb, n, d)
             return t.permute(1, 0, 3, 4, 2, 5).reshape(2, n_chunks * cb, n, h, d).contiguous()
         raise ValueError(f"Unsupported attention KV cache tensor shape: {layer_shape}")
+
+    @staticmethod
+    def _pack_chunks_raw(kv_all_cpu: Any, n_chunks: int, cb: int) -> List[bytes]:
+        """Bit-exact layout-agnostic packing for FP8, NVFP4, 3D MLA, or heterogeneous lossless groups."""
+        if kv_all_cpu.ndim == 5 and kv_all_cpu.shape[0] == 2:
+            # [2, n_chunks*cb, N, H, D] -> [n_chunks, 2, cb, N, H, D]
+            _, _, n, h, d = kv_all_cpu.shape
+            arr = (
+                kv_all_cpu.reshape(2, n_chunks, cb, n, h, d)
+                .permute(1, 0, 2, 3, 4, 5)
+                .contiguous()
+                .view(torch.uint8)
+                .numpy()
+            )
+            return [arr[i].tobytes() for i in range(n_chunks)]
+        # [n_chunks*cb, ...] (3D MLA, 4D FP8/NVFP4, etc.) -> [n_chunks, cb, ...]
+        arr = kv_all_cpu.contiguous().view(torch.uint8).reshape(n_chunks, -1).numpy()
+        return [arr[i].tobytes() for i in range(n_chunks)]
+
+    @staticmethod
+    def _unpack_chunks_raw(
+        raw_joined: bytes, n_chunks: int, cb: int, layer_shape: Tuple[int, ...], dtype: Any
+    ) -> Any:
+        if len(layer_shape) == 5 and layer_shape[0] == 2:
+            _, _, n, h, d = layer_shape
+            t = torch.frombuffer(bytearray(raw_joined), dtype=dtype).reshape(n_chunks, 2, cb, n, h, d)
+            return t.permute(1, 0, 2, 3, 4, 5).reshape(2, n_chunks * cb, n, h, d).contiguous()
+        t = torch.frombuffer(bytearray(raw_joined), dtype=dtype).reshape((n_chunks * cb,) + tuple(layer_shape[1:]))
+        return t.contiguous()
 
     def _gather_attn_blocks_cpu(self, kv_layer: Any, block_ids: List[int]) -> Any:
         with gpu_sync_allowed():
@@ -704,13 +1026,22 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             else:
                 kv_layer[blk_idx] = kv_gpu
 
-    def _iter_attention_layers(self, forward_context: Any) -> List[Tuple[str, Any]]:
-        if self._attn_layer_names and self._registered_kv_caches:
-            return [
-                (lname, self._registered_kv_caches[lname])
-                for lname in self._attn_layer_names
-                if lname in self._registered_kv_caches
-            ]
+    def _iter_group_layers(self, grp: AttnGroupSpec) -> List[Tuple[str, Any]]:
+        """Yield unique (layer_name, kv_tensor) pairs for `grp`, deduplicating shared-KV aliases."""
+        seen_tensor_ids: set[int] = set()
+        out: List[Tuple[str, Any]] = []
+        for lname in grp.layer_names:
+            t = self._registered_kv_caches.get(lname)
+            if t is None:
+                continue
+            tid = id(t)
+            if tid in seen_tensor_ids:
+                continue
+            seen_tensor_ids.add(tid)
+            out.append((lname, t))
+        return out
+
+    def _iter_fallback_attention_layers(self, forward_context: Any) -> List[Tuple[str, Any]]:
         out: List[Tuple[str, Any]] = []
         for layer_name, layer in forward_context.no_compile_layers.items():
             kv_cache_layer = getattr(layer, "kv_cache", None)
@@ -765,53 +1096,94 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         if not metadata.requests:
             return
 
-        cb = self._chunk_blocks
-        max_batch_chunks = max(1, self._pool.num_slots // cb)
-        attn_layers = self._iter_attention_layers(forward_context)
+        # Build group list (fallback to single primary group if kv_cache_groups was empty).
+        active_groups = self._attn_groups
+        if not active_groups:
+            fallback_layers = self._iter_fallback_attention_layers(forward_context)
+            fallback_grp = AttnGroupSpec(
+                group_id=self._attn_group_id,
+                block_size=self._attn_block_size,
+                layer_names=[ln for ln, _ in fallback_layers],
+                kv_dtype=self.dtype,
+                n_kv_heads=self.n_kv_heads,
+                head_dim=self.head_dim,
+                slot_bytes=self.slot_bytes,
+                pool_id=self._pool_id,
+                pool=self._pool,
+                chunk_blocks=self._chunk_blocks,
+                use_compressed=(self.dtype == "bf16"),
+            )
+            for ln, t in fallback_layers:
+                self._registered_kv_caches.setdefault(ln, t)
+            active_groups = [fallback_grp]
 
         for req in metadata.requests:
             if req.load_chunks <= 0:
                 continue
-            attn_blocks = req.group_block_ids[self._attn_group_id]
 
-            # 1. Load compressed Full-Attention KV layers in large batched RPCs.
-            for layer_name, kv_cache_layer in attn_layers:
-                lid = self._layer_id(layer_name)
-                keys = self._chunk_keys_for_request(
-                    req.token_ids,
-                    cache_salt=req.cache_salt,
-                    layer_group_id=lid,
-                    max_chunks=req.load_chunks,
-                )
-                for start_ci in range(0, len(keys), max_batch_chunks):
-                    end_ci = min(len(keys), start_ci + max_batch_chunks)
-                    batch_n = end_ci - start_ci
-                    transfers = []
-                    for bi, ci in enumerate(range(start_ci, end_ci)):
-                        s0 = bi * cb
-                        transfers.append(
-                            {
-                                "key": keys[ci],
-                                "channel": self._chunk_channel(ci),
-                                "pool_id": self._pool_id,
-                                "slot_ids": list(range(s0, s0 + cb)),
-                                "layer_group_id": lid,
-                                "rope_offset": ci * self.chunk_tokens,
-                                "cache_salt": list(req.cache_salt),
-                                "model_digest": list(self.model_digest),
-                            }
-                        )
-                    op_id = self.client.start_load(request_id=req.req_id, transfers=transfers)
-                    self.client.wait_layer(op_id, lid)
-                    total_bytes = batch_n * cb * self.slot_bytes
-                    raw_joined = bytes(self._pool.mm[:total_bytes])
-                    kv_cpu = self._unpack_chunks_k_then_v(
-                        raw_joined, batch_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype
+            # 1. Load ALL attention groups (full-attention, SWA, FP8/NVFP4, MLA) skipping null blocks.
+            for grp in active_groups:
+                if grp.pool is None or grp.group_id >= len(req.group_block_ids):
+                    continue
+                grp_blocks = req.group_block_ids[grp.group_id]
+                cb = grp.chunk_blocks
+                max_batch_chunks = max(1, grp.pool.num_slots // cb)
+                # Filter to chunks whose allocated GPU block IDs are all non-null (critical for SWA!).
+                valid_cis: List[int] = []
+                for ci in range(req.load_chunks):
+                    end_b = (ci + 1) * cb
+                    if end_b > len(grp_blocks):
+                        break
+                    blk_slice = grp_blocks[ci * cb : end_b]
+                    if all(b != 0 for b in blk_slice):
+                        valid_cis.append(ci)
+                if not valid_cis:
+                    continue
+
+                for layer_name, kv_cache_layer in self._iter_group_layers(grp):
+                    lid = self._attn_layer_id(layer_name, grp)
+                    all_keys = self._chunk_keys_for_request(
+                        req.token_ids,
+                        cache_salt=req.cache_salt,
+                        layer_group_id=lid,
+                        max_chunks=req.load_chunks,
+                        grp=grp,
                     )
-                    blk_slice = attn_blocks[start_ci * cb : end_ci * cb]
-                    self._scatter_attn_blocks_gpu(kv_cache_layer, blk_slice, kv_cpu)
+                    for start_i in range(0, len(valid_cis), max_batch_chunks):
+                        batch_cis = valid_cis[start_i : start_i + max_batch_chunks]
+                        batch_n = len(batch_cis)
+                        transfers = []
+                        dst_blocks: List[int] = []
+                        for bi, ci in enumerate(batch_cis):
+                            s0 = bi * cb
+                            dst_blocks.extend(grp_blocks[ci * cb : (ci + 1) * cb])
+                            transfers.append(
+                                {
+                                    "key": all_keys[ci],
+                                    "channel": self._chunk_channel_for_group(ci, grp),
+                                    "pool_id": grp.pool_id,
+                                    "slot_ids": list(range(s0, s0 + cb)),
+                                    "layer_group_id": lid,
+                                    "rope_offset": ci * self.chunk_tokens,
+                                    "cache_salt": list(req.cache_salt),
+                                    "model_digest": list(self.model_digest),
+                                }
+                            )
+                        op_id = self.client.start_load(request_id=req.req_id, transfers=transfers)
+                        self.client.wait_layer(op_id, lid)
+                        total_bytes = batch_n * cb * grp.slot_bytes
+                        raw_joined = bytes(grp.pool.mm[:total_bytes])
+                        if grp.use_compressed:
+                            kv_cpu = self._unpack_chunks_k_then_v(
+                                raw_joined, batch_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, grp=grp
+                            )
+                        else:
+                            kv_cpu = self._unpack_chunks_raw(
+                                raw_joined, batch_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype
+                            )
+                        self._scatter_attn_blocks_gpu(kv_cache_layer, dst_blocks, kv_cpu)
 
-            # 2. Load ALL hybrid Mamba/GDN recurrent state groups 100% LOSSLESS (O(1) boundary checkpoint!).
+            # 2. Load ALL hybrid Mamba/GDN/PLE recurrent state groups 100% LOSSLESS (O(1) boundary checkpoint!).
             if self._mamba_groups and self._mamba_pool is not None:
                 last_ci = req.load_chunks - 1
                 for m_gid, m_bs, m_lnames in self._mamba_groups:
@@ -826,19 +1198,17 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     dst_blocks = []
                     if dst_block != 0:
                         dst_blocks.append(dst_block)
-                    # Also populate the active running state block because vLLM's
-                    # Mamba/GDN/PLE pre-copy kernel runs in prepare_inputs() before
-                    # start_load_kv(). On growing multi-turn prefixes with
-                    # prefix_cache_retention_interval, intermediate blocks between
-                    # mb_idx and the end are null (0) and the active running state
-                    # slot is the trailing non-zero block (mamba_blocks[-1]).
                     if mb_idx + 1 < len(mamba_blocks) and mamba_blocks[mb_idx + 1] != 0:
                         if mamba_blocks[mb_idx + 1] not in dst_blocks:
                             dst_blocks.append(mamba_blocks[mb_idx + 1])
                     if mamba_blocks and mamba_blocks[-1] != 0 and mamba_blocks[-1] not in dst_blocks:
                         dst_blocks.append(mamba_blocks[-1])
                     if os.environ.get("SHARDIOKV_DEBUG") and m_gid == self._mamba_groups[0][0]:
-                        print(f"[SHARDIOKV_DBG load_mamba] gid={m_gid} mamba_blocks={mamba_blocks} mb_idx={mb_idx} dst_blocks={dst_blocks}", flush=True)
+                        print(
+                            f"[SHARDIOKV_DBG load_mamba] gid={m_gid} mamba_blocks={mamba_blocks} "
+                            f"mb_idx={mb_idx} dst_blocks={dst_blocks}",
+                            flush=True,
+                        )
                     if not dst_blocks:
                         continue
                     for lname in m_lnames:
@@ -877,12 +1247,13 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
             # 3. Load QSA Indexer compressed_key_cache layers 100% LOSSLESS (all cached prefix blocks).
             if self._indexer_layer_names and self._aux_pool is not None:
+                idx_blocks = req.group_block_ids[self._indexer_group_id]
+                cb = self._chunk_blocks
                 aux_cap = max(1, self._aux_pool.num_slots)
                 for lname in self._indexer_layer_names:
                     layer_cache = self._registered_kv_caches.get(lname)
                     if layer_cache is None:
                         continue
-                    # Offset layer_group_id by 10000 so indexer keys never collide with self_attn keys!
                     lid = 10000 + self._layer_id(lname)
                     idx_keys = self._chunk_keys_for_request(
                         req.token_ids,
@@ -896,7 +1267,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         transfers = []
                         dst_b = []
                         for bi, ci in enumerate(range(start_ci, end_ci)):
-                            blk_id = attn_blocks[ci * cb]
+                            blk_id = idx_blocks[ci * cb]
                             dst_b.append(blk_id)
                             transfers.append(
                                 {
@@ -931,6 +1302,72 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             self.client.wait_layer(op_id, layer_group_id)
             return self._pool.read_slot(slot_id)
         return None
+
+    def _save_attention_layer(self, layer_name: str, kv_layer: Any, grp: Optional[AttnGroupSpec]) -> None:
+        metadata = self._get_connector_metadata()
+        assert isinstance(metadata, ShardioKVConnectorMetadata)
+        pool = grp.pool if (grp is not None and grp.pool is not None) else self._pool
+        pool_id = grp.pool_id if (grp is not None and grp.pool is not None) else self._pool_id
+        if pool is None:
+            return
+        gid = grp.group_id if grp is not None else self._attn_group_id
+        cb = grp.chunk_blocks if grp is not None else self._chunk_blocks
+        use_compressed = grp.use_compressed if grp is not None else (self.dtype == "bf16")
+        lid = self._attn_layer_id(layer_name, grp)
+        max_batch_chunks = max(1, pool.num_slots // cb)
+
+        for req in metadata.requests:
+            if req.total_chunks <= req.store_start_chunk or gid >= len(req.group_block_ids):
+                continue
+            grp_blocks = req.group_block_ids[gid]
+            all_keys = self._chunk_keys_for_request(
+                req.token_ids,
+                cache_salt=req.cache_salt,
+                layer_group_id=lid,
+                max_chunks=req.total_chunks,
+                grp=grp,
+            )
+            # Only save newly computed delta chunks whose GPU blocks are non-null (skips dead SWA blocks!).
+            valid_cis: List[int] = []
+            for ci in range(req.store_start_chunk, req.total_chunks):
+                end_b = (ci + 1) * cb
+                if end_b > len(grp_blocks):
+                    break
+                blk_slice = grp_blocks[ci * cb : end_b]
+                if all(b != 0 for b in blk_slice):
+                    valid_cis.append(ci)
+            if not valid_cis:
+                continue
+
+            src_blocks = [b for ci in valid_cis for b in grp_blocks[ci * cb : (ci + 1) * cb]]
+            kv_delta_cpu = self._gather_attn_blocks_cpu(kv_layer, src_blocks)
+            if use_compressed:
+                chunk_blobs = self._pack_chunks_k_then_v(kv_delta_cpu, len(valid_cis), cb, grp=grp)
+            else:
+                chunk_blobs = self._pack_chunks_raw(kv_delta_cpu, len(valid_cis), cb)
+
+            for batch_off in range(0, len(valid_cis), max_batch_chunks):
+                batch_end = min(len(valid_cis), batch_off + max_batch_chunks)
+                transfers = []
+                joined = b"".join(chunk_blobs[batch_off:batch_end])
+                pool.mm[: len(joined)] = joined
+                for bi, rel_i in enumerate(range(batch_off, batch_end)):
+                    ci = valid_cis[rel_i]
+                    s0 = bi * cb
+                    transfers.append(
+                        {
+                            "key": all_keys[ci],
+                            "channel": self._chunk_channel_for_group(ci, grp),
+                            "pool_id": pool_id,
+                            "slot_ids": list(range(s0, s0 + cb)),
+                            "layer_group_id": lid,
+                            "rope_offset": ci * self.chunk_tokens,
+                            "cache_salt": list(req.cache_salt),
+                            "model_digest": list(self.model_digest),
+                        }
+                    )
+                op_id = self.client.start_save(transfers)
+                self._active_save_ops.append(op_id)
 
     def save_kv_layer(
         self,
@@ -973,118 +1410,76 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             return op_id
 
         assert layer_name is not None and kv_layer is not None
-        # Only process full-attention layers here; recurrent layers are saved losslessly in wait_for_save().
-        if self._attn_layer_names and layer_name not in self._attn_layer_names:
+        if self._attn_layer_names and layer_name not in self._layer_to_group:
             return
         self._saved_attn_layers_this_step.add(layer_name)
-        metadata = self._get_connector_metadata()
-        assert isinstance(metadata, ShardioKVConnectorMetadata)
-        lid = self._layer_id(layer_name)
-        cb = self._chunk_blocks
-        max_batch_chunks = max(1, self._pool.num_slots // cb)
-
-        for req in metadata.requests:
-            if req.total_chunks <= req.store_start_chunk:
-                continue
-            attn_blocks = req.group_block_ids[self._attn_group_id]
-            all_keys = self._chunk_keys_for_request(
-                req.token_ids,
-                cache_salt=req.cache_salt,
-                layer_group_id=lid,
-                max_chunks=req.total_chunks,
-            )
-            delta_start = req.store_start_chunk
-            delta_keys = all_keys[delta_start:]
-            if not delta_keys:
-                continue
-            blk_start = delta_start * cb
-            blk_end = req.total_chunks * cb
-            # Single GPU -> CPU copy for ONLY the newly computed delta chunks!
-            kv_delta_cpu = self._gather_attn_blocks_cpu(kv_layer, attn_blocks[blk_start:blk_end])
-            chunk_blobs = self._pack_chunks_k_then_v(kv_delta_cpu, len(delta_keys), cb)
-
-            for batch_off in range(0, len(delta_keys), max_batch_chunks):
-                batch_end = min(len(delta_keys), batch_off + max_batch_chunks)
-                transfers = []
-                joined = b"".join(chunk_blobs[batch_off:batch_end])
-                self._pool.mm[: len(joined)] = joined
-                for bi, rel_i in enumerate(range(batch_off, batch_end)):
-                    ci = delta_start + rel_i
-                    s0 = bi * cb
-                    transfers.append(
-                        {
-                            "key": delta_keys[rel_i],
-                            "channel": self._chunk_channel(ci),
-                            "pool_id": self._pool_id,
-                            "slot_ids": list(range(s0, s0 + cb)),
-                            "layer_group_id": lid,
-                            "rope_offset": ci * self.chunk_tokens,
-                            "cache_salt": list(req.cache_salt),
-                            "model_digest": list(self.model_digest),
-                        }
-                    )
-                op_id = self.client.start_save(transfers)
-                self._active_save_ops.append(op_id)
+        grp = self._layer_to_group.get(layer_name, self._primary_attn_group)
+        self._save_attention_layer(layer_name, kv_layer, grp)
 
     def _save_recurrent_layers_if_needed(self) -> None:
         """Save O(1) lossless RecurrentState checkpoint at the final chunk boundary of each request."""
-        if self._standalone or not self._mamba_groups or self._mamba_pool is None:
+        if self._standalone:
             return
         metadata = self._connector_metadata
         if not isinstance(metadata, ShardioKVConnectorMetadata) or not metadata.requests:
             return
 
-        for req in metadata.requests:
-            if req.total_chunks <= req.store_start_chunk or req.total_chunks <= 0:
-                continue
-            last_ci = req.total_chunks - 1
-            for m_gid, m_bs, m_lnames in self._mamba_groups:
-                if m_gid >= len(req.group_block_ids) or m_bs <= 0:
+        if self._mamba_groups and self._mamba_pool is not None:
+            for req in metadata.requests:
+                if req.total_chunks <= req.store_start_chunk or req.total_chunks <= 0:
                     continue
-                mamba_blocks = req.group_block_ids[m_gid]
-                mcb = max(1, self.chunk_tokens // m_bs)
-                mb_idx = (last_ci + 1) * mcb - 1
-                if mb_idx >= len(mamba_blocks):
-                    continue
-                src_block = mamba_blocks[mb_idx]
-                if os.environ.get("SHARDIOKV_DEBUG") and m_gid == self._mamba_groups[0][0]:
-                    print(f"[SHARDIOKV_DBG save_mamba] gid={m_gid} mamba_blocks={mamba_blocks} mb_idx={mb_idx} src_block={src_block}", flush=True)
-                if src_block == 0:
-                    continue
-                for lname in m_lnames:
-                    layer_cache = self._registered_kv_caches.get(lname)
-                    if layer_cache is None:
+                last_ci = req.total_chunks - 1
+                for m_gid, m_bs, m_lnames in self._mamba_groups:
+                    if m_gid >= len(req.group_block_ids) or m_bs <= 0:
                         continue
-                    lid = self._recurrent_layer_id(lname)
-                    m_key = derive_chunk_key(
-                        model_digest=self.model_digest,
-                        layout_digest=self.layout_digest,
-                        channel_kind="RecurrentState",
-                        codec_id="Passthrough",
-                        layer_group_id=lid,
-                        token_ids=req.token_ids[: (last_ci + 1) * self.chunk_tokens],
-                        cache_salt=req.cache_salt,
-                        chunk_token_offset=last_ci * self.chunk_tokens,
-                    )
-                    blob = self._pack_recurrent_blocks(layer_cache, [src_block])[0]
-                    if len(blob) < self._mamba_slot_bytes:
-                        blob = blob + bytes(self._mamba_slot_bytes - len(blob))
-                    self._mamba_pool.write_slot(0, blob)
-                    op_id = self.client.start_save(
-                        [
-                            {
-                                "key": m_key,
-                                "channel": "RecurrentState",
-                                "pool_id": self._mamba_pool_id,
-                                "slot_ids": [0],
-                                "layer_group_id": lid,
-                                "rope_offset": last_ci * self.chunk_tokens,
-                                "cache_salt": list(req.cache_salt),
-                                "model_digest": list(self.model_digest),
-                            }
-                        ]
-                    )
-                    self._active_save_ops.append(op_id)
+                    mamba_blocks = req.group_block_ids[m_gid]
+                    mcb = max(1, self.chunk_tokens // m_bs)
+                    mb_idx = (last_ci + 1) * mcb - 1
+                    if mb_idx >= len(mamba_blocks):
+                        continue
+                    src_block = mamba_blocks[mb_idx]
+                    if os.environ.get("SHARDIOKV_DEBUG") and m_gid == self._mamba_groups[0][0]:
+                        print(
+                            f"[SHARDIOKV_DBG save_mamba] gid={m_gid} mamba_blocks={mamba_blocks} "
+                            f"mb_idx={mb_idx} src_block={src_block}",
+                            flush=True,
+                        )
+                    if src_block == 0:
+                        continue
+                    for lname in m_lnames:
+                        layer_cache = self._registered_kv_caches.get(lname)
+                        if layer_cache is None:
+                            continue
+                        lid = self._recurrent_layer_id(lname)
+                        m_key = derive_chunk_key(
+                            model_digest=self.model_digest,
+                            layout_digest=self.layout_digest,
+                            channel_kind="RecurrentState",
+                            codec_id="Passthrough",
+                            layer_group_id=lid,
+                            token_ids=req.token_ids[: (last_ci + 1) * self.chunk_tokens],
+                            cache_salt=req.cache_salt,
+                            chunk_token_offset=last_ci * self.chunk_tokens,
+                        )
+                        blob = self._pack_recurrent_blocks(layer_cache, [src_block])[0]
+                        if len(blob) < self._mamba_slot_bytes:
+                            blob = blob + bytes(self._mamba_slot_bytes - len(blob))
+                        self._mamba_pool.write_slot(0, blob)
+                        op_id = self.client.start_save(
+                            [
+                                {
+                                    "key": m_key,
+                                    "channel": "RecurrentState",
+                                    "pool_id": self._mamba_pool_id,
+                                    "slot_ids": [0],
+                                    "layer_group_id": lid,
+                                    "rope_offset": last_ci * self.chunk_tokens,
+                                    "cache_salt": list(req.cache_salt),
+                                    "model_digest": list(self.model_digest),
+                                }
+                            ]
+                        )
+                        self._active_save_ops.append(op_id)
 
         # Save newly computed delta chunks for QSA Indexer compressed_key_cache layers 100% LOSSLESS.
         if self._indexer_layer_names and self._aux_pool is not None:
@@ -1093,7 +1488,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             for req in metadata.requests:
                 if req.total_chunks <= req.store_start_chunk or req.total_chunks <= 0:
                     continue
-                attn_blocks = req.group_block_ids[self._attn_group_id]
+                idx_blocks = req.group_block_ids[self._indexer_group_id]
                 delta_start = req.store_start_chunk
                 for lname in self._indexer_layer_names:
                     layer_cache = self._registered_kv_caches.get(lname)
@@ -1108,7 +1503,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         max_chunks=req.total_chunks,
                     )
                     delta_keys = all_keys[delta_start:]
-                    src_blocks = [attn_blocks[(delta_start + i) * cb] for i in range(len(delta_keys))]
+                    src_blocks = [idx_blocks[(delta_start + i) * cb] for i in range(len(delta_keys))]
                     if not src_blocks:
                         continue
                     raw_blocks = self._pack_recurrent_blocks(layer_cache, src_blocks)
@@ -1135,19 +1530,18 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
     def _save_unsaved_attention_layers_if_needed(self) -> None:
         """Fallback for custom attention backends (e.g., Qwen4 QSA) that do not call save_kv_layer()."""
-        if self._standalone or not self._attn_layer_names or not self._registered_kv_caches:
+        if self._standalone or not self._attn_groups or not self._registered_kv_caches:
             return
         metadata = self._connector_metadata
         if not isinstance(metadata, ShardioKVConnectorMetadata) or not metadata.requests:
             return
         if not any(req.total_chunks > req.store_start_chunk for req in metadata.requests):
             return
-        for lname in self._attn_layer_names:
-            if lname in self._saved_attn_layers_this_step:
-                continue
-            kv_layer = self._registered_kv_caches.get(lname)
-            if kv_layer is not None:
-                self.save_kv_layer(layer_name=lname, kv_layer=kv_layer)
+        for grp in self._attn_groups:
+            for lname, kv_layer in self._iter_group_layers(grp):
+                if lname in self._saved_attn_layers_this_step:
+                    continue
+                self._save_attention_layer(lname, kv_layer, grp)
 
     def wait_for_save(self) -> Any:
         self._save_unsaved_attention_layers_if_needed()
