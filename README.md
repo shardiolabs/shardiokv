@@ -14,12 +14,14 @@ Modern long-context inference hits two hard walls on prosumer and workstation GP
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete Phase B codec analysis and Phase A wire-protocol specification.
 
-- **Core crate (`crates/shardiokv-core`)**: Canonical BLAKE3 `ChunkKey` derivation with mandatory `cache_salt`, `model_digest`, `kv_layout_fingerprint`, `channel_kind` (enforcing lossless storage for hybrid GDN/SSM recurrent states and sink/tail protection windows), `RetentionMode::Zero` guards, `KvCodec` trait, and `WireRequest`/`WireResponse` v1 types.
+- **Core crate (`crates/shardiokv-core`)**: Canonical BLAKE3 `ChunkKey` derivation with mandatory `cache_salt`, `model_digest`, `kv_layout_fingerprint`, `channel_kind` (enforcing lossless storage for hybrid GDN/SSM recurrent states and sink/tail protection windows), `RetentionMode::Zero` guards, `DC-Box` (`B=16` exact `[bmin, bmax]` + midpoint sparse block index), `KvCodec` trait, and `WireRequest`/`WireResponse` v1 types.
+- **Rust daemon (`crates/shardiokv-daemon`)**: Standalone zero-Python UDS server (`0700` dir, `0600` socket, `SO_PEERCRED` UID verification, constant-time launch-token auth) with zero-copy `memfd` (`SCM_RIGHTS`) shared memory pools, synchronous hard per-salt quotas, LRU eviction + optional `0600` L2 NVMe spillover (`posix_fadvise(POSIX_FADV_DONTNEED)`), native Rust `TurboQuant35` (chunk-centered 2-pass Hadamard + 3-bit Lloyd-Max + 1-bit QJL) and `Passthrough` codecs, and clean `UnregisterPool` sleep/wake survival.
+- **Pure-Python vLLM V1 connector (`python/shardiokv_vllm/`)**: Zero-C++-ABI `KVConnectorBase_V1` shim speaking UDS + `memfd` (`SCM_RIGHTS`) to `shardiokv-daemon`.
 - **Pluggable codecs**:
   - `Passthrough` — mandatory lossless channel for hybrid recurrent states (e.g. Qwen4-35B-A3B Gated DeltaNet layers) and sink/tail tokens.
-  - `TurboQuantStorage` (arXiv:2504.19874) — zero-calibration day-1 default (orthogonal FWHT rotation + Lloyd-Max + 1-bit QJL).
+  - `TurboQuantStorage` (arXiv:2504.19874) — zero-calibration day-1 default (chunk-centered orthogonal rotation + 3-bit Lloyd-Max + 1-bit QJL).
   - `KvtcStorage` (arXiv:2511.01815) — calibrated high-density tier (un-RoPE + per-layer PCA + DP bit allocation + DEFLATE/nvCOMP).
-- **Milestone 0 benchmark (`bench/m0_codec_bench/`)**: End-to-end live-model GPU benchmark measuring true packed/DEFLATE ratios, GPU encode/decode throughput, continuation perplexity delta, and multi-needle recall.
+- **Milestone 0 benchmark (`bench/m0_codec_bench/`)**: End-to-end live-model GPU benchmark plus independent RTX 4090 CUDA MLA baseline ([rtx4090-hkv-cuda-mla-baseline.md](bench/m0_codec_bench/results/rtx4090-hkv-cuda-mla-baseline.md)).
 
 ## Milestone 0 Live GPU Results (`RTX 4090 Laptop`, `Qwen/Qwen3-1.7B`)
 

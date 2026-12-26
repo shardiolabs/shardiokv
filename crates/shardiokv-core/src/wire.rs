@@ -34,6 +34,12 @@ pub struct TransferSpec {
     pub slot_ids: Vec<u32>,
     pub layer_group_id: u16,
     pub rope_offset: u32,
+    /// Optional salt scope for hard per-salt quotas and synchronous `PurgeScope::Salt`.
+    #[serde(default)]
+    pub cache_salt: Vec<u8>,
+    /// Optional model digest for synchronous `PurgeScope::Model`.
+    #[serde(default)]
+    pub model_digest: Digest32,
 }
 
 /// Control-plane requests sent over the authenticated UDS control socket.

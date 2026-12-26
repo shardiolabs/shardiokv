@@ -157,6 +157,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "shardiokv-daemon"
+version = "0.1.0-dev"
+dependencies = [
+ "blake3",
+ "libc",
+ "serde",
+ "serde_json",
+ "shardiokv-core",
+ "thiserror",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

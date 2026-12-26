@@ -1,0 +1,215 @@
+"""Zero-copy UDS + memfd (SCM_RIGHTS) Python client for `shardiokv-daemon`.
+
+Zero PyTorch C++ ABI dependency: uses only Python stdlib (`socket`, `mmap`, `os.memfd_create`,
+`struct`, `json`, `hashlib`) so engine upgrades (vLLM 0.35 -> 0.36, SGLang 0.5 -> 1.0) never
+require rebuilding the KV client or daemon.
+"""
+
+from __future__ import annotations
+
+import array
+import hashlib
+import json
+import mmap
+import os
+import socket
+import struct
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+PROTOCOL_VERSION = 1
+
+
+def derive_chunk_key(
+    *,
+    model_digest: bytes,
+    layout_digest: bytes,
+    channel_kind: str,
+    codec_id: str,
+    layer_group_id: int,
+    token_ids: Sequence[int],
+    cache_salt: bytes,
+    calib_digest: bytes = b"\x00" * 32,
+    chunk_token_offset: int = 0,
+) -> List[int]:
+    """Derives a deterministic 32-byte chunk key scoped by model, layout, channel, and salt."""
+    h = hashlib.sha256()
+    h.update(b"shardiokv:pykey:v1")
+    h.update(model_digest)
+    h.update(layout_digest)
+    h.update(channel_kind.encode("utf-8"))
+    h.update(codec_id.encode("utf-8"))
+    h.update(calib_digest)
+    h.update(struct.pack("<HI", layer_group_id, chunk_token_offset))
+    h.update(struct.pack("<Q", len(token_ids)))
+    for tid in token_ids:
+        h.update(struct.pack("<I", int(tid)))
+    h.update(struct.pack("<Q", len(cache_salt)))
+    h.update(cache_salt)
+    return list(h.digest())
+
+
+class MemfdPool:
+    """Zero-copy Linux `memfd` shared memory slab mapped into both Python and `shardiokv-daemon`."""
+
+    def __init__(self, num_slots: int, slot_bytes: int, name: str = "shardiokv_slab"):
+        self.num_slots = int(num_slots)
+        self.slot_bytes = int(slot_bytes)
+        self.byte_len = self.num_slots * self.slot_bytes
+        self.fd = os.memfd_create(name, 0)
+        os.ftruncate(self.fd, self.byte_len)
+        self.mm = mmap.mmap(self.fd, self.byte_len, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+
+    def write_slot(self, slot_id: int, data: bytes | memoryview) -> None:
+        if len(data) != self.slot_bytes:
+            raise ValueError(f"slot payload {len(data)} != slot_bytes {self.slot_bytes}")
+        start = slot_id * self.slot_bytes
+        self.mm[start : start + self.slot_bytes] = data
+
+    def read_slot(self, slot_id: int) -> bytes:
+        start = slot_id * self.slot_bytes
+        return bytes(self.mm[start : start + self.slot_bytes])
+
+    def close(self) -> None:
+        if getattr(self, "mm", None) is not None:
+            self.mm.close()
+            self.mm = None
+        if getattr(self, "fd", -1) >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class ShardioKvClient:
+    """Authenticated UDS + `SCM_RIGHTS` control client for `shardiokv-daemon`."""
+
+    def __init__(self, socket_path: str | Path, launch_token_hex: str, timeout_s: float = 10.0):
+        self.socket_path = str(socket_path)
+        self.launch_token_hex = launch_token_hex
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(timeout_s)
+        self.sock.connect(self.socket_path)
+        self._op_counter = 0
+
+    def _next_op_id(self) -> int:
+        self._op_counter += 1
+        return self._op_counter
+
+    def _rpc(self, req: Dict[str, Any], fd: Optional[int] = None) -> Dict[str, Any]:
+        payload = json.dumps(req, separators=(",", ":")).encode("utf-8")
+        framed = struct.pack("<I", len(payload)) + payload
+        if fd is not None:
+            ancdata = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))]
+            sent = self.sock.sendmsg([framed], ancdata)
+            if sent < len(framed):
+                self.sock.sendall(framed[sent:])
+        else:
+            self.sock.sendall(framed)
+
+        hdr = self._recv_exact(4)
+        (resp_len,) = struct.unpack("<I", hdr)
+        body = self._recv_exact(resp_len)
+        resp = json.loads(body.decode("utf-8"))
+        if resp.get("status") == "error":
+            raise RuntimeError(f"shardiokv error [{resp.get('code')}]: {resp.get('message')}")
+        return resp
+
+    def _recv_exact(self, n: int) -> bytes:
+        chunks = []
+        remaining = n
+        while remaining > 0:
+            chunk = self.sock.recv(remaining)
+            if not chunk:
+                raise EOFError("shardiokv daemon closed connection")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    def hello(
+        self,
+        *,
+        engine_id: str,
+        layout: Dict[str, Any],
+        preferred_codec: str = "TurboQuant35",
+        calib_digest: Optional[List[int]] = None,
+    ) -> Dict[str, Any]:
+        return self._rpc(
+            {
+                "op": "hello",
+                "protocol_version": PROTOCOL_VERSION,
+                "launch_token_hex": self.launch_token_hex,
+                "engine_id": engine_id,
+                "layout": layout,
+                "preferred_codec": preferred_codec,
+                "calib_digest": calib_digest if calib_digest is not None else [0] * 32,
+            }
+        )
+
+    def register_memfd_pool(self, pool_id: int, pool: MemfdPool) -> None:
+        self._rpc(
+            {
+                "op": "register_pool",
+                "pool_id": int(pool_id),
+                "kind": "memfd",
+                "byte_len": int(pool.byte_len),
+                "ipc_handle": [],
+            },
+            fd=pool.fd,
+        )
+
+    def unregister_pool(self, pool_id: int) -> None:
+        self._rpc({"op": "unregister_pool", "pool_id": int(pool_id)})
+
+    def batch_exists(self, keys: List[List[int]]) -> List[bool]:
+        resp = self._rpc({"op": "batch_exists", "keys": keys})
+        return list(resp["present"])
+
+    def start_save(self, transfers: List[Dict[str, Any]]) -> int:
+        op_id = self._next_op_id()
+        self._rpc({"op": "start_save", "op_id": op_id, "transfers": transfers})
+        return op_id
+
+    def wait_save(self, op_id: int, timeout_ms: int = 5000) -> Tuple[int, int]:
+        resp = self._rpc({"op": "wait_save", "op_id": op_id, "timeout_ms": timeout_ms})
+        return int(resp["raw_bytes"]), int(resp["compressed_bytes"])
+
+    def start_load(self, request_id: str, transfers: List[Dict[str, Any]]) -> int:
+        op_id = self._next_op_id()
+        self._rpc(
+            {
+                "op": "start_load",
+                "op_id": op_id,
+                "request_id": request_id,
+                "transfers": transfers,
+            }
+        )
+        return op_id
+
+    def wait_layer(self, op_id: int, layer_group_id: int, timeout_ms: int = 5000) -> None:
+        self._rpc(
+            {
+                "op": "wait_layer",
+                "op_id": op_id,
+                "layer_group_id": layer_group_id,
+                "timeout_ms": timeout_ms,
+            }
+        )
+
+    def purge_salt(self, cache_salt: bytes) -> Tuple[int, int]:
+        resp = self._rpc({"op": "purge", "scope": {"salt": list(cache_salt)}})
+        return int(resp["chunks_removed"]), int(resp["bytes_freed"])
+
+    def metrics(self) -> Dict[str, Any]:
+        return self._rpc({"op": "metrics"})
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except Exception:
+            pass

@@ -1,0 +1,11 @@
+//! Standalone Rust external KV-cache storage, compression, and isolation daemon.
+
+pub mod arena;
+pub mod codecs;
+pub mod server;
+pub mod shm;
+
+pub use arena::{ArenaConfig, ArenaError, KvArena};
+pub use codecs::{TurboQuant35RustCodec, decode_with_codec, encode_with_codec};
+pub use server::{DaemonConfig, ShardioKvServer};
+pub use shm::{MappedPool, ShmError};
