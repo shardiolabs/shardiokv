@@ -1,14 +1,16 @@
-//! Phase 2 Sparse Cold-KV Store: 2-level `Super-Box (B=64)` + `DC-Box (B=16)` paired with
-//! compressed L1/L2 NVMe block storage, Rayon-parallel NVMe decode, O(log N) span mapping,
-//! BLAKE3-hashed disk filenames (no path traversal), atomic temp-file writes, hard memory/quota
-//! caps, and strict `cache_salt` isolation.
+//! Phase 2 Sparse Cold-KV Store: per-KV-head 2-level `Super-Box (B=64)` + outward-rounded
+//! `DC-Box (B=16)` paired with packed per-layer `0600` NVMe segment files (`pread` +
+//! `POSIX_FADV_DONTNEED`), Rayon-parallel compression/decompression, O(log N) span mapping,
+//! BLAKE3-hashed disk filenames (no path traversal), hard memory/quota caps, and strict
+//! `cache_salt` isolation.
 
-use std::collections::{HashMap, VecDeque};
-use std::fs::{self, OpenOptions};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 use shardiokv_core::{
@@ -17,6 +19,12 @@ use shardiokv_core::{
 
 use crate::codecs::{decode_with_codec, encode_with_codec};
 use crate::kvtc::KvtcPerLayerRustCodec;
+
+struct PreparedSparseBlock {
+    tok_off: u32,
+    per_head_keys: Vec<Vec<f32>>,
+    encoded: EncodedChunk,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SparseLayerKey {
@@ -32,28 +40,36 @@ struct StoredSparseBlock {
     raw_bytes: usize,
     comp_bytes: u64,
     payload: Option<Vec<u8>>,
-    disk_path: Option<PathBuf>,
+    disk_offset: u64,
+    disk_len: usize,
 }
 
 struct SparseLayerState {
     head_dim: usize,
     n_kv_heads: usize,
     model_digest: Digest32,
-    index: DcBoxIndex,
+    /// Independent `Super-Box + DC-Box` index per KV head so retrieval heads are never
+    /// diluted by non-retrieval heads and each head gets its own tight `bscale`.
+    head_indices: Vec<DcBoxIndex>,
     blocks: Vec<StoredSparseBlock>,
     total_tokens: u32,
     ram_bytes: u64,
     disk_bytes: u64,
+    segment_path: Option<PathBuf>,
+    segment_file: Option<Arc<File>>,
+    segment_write_pos: u64,
 }
 
 /// Self-contained decode job that executes lock-free on Rayon worker threads (parallel NVMe
-/// `pread` + `POSIX_FADV_DONTNEED` + parallel `TurboQuant35` / `KVTC` decode).
+/// `pread` + `POSIX_FADV_DONTNEED` + parallel `Fp8E4m3` / `TurboQuant35` / `KVTC` decode).
 pub struct SparseDecodeJob {
     token_offset: u32,
     codec: CodecId,
     raw_bytes: usize,
     payload: Option<Vec<u8>>,
-    disk_path: Option<PathBuf>,
+    segment_file: Option<Arc<File>>,
+    disk_offset: u64,
+    disk_len: usize,
 }
 
 /// Planned sparse query returned under `&self` before lock-free parallel NVMe decode.
@@ -74,7 +90,7 @@ pub struct SparseQueryOutput {
     pub decoded_blocks: Vec<Vec<u8>>,
 }
 
-/// Executes planned NVMe reads + codec decodes in parallel across Rayon worker threads
+/// Executes planned NVMe `pread`s + codec decodes in parallel across Rayon worker threads
 /// without holding any daemon lock.
 pub fn execute_sparse_decode_plan(
     plan: SparseQueryPlan,
@@ -88,15 +104,11 @@ pub fn execute_sparse_decode_plan(
         .map(|job| {
             let payload = if let Some(buf) = job.payload {
                 buf
-            } else if let Some(path) = &job.disk_path {
-                let mut f = OpenOptions::new()
-                    .read(true)
-                    .open(path)
+            } else if let Some(file) = &job.segment_file {
+                let mut bytes = vec![0u8; job.disk_len];
+                file.read_exact_at(&mut bytes, job.disk_offset)
                     .map_err(|e| CodecError::Backend(e.to_string()))?;
-                let mut bytes = Vec::new();
-                std::io::Read::read_to_end(&mut f, &mut bytes)
-                    .map_err(|e| CodecError::Backend(e.to_string()))?;
-                fadvise_dontneed(f.as_raw_fd());
+                fadvise_dontneed_range(file.as_raw_fd(), job.disk_offset, job.disk_len as u64);
                 bytes
             } else {
                 return Err(CodecError::Backend("missing sparse block storage".into()));
@@ -125,8 +137,8 @@ pub fn execute_sparse_decode_plan(
     })
 }
 
-/// Manages 2-level `Super-Box` + `DC-Box` indexed compressed cold KV blocks per
-/// `(session_id, cache_salt, layer_id)` with bounded RAM/disk usage and per-salt quotas.
+/// Manages per-head 2-level `Super-Box` + `DC-Box` indexed compressed cold KV blocks per
+/// `(session_id, cache_salt, layer_id)` with packed NVMe segment files and per-salt quotas.
 pub struct SparseSessionStore {
     default_head_dim: usize,
     default_n_kv_heads: usize,
@@ -179,9 +191,10 @@ impl SparseSessionStore {
         }
     }
 
-    /// Appends one or more cold KV blocks (`[2, H, T_blk, D]` BF16 each), indexes Keys via
-    /// 2-level `Super-Box` + `DC-Box`, compresses full K+V blocks in parallel via Rayon, and
-    /// spills atomically to `0600` L2 NVMe (`POSIX_FADV_DONTNEED`) when `l2_dir` is enabled.
+    /// Appends one or more cold KV blocks (`[2, H, T_blk, D]` BF16 each), indexes Keys per KV head
+    /// via 2-level `Super-Box` + `DC-Box`, compresses full K+V blocks in parallel via Rayon, and
+    /// appends into a single packed `0600` NVMe segment file (`POSIX_FADV_DONTNEED`) when `l2_dir`
+    /// is enabled.
     #[allow(clippy::too_many_arguments)]
     pub fn append_blocks(
         &mut self,
@@ -216,13 +229,14 @@ impl SparseSessionStore {
         };
         let dim = eff_head_dim * eff_n_kv_heads;
 
-        // Parallelize Key extraction + codec compression across all blocks in the batch.
-        let prepared: Result<Vec<(u32, Vec<f32>, EncodedChunk)>, CodecError> = blocks_raw
+        // Parallelize per-head Key extraction + codec compression across all blocks in the batch.
+        let prepared: Result<Vec<PreparedSparseBlock>, CodecError> = blocks_raw
             .par_iter()
             .enumerate()
             .map(|(bi, raw)| {
                 let tok_off = base_token_offset + (bi as u32) * u32::from(tokens_per_block);
-                let keys_f32 = extract_keys_f32(raw, eff_n_kv_heads, t_blk, eff_head_dim)?;
+                let per_head_keys =
+                    extract_per_head_keys_f32(raw, eff_n_kv_heads, t_blk, eff_head_dim)?;
                 let encoded = if codec_id == CodecId::KvtcPerLayer {
                     let k = kvtc.ok_or_else(|| CodecError::Backend("missing KVTC calib".into()))?;
                     k.encode_layer(
@@ -240,16 +254,21 @@ impl SparseSessionStore {
                         eff_n_kv_heads,
                     )?
                 };
-                Ok((tok_off, keys_f32, encoded))
+                Ok(PreparedSparseBlock {
+                    tok_off,
+                    per_head_keys,
+                    encoded,
+                })
             })
             .collect();
         let prepared = prepared?;
 
         let batch_comp_bytes: u64 = prepared
             .iter()
-            .map(|(_, _, e)| e.payload.len() as u64)
+            .map(|p| p.encoded.payload.len() as u64)
             .sum();
-        let index_overhead_bytes: u64 = (prepared.len() as u64) * ((2 * dim + 32) as u64);
+        let index_overhead_bytes: u64 =
+            (prepared.len() as u64) * ((2 * dim + 32 * eff_n_kv_heads) as u64);
         let batch_ram_bytes = if self.l2_dir.is_some() {
             index_overhead_bytes
         } else {
@@ -304,42 +323,8 @@ impl SparseSessionStore {
         let sess_prefix = &sess_digest[..16];
 
         let is_new = !self.layers.contains_key(&skey);
-        let state = self
-            .layers
-            .entry(skey.clone())
-            .or_insert_with(|| SparseLayerState {
-                head_dim: eff_head_dim,
-                n_kv_heads: eff_n_kv_heads,
-                model_digest,
-                index: DcBoxIndex::new(dim, t_blk).expect("non-zero dim/block"),
-                blocks: Vec::new(),
-                total_tokens: 0,
-                ram_bytes: 0,
-                disk_bytes: 0,
-            });
         if is_new {
-            self.lru_order.push_back(skey.clone());
-        } else {
-            self.lru_order.retain(|k| k != &skey);
-            self.lru_order.push_back(skey.clone());
-        }
-
-        let mut total_raw = 0u64;
-        let mut total_comp = 0u64;
-        let mut indexed = 0u32;
-
-        for (tok_off, keys_f32, encoded) in prepared {
-            state
-                .index
-                .push_f32_block(&keys_f32, tok_off)
-                .map_err(|e| CodecError::Backend(e.to_string()))?;
-
-            let comp_len = encoded.payload.len() as u64;
-            total_raw += encoded.raw_bytes as u64;
-            total_comp += comp_len;
-
-            let block_idx = state.blocks.len();
-            let (payload, disk_path) = if let Some(dir) = &self.l2_dir {
+            let (segment_path, segment_file) = if let Some(dir) = &self.l2_dir {
                 let sdir = dir.join(format!("sparse_{:02x}{:02x}", salt_hash[0], salt_hash[1]));
                 fs::create_dir_all(&sdir).map_err(|e| CodecError::Backend(e.to_string()))?;
                 #[cfg(unix)]
@@ -347,32 +332,89 @@ impl SparseSessionStore {
                     use std::os::unix::fs::PermissionsExt;
                     let _ = fs::set_permissions(&sdir, fs::Permissions::from_mode(0o700));
                 }
-                let final_p = sdir.join(format!("{sess_prefix}_l{layer_id}_b{block_idx}.sblk"));
-                let tmp_p = sdir.join(format!("{sess_prefix}_l{layer_id}_b{block_idx}.sblk.tmp"));
-                let write_res = (|| -> std::io::Result<()> {
-                    let mut f = OpenOptions::new()
-                        .create(true)
-                        .write(true)
-                        .truncate(true)
-                        .mode(0o600)
-                        .open(&tmp_p)?;
-                    f.write_all(&encoded.payload)?;
-                    let _ = f.sync_data();
-                    fadvise_dontneed(f.as_raw_fd());
-                    fs::rename(&tmp_p, &final_p)?;
-                    Ok(())
-                })();
-                if let Err(e) = write_res {
-                    let _ = fs::remove_file(&tmp_p);
-                    return Err(CodecError::Backend(e.to_string()));
-                }
-                (None, Some(final_p))
+                let seg_p = sdir.join(format!("{sess_prefix}_l{layer_id}.sseg"));
+                let f = OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&seg_p)
+                    .map_err(|e| CodecError::Backend(e.to_string()))?;
+                (Some(seg_p), Some(Arc::new(f)))
             } else {
-                (Some(encoded.payload), None)
+                (None, None)
             };
 
-            let blk_ram = (2 * dim + 32) as u64 + if payload.is_some() { comp_len } else { 0 };
-            let blk_disk = if disk_path.is_some() { comp_len } else { 0 };
+            let head_indices = (0..eff_n_kv_heads)
+                .map(|_| DcBoxIndex::new(eff_head_dim, t_blk).expect("non-zero head_dim/block"))
+                .collect();
+
+            self.layers.insert(
+                skey.clone(),
+                SparseLayerState {
+                    head_dim: eff_head_dim,
+                    n_kv_heads: eff_n_kv_heads,
+                    model_digest,
+                    head_indices,
+                    blocks: Vec::new(),
+                    total_tokens: 0,
+                    ram_bytes: 0,
+                    disk_bytes: 0,
+                    segment_path,
+                    segment_file,
+                    segment_write_pos: 0,
+                },
+            );
+            self.lru_order.push_back(skey.clone());
+        } else {
+            self.lru_order.retain(|k| k != &skey);
+            self.lru_order.push_back(skey.clone());
+        }
+
+        let state = self.layers.get_mut(&skey).expect("just inserted");
+        let mut total_raw = 0u64;
+        let mut total_comp = 0u64;
+        let mut indexed = 0u32;
+
+        // If L2 NVMe is active, pack the entire batch into ONE contiguous write to the layer's
+        // segment file and immediately advise the kernel `POSIX_FADV_DONTNEED` (0 permanent page cache).
+        let use_disk = state.segment_file.is_some();
+        let batch_start_offset = state.segment_write_pos;
+        let mut packed_write = if use_disk {
+            Vec::with_capacity(batch_comp_bytes as usize)
+        } else {
+            Vec::new()
+        };
+
+        for PreparedSparseBlock {
+            tok_off,
+            per_head_keys,
+            encoded,
+        } in prepared
+        {
+            for (h_idx, hk) in per_head_keys.iter().enumerate() {
+                state.head_indices[h_idx]
+                    .push_f32_block(hk, tok_off)
+                    .map_err(|e| CodecError::Backend(e.to_string()))?;
+            }
+
+            let comp_len = encoded.payload.len() as u64;
+            total_raw += encoded.raw_bytes as u64;
+            total_comp += comp_len;
+
+            let (payload, disk_offset, disk_len) = if use_disk {
+                let off = batch_start_offset + packed_write.len() as u64;
+                let len = encoded.payload.len();
+                packed_write.extend_from_slice(&encoded.payload);
+                (None, off, len)
+            } else {
+                (Some(encoded.payload), 0, 0)
+            };
+
+            let blk_ram = (2 * dim + 32 * eff_n_kv_heads) as u64
+                + if payload.is_some() { comp_len } else { 0 };
+            let blk_disk = if use_disk { comp_len } else { 0 };
             state.ram_bytes += blk_ram;
             state.disk_bytes += blk_disk;
             self.used_ram_bytes += blk_ram;
@@ -386,7 +428,8 @@ impl SparseSessionStore {
                 raw_bytes: encoded.raw_bytes,
                 comp_bytes: comp_len,
                 payload,
-                disk_path,
+                disk_offset,
+                disk_len,
             });
             state.total_tokens = state
                 .total_tokens
@@ -394,11 +437,23 @@ impl SparseSessionStore {
             indexed += 1;
         }
 
+        if let Some(ref seg_file) = state.segment_file
+            && !packed_write.is_empty()
+        {
+            let write_len = packed_write.len() as u64;
+            let mut f_ref = seg_file.as_ref();
+            f_ref
+                .write_all(&packed_write)
+                .map_err(|e| CodecError::Backend(e.to_string()))?;
+            fadvise_dontneed_range(seg_file.as_raw_fd(), batch_start_offset, write_len);
+            state.segment_write_pos += write_len;
+        }
+
         Ok((indexed, total_raw, total_comp))
     }
 
-    /// Runs the 2-level `Super-Box (B=64)` + `DC-Box (B=16)` scan + O(log N) cross-block span
-    /// expansion and returns a lock-free [`SparseQueryPlan`] ready for parallel NVMe decode.
+    /// Runs per-KV-head 2-level `Super-Box (B=64)` + `DC-Box (B=16)` scan + O(log N) cross-block
+    /// span expansion and returns a lock-free [`SparseQueryPlan`] ready for parallel NVMe `pread`.
     #[allow(clippy::too_many_arguments)]
     pub fn plan_query(
         &self,
@@ -429,11 +484,55 @@ impl SparseSessionStore {
             });
         };
 
+        let expected_q = state.n_kv_heads * state.head_dim;
+        if query.len() != expected_q {
+            return Err(CodecError::Backend(format!(
+                "query length {} != expected {}",
+                query.len(),
+                expected_q
+            )));
+        }
+
         let total_blocks = state.blocks.len() as u32;
-        let cands = state
-            .index
-            .select_candidates(query, top_ub, top_mid)
-            .map_err(|e| CodecError::Backend(e.to_string()))?;
+        // Query each KV head independently and rank by each head's excess margin above its own
+        // candidate floor (`UB_h(b) - floor_h`). Retrieval heads exhibit sharp positive spikes
+        // above their background, whereas flat non-retrieval heads have near-zero excess margin.
+        let per_head_ub = top_ub.max(4);
+        let per_head_mid = top_mid.max(2);
+        let mut cand_scores: HashMap<usize, f32> = HashMap::new();
+        for (h_idx, idx) in state.head_indices.iter().enumerate() {
+            let q_h = &query[h_idx * state.head_dim..(h_idx + 1) * state.head_dim];
+            let head_cands = idx
+                .select_candidates(q_h, per_head_ub, per_head_mid)
+                .map_err(|e| CodecError::Backend(e.to_string()))?;
+            if head_cands.is_empty() {
+                continue;
+            }
+            let scored: Vec<(usize, f32)> = head_cands
+                .into_iter()
+                .map(|bidx| (bidx, idx.entries[bidx].upper_bound(q_h)))
+                .collect();
+            let floor = scored.iter().map(|&(_, s)| s).fold(f32::INFINITY, f32::min);
+            for (bidx, s) in scored {
+                let excess = (s - floor).max(0.0);
+                cand_scores
+                    .entry(bidx)
+                    .and_modify(|best| {
+                        if excess > *best {
+                            *best = excess;
+                        }
+                    })
+                    .or_insert(excess);
+            }
+        }
+        let mut ranked: Vec<(usize, f32)> = cand_scores.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let keep_cands = (top_ub + top_mid).max(1);
+        let cands: Vec<usize> = ranked
+            .into_iter()
+            .take(keep_cands)
+            .map(|(bidx, _)| bidx)
+            .collect();
 
         let mut hit_tokens = Vec::with_capacity(cands.len() * 2);
         for &bidx in &cands {
@@ -444,7 +543,7 @@ impl SparseSessionStore {
         let spans = expand_token_spans(&hit_tokens, state.total_tokens, expand_lo, expand_hi);
 
         let mut selected = Vec::with_capacity(max_blocks.min(cands.len() * 2 + 4));
-        let mut seen = std::collections::HashSet::with_capacity(max_blocks.min(64));
+        let mut seen = HashSet::with_capacity(max_blocks.min(64));
         for &bidx in &cands {
             if selected.len() >= max_blocks {
                 break;
@@ -470,6 +569,8 @@ impl SparseSessionStore {
                 }
             }
         }
+        // Preserve chronological token order so downstream attention sees monotonic RoPE positions.
+        selected.sort_unstable();
 
         let jobs = selected
             .iter()
@@ -480,7 +581,9 @@ impl SparseSessionStore {
                     codec: blk.codec,
                     raw_bytes: blk.raw_bytes,
                     payload: blk.payload.clone(),
-                    disk_path: blk.disk_path.clone(),
+                    segment_file: state.segment_file.clone(),
+                    disk_offset: blk.disk_offset,
+                    disk_len: blk.disk_len,
                 }
             })
             .collect();
@@ -495,7 +598,7 @@ impl SparseSessionStore {
         })
     }
 
-    /// Synchronous query helper (uses 2-level Super-Box plan + parallel Rayon decode).
+    /// Synchronous query helper (uses per-head 2-level Super-Box plan + parallel Rayon decode).
     #[allow(clippy::too_many_arguments)]
     pub fn query_blocks(
         &self,
@@ -565,14 +668,11 @@ impl SparseSessionStore {
         self.lru_order.retain(|k| k != key);
         self.used_ram_bytes = self.used_ram_bytes.saturating_sub(st.ram_bytes);
         self.used_disk_bytes = self.used_disk_bytes.saturating_sub(st.disk_bytes);
-        let mut comp_freed = 0u64;
-        let mut removed = 0u64;
-        for blk in st.blocks {
-            if let Some(p) = blk.disk_path {
-                let _ = fs::remove_file(p);
-            }
-            comp_freed += blk.comp_bytes;
-            removed += 1;
+        let removed = st.blocks.len() as u64;
+        let comp_freed: u64 = st.blocks.iter().map(|b| b.comp_bytes).sum();
+        drop(st.segment_file);
+        if let Some(p) = st.segment_path {
+            let _ = fs::remove_file(p);
         }
         if let Some(su) = self.salt_used_bytes.get_mut(&key.salt_hash) {
             *su = su.saturating_sub(comp_freed);
@@ -584,12 +684,12 @@ impl SparseSessionStore {
     }
 }
 
-fn extract_keys_f32(
+fn extract_per_head_keys_f32(
     raw: &[u8],
     n_kv_heads: usize,
     tokens_per_block: usize,
     head_dim: usize,
-) -> Result<Vec<f32>, CodecError> {
+) -> Result<Vec<Vec<f32>>, CodecError> {
     let expected = 2 * n_kv_heads * tokens_per_block * head_dim * 2;
     if raw.len() != expected {
         return Err(CodecError::Backend(format!(
@@ -598,27 +698,33 @@ fn extract_keys_f32(
             expected
         )));
     }
-    let dim = n_kv_heads * head_dim;
-    let mut keys = vec![0.0f32; tokens_per_block * dim];
+    let mut per_head = Vec::with_capacity(n_kv_heads);
     for h in 0..n_kv_heads {
+        let mut keys = vec![0.0f32; tokens_per_block * head_dim];
         for t in 0..tokens_per_block {
             for d in 0..head_dim {
                 let elem_idx = (h * tokens_per_block + t) * head_dim + d;
                 let b0 = raw[elem_idx * 2];
                 let b1 = raw[elem_idx * 2 + 1];
                 let val = f32::from_bits(u32::from(u16::from_le_bytes([b0, b1])) << 16);
-                keys[t * dim + h * head_dim + d] = val;
+                keys[t * head_dim + d] = val;
             }
         }
+        per_head.push(keys);
     }
-    Ok(keys)
+    Ok(per_head)
 }
 
-fn fadvise_dontneed(fd: i32) {
+fn fadvise_dontneed_range(fd: i32, offset: u64, len: u64) {
     #[cfg(target_os = "linux")]
     unsafe {
-        let _ = libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+        let _ = libc::posix_fadvise(
+            fd,
+            offset as libc::off_t,
+            len as libc::off_t,
+            libc::POSIX_FADV_DONTNEED,
+        );
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = fd;
+    let _ = (fd, offset, len);
 }

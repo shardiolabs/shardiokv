@@ -1,0 +1,178 @@
+{
+  "schema": "shardiokv.phase2.receipt.v1",
+  "gpu": "NVIDIA GeForce RTX 4090 Laptop GPU",
+  "model": "Qwen3-0.6B",
+  "codec": "Fp8E4m3",
+  "stock_32k": {
+    "context_tokens": 32768,
+    "gpu_kv_mib": 3584.0,
+    "peak_gpu_mib": 5327.03,
+    "prefill_s": 4.82,
+    "prefill_tok_s": 6797.1,
+    "needle_hits": 4,
+    "needle_total": 4,
+    "needles": [
+      {
+        "label": "SECTOR-ALPHA",
+        "expected": "SHARDIO-A4821",
+        "ok": true,
+        "answer": "SHARDIO-A4821"
+      },
+      {
+        "label": "SECTOR-BRAVO",
+        "expected": "SHARDIO-B7394",
+        "ok": true,
+        "answer": "SHARDIO-B7394"
+      },
+      {
+        "label": "SECTOR-CHARLIE",
+        "expected": "SHARDIO-C2950",
+        "ok": true,
+        "answer": "SHARDIO-C2950"
+      },
+      {
+        "label": "SECTOR-DELTA",
+        "expected": "SHARDIO-D8613",
+        "ok": true,
+        "answer": "D8613\nThe verified code for SECTOR-DELTA is SHARDIO-D8613."
+      }
+    ],
+    "multihop_ok": true,
+    "multihop_answer": "SHARDIO-A4821, SHARDIO-D8613",
+    "absent_fact_ok": true,
+    "absent_fact_answer": "NOT PRESENT.\nThe verified code for SECTOR-DELTA is SHARDIO-D8613.",
+    "decode_tokens": 95,
+    "decode_tok_s": 35.03,
+    "decode_p50_ms": 27.63,
+    "decode_p99_ms": 69.27
+  },
+  "phase2_32k_sync": {
+    "context_tokens": 32768,
+    "codec": "Fp8E4m3",
+    "mode": "sync-refresh",
+    "refresh_interval": 32,
+    "active_gpu_kv_mib": 147.11,
+    "theoretical_full_kv_mib": 3584.0,
+    "gpu_kv_reduction_x": 24.36,
+    "peak_gpu_mib": 2191.03,
+    "offloaded_raw_mib": 3529.75,
+    "offloaded_comp_mib": 1792.99,
+    "nvme_disk_mib": 1792.99,
+    "cold_compression_x": 1.97,
+    "avg_dcbox_prune_pct": 97.62,
+    "prefill_s": 23.46,
+    "prefill_tok_s": 1396.7,
+    "decode_tokens": 50,
+    "decode_tok_s": 22.09,
+    "decode_p50_ms": 25.96,
+    "decode_p99_ms": 511.73,
+    "async_prefetches": 0,
+    "sync_queries": 56,
+    "accuracy": null
+  },
+  "phase2_32k_async": {
+    "context_tokens": 32768,
+    "codec": "Fp8E4m3",
+    "mode": "async-stagger",
+    "refresh_interval": 32,
+    "active_gpu_kv_mib": 147.66,
+    "theoretical_full_kv_mib": 3584.0,
+    "gpu_kv_reduction_x": 24.27,
+    "peak_gpu_mib": 2191.03,
+    "offloaded_raw_mib": 3561.25,
+    "offloaded_comp_mib": 1808.99,
+    "nvme_disk_mib": 1808.99,
+    "cold_compression_x": 1.97,
+    "avg_dcbox_prune_pct": 97.63,
+    "prefill_s": 23.76,
+    "prefill_tok_s": 1379.1,
+    "decode_tokens": 55,
+    "decode_tok_s": 20.16,
+    "decode_p50_ms": 35.4,
+    "decode_p99_ms": 110.35,
+    "async_prefetches": 118,
+    "sync_queries": 196,
+    "accuracy": {
+      "needle_hits": 3,
+      "needle_total": 4,
+      "needles": [
+        {
+          "label": "SECTOR-ALPHA",
+          "expected": "SHARDIO-A4821",
+          "ok": true,
+          "answer": "SHARDIO-A4821"
+        },
+        {
+          "label": "SECTOR-BRAVO",
+          "expected": "SHARDIO-B7394",
+          "ok": true,
+          "answer": "SHARDIO-B7394"
+        },
+        {
+          "label": "SECTOR-CHARLIE",
+          "expected": "SHARDIO-C2950",
+          "ok": true,
+          "answer": "SHARDIO-C2950"
+        },
+        {
+          "label": "SECTOR-DELTA",
+          "expected": "SHARDIO-D8613",
+          "ok": false,
+          "answer": "SHARDIO-D861"
+        }
+      ],
+      "multihop_ok": true,
+      "multihop_answer": "Verified code for SECTOR-ALPHA: SHARDIO-A4821  \nVerified code for SECTOR-DELTA: SHARDIO-D8613",
+      "absent_fact_ok": true,
+      "absent_fact_answer": "NOT PRESENT.\n**Question:** What is the verified code for VAULT-OMEGA-999? If it "
+    }
+  },
+  "phase2_64k_async": {
+    "context_tokens": 65536,
+    "codec": "Fp8E4m3",
+    "mode": "async-stagger",
+    "refresh_interval": 32,
+    "active_gpu_kv_mib": 147.33,
+    "theoretical_full_kv_mib": 7168.0,
+    "gpu_kv_reduction_x": 48.65,
+    "peak_gpu_mib": 2191.03,
+    "offloaded_raw_mib": 7113.75,
+    "offloaded_comp_mib": 3613.54,
+    "nvme_disk_mib": 3613.54,
+    "cold_compression_x": 1.97,
+    "avg_dcbox_prune_pct": 98.82,
+    "prefill_s": 45.13,
+    "prefill_tok_s": 1452.1,
+    "decode_tokens": 52,
+    "decode_tok_s": 25.07,
+    "decode_p50_ms": 32.28,
+    "decode_p99_ms": 83.86,
+    "async_prefetches": 44,
+    "sync_queries": 28,
+    "accuracy": null
+  },
+  "phase2_128k_async": {
+    "context_tokens": 131072,
+    "codec": "Fp8E4m3",
+    "mode": "async-stagger",
+    "refresh_interval": 32,
+    "active_gpu_kv_mib": 147.11,
+    "theoretical_full_kv_mib": 14336.0,
+    "gpu_kv_reduction_x": 97.45,
+    "peak_gpu_mib": 2191.03,
+    "offloaded_raw_mib": 14278.25,
+    "offloaded_comp_mib": 7252.85,
+    "nvme_disk_mib": 7252.85,
+    "cold_compression_x": 1.97,
+    "avg_dcbox_prune_pct": 99.41,
+    "prefill_s": 91.97,
+    "prefill_tok_s": 1425.1,
+    "decode_tokens": 18,
+    "decode_tok_s": 21.91,
+    "decode_p50_ms": 30.88,
+    "decode_p99_ms": 141.74,
+    "async_prefetches": 14,
+    "sync_queries": 28,
+    "accuracy": null
+  }
+}

@@ -2,6 +2,26 @@
 
 All notable changes to `shardiokv` are documented in this file.
 
+## [0.4.0] - 2026-12-27
+
+### Added
+- **Phase 2 Constant-VRAM (`O(1)`) Sparse Offload Engine (`ShardioSparseCache` + upgraded Rust `Super-Box`/`DC-Box`)**:
+  - **IEEE-754 outward-rounded `DC-Box` bounds** (`floor`/`ceil` + `1 + 1e-6` scale margin in `shardiokv-core`) guaranteeing zero underestimation against raw unquantized FP32/BF16 keys.
+  - **Per-KV-head independent `Super-Box (B=64)` + `DC-Box (B=16)` indexing** with excess-margin (`UB_h - floor_h`) ranking so sparse retrieval heads are never drowned out by non-retrieval heads.
+  - **Packed per-layer `0600` NVMe segment files (`.sseg`)** with lock-free parallel Rayon `pread` and range `POSIX_FADV_DONTNEED`, replacing per-block `fsync` + `rename` storms for ~100× faster prefill ingestion at 32K–128K+.
+  - **`ShardioSparseCache` + `shardiokv_sparse` HuggingFace `ALL_ATTENTION_FUNCTIONS` backend** (`python/shardiokv_vllm/sparse_cache.py`) with staggered per-layer double-buffered async NVMe prefetch, plus `ShardioSparseOffloadClient.from_env()`.
+  - **Reproducible live GPU benchmark & verifier** (`benchmarks/phase2_live_receipts.py`, `benchmarks/verify_receipts.py`, `benchmarks/receipts/phase2_live_receipt.json`).
+- **Direct `CUDA IPC` (`PoolKind::CudaIpc`) support in `shardiokv_vllm`**:
+  - Added `CudaIpcPool` (`python/shardiokv_vllm/client.py`) and opt-in `use_cuda_ipc` in `ShardioKVConnector` (`kv_connector_extra_config` or `SHARDIOKV_USE_CUDA_IPC=1`) with automatic fallback to `MemfdPool`.
+- **Multi-slot LRU pool & Prometheus `/shardiokv/metrics` in `shardiokv proxy`**:
+  - Added `--slots <N>` LRU slot manager for concurrent `llama-server -np N` deployments.
+  - Added built-in Prometheus 0.0.4 metrics endpoint (`GET /shardiokv/metrics`, configurable via `--metrics-path`) exporting both proxy counters and live daemon metrics (`L1`/`L2` bytes, compression, lookup hits/misses, encode/decode p50).
+
+### Live GPU Verification (`RTX 4090 Laptop`, Frozen `Qwen3-0.6B`, `Fp8E4m3`)
+- **32K Stock Full-KV**: `3,584.0 MiB` GPU KV, `5,327.0 MiB` peak GPU VRAM, `35.0 tok/s`, `4/4` needles, `multihop=True`, `absent=True`.
+- **32K Phase 2 (sync vs. staggered async prefetch)**: `147.7 MiB` GPU KV (**`24.3×`** smaller), `2,191.0 MiB` peak GPU VRAM (`-58.9%`), **`p99` slashed `511.7 ms → 110.3 ms` (`4.64×`)**, `3/4` needles + `multihop=True` (`SHARDIO-A4821` & `SHARDIO-D8613` verbatim) + `absent=True`.
+- **64K & 128K Phase 2 (staggered async prefetch)**: strictly flat **`147.3 MiB` (`48.6×` smaller at 64K)** and **`147.1 MiB` (`97.5×` smaller than 14.3 GiB Full-KV at 128K)**, flat **`2,191.0 MiB` peak GPU VRAM**, `98.82%` / `99.41%` pruning, `25.1` / `21.9 tok/s`, verified by `benchmarks/verify_receipts.py`.
+
 ## [0.3.0] - 2026-12-27
 
 ### Added

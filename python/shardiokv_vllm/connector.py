@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .client import MemfdPool, ShardioKvClient, derive_chunk_key
+from .client import CudaIpcPool, MemfdPool, ShardioKvClient, derive_chunk_key
 
 try:
     import torch
@@ -105,9 +105,22 @@ class AttnGroupSpec:
     head_dim: int = 0
     slot_bytes: int = 0
     pool_id: int = 1
-    pool: Optional[MemfdPool] = None
+    pool: Optional[Any] = None
     chunk_blocks: int = 1
     use_compressed: bool = True
+
+
+def _pool_write_prefix(pool: Any, data: bytes) -> None:
+    if isinstance(pool, CudaIpcPool):
+        pool.write_bytes(data)
+    else:
+        pool.mm[: len(data)] = data
+
+
+def _pool_read_prefix(pool: Any, n: int) -> bytes:
+    if isinstance(pool, CudaIpcPool):
+        return pool.read_bytes(n)
+    return bytes(pool.mm[:n])
 
 
 @dataclass
@@ -208,6 +221,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._aux_pool_slots: int = 64
         self._next_attn_pool_id: int = 1
         self._extra_pool_slots_override: Optional[int] = None
+        self._use_cuda_ipc: bool = os.environ.get("SHARDIOKV_USE_CUDA_IPC", "").lower() in (
+            "1",
+            "true",
+            "yes",
+        )
         self._layer_name_to_id: Dict[str, int] = {}
 
         resolved_tp_size = int(tp_size or 1)
@@ -230,6 +248,8 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             preferred_codec = extra.get("codec", "TurboQuant35")
             if "pool_slots" in extra:
                 self._extra_pool_slots_override = int(extra["pool_slots"])
+            if "use_cuda_ipc" in extra:
+                self._use_cuda_ipc = bool(extra["use_cuda_ipc"])
 
             # Resolve real multi-GPU tensor parallel world size and rank.
             try:
@@ -526,12 +546,32 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     g_slots = max(self._extra_pool_slots_override, grp.chunk_blocks * 4)
                 else:
                     g_slots = max(default_slots, grp.chunk_blocks * 4)
-                grp.pool = MemfdPool(
-                    g_slots,
-                    max(1, grp.slot_bytes),
-                    name=f"shardiokv_attn_g{grp.group_id}",
-                )
-                self.client.register_memfd_pool(grp.pool_id, grp.pool)
+                registered_ipc = False
+                if self._use_cuda_ipc and torch is not None and torch.cuda.is_available():
+                    try:
+                        sample_dev = next(
+                            (
+                                kv_caches[ln].device
+                                for ln in grp.layer_names
+                                if ln in kv_caches and hasattr(kv_caches[ln], "device")
+                            ),
+                            torch.device("cuda"),
+                        )
+                        ipc_pool = CudaIpcPool(g_slots, max(1, grp.slot_bytes), device=sample_dev)
+                        self.client.register_cuda_ipc_pool(
+                            grp.pool_id, ipc_pool.tensor, slot_bytes=max(1, grp.slot_bytes)
+                        )
+                        grp.pool = ipc_pool
+                        registered_ipc = True
+                    except Exception as exc:
+                        self._warn_fail_open("register_cuda_ipc_pool (falling back to memfd)", exc)
+                if not registered_ipc:
+                    grp.pool = MemfdPool(
+                        g_slots,
+                        max(1, grp.slot_bytes),
+                        name=f"shardiokv_attn_g{grp.group_id}",
+                    )
+                    self.client.register_memfd_pool(grp.pool_id, grp.pool)
                 if grp is self._primary_attn_group:
                     self.slot_bytes = grp.slot_bytes
                     self._pool = grp.pool
@@ -1201,7 +1241,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             op_id = self.client.start_load(request_id=req.req_id, transfers=transfers)
                             self.client.wait_layer(op_id, lid)
                             total_bytes = batch_n * cb * grp.slot_bytes
-                            raw_joined = bytes(grp.pool.mm[:total_bytes])
+                            raw_joined = _pool_read_prefix(grp.pool, total_bytes)
                             if grp.use_compressed:
                                 kv_cpu = self._unpack_chunks_k_then_v(
                                     raw_joined, batch_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, grp=grp
@@ -1382,7 +1422,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 batch_end = min(len(valid_cis), batch_off + max_batch_chunks)
                 transfers = []
                 joined = b"".join(chunk_blobs[batch_off:batch_end])
-                pool.mm[: len(joined)] = joined
+                _pool_write_prefix(pool, joined)
                 for bi, rel_i in enumerate(range(batch_off, batch_end)):
                     ci = valid_cis[rel_i]
                     s0 = bi * cb

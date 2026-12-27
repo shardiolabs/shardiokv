@@ -120,6 +120,39 @@ class ShardioSparseOffloadClient:
         self._prefetch_buf_parity = 0
         self._pending_prefetches: Dict[int, List[int]] = {}
 
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        model_id: str,
+        n_kv_heads: int,
+        head_dim: int,
+        tokens_per_block: int = 16,
+        max_staging_blocks: int = 64,
+        preferred_codec: Optional[str] = None,
+    ) -> "ShardioSparseOffloadClient":
+        """Connect using `SHARDIOKV_SOCKET` / `SHARDIOKV_TOKEN_FILE` exported by `shardiokv run`."""
+        import os
+
+        sock = os.environ.get("SHARDIOKV_SOCKET")
+        tok_file = os.environ.get("SHARDIOKV_TOKEN_FILE")
+        if not sock or not tok_file:
+            raise ValueError(
+                "SHARDIOKV_SOCKET and SHARDIOKV_TOKEN_FILE must be set (or run under `shardiokv run -- ...`)"
+            )
+        tok = Path(tok_file).read_text(encoding="utf-8").strip()
+        codec = preferred_codec or os.environ.get("SHARDIOKV_WIRE_CODEC", "TurboQuant35")
+        return cls(
+            socket_path=sock,
+            launch_token_hex=tok,
+            model_id=model_id,
+            n_kv_heads=n_kv_heads,
+            head_dim=head_dim,
+            tokens_per_block=tokens_per_block,
+            max_staging_blocks=max_staging_blocks,
+            preferred_codec=codec,
+        )
+
     def append_cold_blocks(
         self,
         *,

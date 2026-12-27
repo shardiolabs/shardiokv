@@ -462,6 +462,17 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
                 st3, cn3 = call("tenant-b", "Question 2?")
                 self.assertEqual(st3, "MISS")
                 self.assertEqual(cn3, 0)
+
+                # 5. Prometheus /shardiokv/metrics endpoint reports proxy + live daemon counters
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{proxy_port}/shardiokv/metrics", timeout=10
+                ) as mresp:
+                    mtext = mresp.read().decode("utf-8")
+                    self.assertIn("shardiokv_proxy_requests_total 3", mtext)
+                    self.assertIn("shardiokv_proxy_cache_hits_total 1", mtext)
+                    self.assertIn("shardiokv_proxy_cache_misses_total 2", mtext)
+                    self.assertIn("shardiokv_proxy_salt_injected_total 3", mtext)
+                    self.assertIn("shardiokv_l1_capacity_bytes", mtext)
             finally:
                 proxy.terminate()
                 proxy.wait(timeout=5)

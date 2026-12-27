@@ -138,25 +138,39 @@ impl DcBoxEntry {
         }
         let n_tokens = keys.len() / dim;
         let absmax = keys.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
-        let bscale = if absmax > 1e-12 { absmax / 127.0 } else { 1.0 };
+        // Inflate scale by 1 + 1e-6 (IEEE-754 outward safety) and use floor(min)/ceil(max)
+        // so `bscale * bmin[d] <= k_exact[d] <= bscale * bmax[d]` holds for raw unquantized keys.
+        let bscale = if absmax > 1e-12 {
+            (absmax / 127.0) * (1.0 + 1e-6)
+        } else {
+            1.0
+        };
         let inv_scale = 1.0 / bscale;
 
         let mut qkeys = Vec::with_capacity(keys.len());
-        let mut bmin = vec![i8::MAX; dim];
-        let mut bmax = vec![i8::MIN; dim];
+        let mut fmin = vec![f32::INFINITY; dim];
+        let mut fmax = vec![f32::NEG_INFINITY; dim];
 
         for t in 0..n_tokens {
             let row = &keys[t * dim..(t + 1) * dim];
             for d in 0..dim {
-                let q = (row[d] * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                let v = row[d];
+                let q = (v * inv_scale).round().clamp(-127.0, 127.0) as i8;
                 qkeys.push(q);
-                if q < bmin[d] {
-                    bmin[d] = q;
+                if v < fmin[d] {
+                    fmin[d] = v;
                 }
-                if q > bmax[d] {
-                    bmax[d] = q;
+                if v > fmax[d] {
+                    fmax[d] = v;
                 }
             }
+        }
+
+        let mut bmin = Vec::with_capacity(dim);
+        let mut bmax = Vec::with_capacity(dim);
+        for d in 0..dim {
+            bmin.push((fmin[d] * inv_scale).floor().clamp(-127.0, 127.0) as i8);
+            bmax.push((fmax[d] * inv_scale).ceil().clamp(-127.0, 127.0) as i8);
         }
 
         let token_count = u16::try_from(n_tokens).unwrap_or(u16::MAX);
@@ -585,6 +599,7 @@ mod tests {
 
         let mut index = DcBoxIndex::new(dim, block_size).unwrap();
         let mut all_qkeys = Vec::new();
+        let mut all_raw_keys = Vec::new();
 
         for b in 0..n_blocks {
             let keys: Vec<f32> = (0..block_size * dim).map(|_| lcg_f32(&mut rng)).collect();
@@ -592,9 +607,11 @@ mod tests {
                 .push_f32_block(&keys, (b * block_size) as u32)
                 .unwrap();
             all_qkeys.push(qk);
+            all_raw_keys.push(keys);
         }
 
         let mut violations = 0usize;
+        let mut raw_violations = 0usize;
         let mut super_violations = 0usize;
         for _ in 0..n_queries {
             let q: Vec<f32> = (0..dim).map(|_| lcg_f32(&mut rng)).collect();
@@ -605,7 +622,9 @@ mod tests {
                     super_violations += 1;
                 }
                 let qk = &all_qkeys[b];
+                let rk = &all_raw_keys[b];
                 let mut exact_max = f32::NEG_INFINITY;
+                let mut exact_raw_max = f32::NEG_INFINITY;
                 for t in 0..block_size {
                     let dot: f32 = q
                         .iter()
@@ -615,13 +634,25 @@ mod tests {
                     if dot > exact_max {
                         exact_max = dot;
                     }
+                    let raw_dot: f32 = q
+                        .iter()
+                        .zip(&rk[t * dim..(t + 1) * dim])
+                        .map(|(&qv, &kv)| qv * kv)
+                        .sum();
+                    if raw_dot > exact_raw_max {
+                        exact_raw_max = raw_dot;
+                    }
                 }
                 if ub + 1e-4 < exact_max {
                     violations += 1;
                 }
+                if ub + 1e-4 < exact_raw_max {
+                    raw_violations += 1;
+                }
             }
         }
         assert_eq!(violations, 0);
+        assert_eq!(raw_violations, 0);
         assert_eq!(super_violations, 0);
     }
 
