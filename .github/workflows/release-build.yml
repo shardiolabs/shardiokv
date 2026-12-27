@@ -1,0 +1,124 @@
+# This workflow prepares downloadable artifacts only. The owner publishes releases.
+name: Release build
+
+on:
+  workflow_dispatch:
+    inputs:
+      rust_version:
+        description: Exact Rust version for both architectures (major.minor.patch)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event.repository.private == false
+    name: Build ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+            sc_sha: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+            sc_sha: 12b331c1d2db6b9eb13cfca64306b1b157a86eb96db83023e261eaa7e7c14588
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      RUST_VERSION: ${{ inputs.rust_version }}
+      RELEASE_ARCH: ${{ matrix.arch }}
+      SC_SHA: ${{ matrix.sc_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate toolchain and architecture
+        shell: bash
+        run: |
+          [[ "$RUST_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Use an exact Rust version.' >&2; exit 1; }
+          test "$(uname -m)" = "$RELEASE_ARCH"
+      - name: Install packaging prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config curl xz-utils binutils
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup override set "$RUST_VERSION"
+      - name: Install pinned shellcheck
+        run: |
+          SC_ARCHIVE="$RUNNER_TEMP/shellcheck-v0.11.0.linux.$RELEASE_ARCH.tar.xz"
+          curl --fail --location --retry 3 --output "$SC_ARCHIVE" \
+            "https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.$RELEASE_ARCH.tar.xz"
+          printf '%s  %s\n' "$SC_SHA" "$SC_ARCHIVE" | sha256sum --check -
+          mkdir -p "$RUNNER_TEMP/shellcheck-bin"
+          tar -xJf "$SC_ARCHIVE" -C "$RUNNER_TEMP/shellcheck-bin" --strip-components=1 shellcheck-v0.11.0/shellcheck
+          echo "$RUNNER_TEMP/shellcheck-bin" >> "$GITHUB_PATH"
+      - name: Build twice and compare archive bytes
+        run: |
+          packaging/release.sh dist
+          packaging/release.sh "$RUNNER_TEMP/repeat"
+          for archive in dist/shardiokv-*.tar.gz; do
+            cmp "$archive" "$RUNNER_TEMP/repeat/$(basename "$archive")"
+          done
+      - name: Verify package and installer
+        run: SHARDIOKV_VERIFY_STRICT=1 scripts/verify-packaging.sh dist/shardiokv-*.tar.gz
+      - name: Check glibc floor
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=$(echo dist/shardiokv-*.tar.gz)
+          buildinfo=$(tar -xOf "$archive" --wildcards '*/BUILDINFO')
+          req=$(printf '%s\n' "$buildinfo" | sed -n 's/^glibc_required: //p')
+          warns=$(printf '%s\n' "$buildinfo" | sed -n 's/^glibc_warns_below: //p')
+          for v in "$req" "$warns"; do
+            [ -n "$v" ] || { echo "missing glibc field in BUILDINFO" >&2; exit 1; }
+            highest=$(printf '%s\n2.35\n' "$v" | sort -V | tail -n 1)
+            [ "$highest" = "2.35" ] || { echo "binary requires glibc $v (> 2.35)" >&2; exit 1; }
+          done
+          printf 'glibc_required: `%s`, glibc_warns_below: `%s`\n' "$req" "$warns" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+      - name: Record scope
+        run: |
+          printf 'Commit: `%s`\n\nRust: `%s`\n\nCPU packaging checks do not qualify native engine recipes.\n' "$GITHUB_SHA" "$RUST_VERSION" >> "$GITHUB_STEP_SUMMARY"
+
+  assemble:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: downloaded
+      - name: Assemble release assets, Python wheel, and checksums
+        run: |
+          cmp downloaded/release-x86_64/install.sh downloaded/release-aarch64/install.sh
+          mkdir dist
+          cp downloaded/release-x86_64/install.sh dist/
+          cp downloaded/release-*/*.tar.gz downloaded/release-*/*.tar.gz.sha256 dist/
+          test "$(find dist -name '*.tar.gz' | wc -l)" -eq 2
+          python3 -m pip wheel --no-deps -w dist .
+          test "$(find dist -name '*.whl' | wc -l)" -eq 1
+          packaging/release.sh --sums dist
+          (cd dist && sha256sum --check SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-assets
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

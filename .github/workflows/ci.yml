@@ -1,44 +1,70 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+    branches: [main, 'release/**']
+  push:
+    branches: [main, 'release/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  rust-and-capi:
-    runs-on: ubuntu-latest
+  cpu:
+    # Keep automatic checks off while the repository is private.
+    if: github.event.repository.private == false
+    name: CPU checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      PYTHONDONTWRITEBYTECODE: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          components: rustfmt, clippy
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+          persist-credentials: false
+      - name: Install build and fixture prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config python3 python3-venv python3-pip curl xz-utils binutils
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal --component rustfmt,clippy
+      - name: Install pinned shellcheck
+        run: |
+          SC_ARCHIVE="$RUNNER_TEMP/shellcheck-v0.11.0.linux.x86_64.tar.xz"
+          curl --fail --location --retry 3 --output "$SC_ARCHIVE" \
+            https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+          printf '%s  %s\n' 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198 "$SC_ARCHIVE" | sha256sum --check -
+          mkdir -p "$RUNNER_TEMP/shellcheck-bin"
+          tar -xJf "$SC_ARCHIVE" -C "$RUNNER_TEMP/shellcheck-bin" --strip-components=1 shellcheck-v0.11.0/shellcheck
+          echo "$RUNNER_TEMP/shellcheck-bin" >> "$GITHUB_PATH"
+      - name: Formatting
+        run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Rust tests
-        run: cargo test --workspace --locked
-      - name: Build release daemon & C-ABI
-        run: cargo build --release --workspace --locked
-      - name: Verify daemon CLI flags
+      - name: Unit and integration tests
+        run: cargo test --workspace --locked --no-fail-fast
+      - name: Release daemon, C-ABI, and C++17 slot adapter
         run: |
+          cargo build --release --locked -p shardiokv-daemon -p shardiokv-capi
           ./target/release/shardiokv-daemon --version
-          ./target/release/shardiokv-daemon --help
-      - name: Build C++17 llama.cpp slot adapter
-        run: make -C cpp/shardiokv_llamacpp clean all
-
-  python-packaging:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install wheel in clean venv and verify imports + CLI
+          ./target/release/shardiokv-daemon --help >/dev/null
+          make -C cpp/shardiokv_llamacpp clean all
+          make -C cpp/shardiokv_llamacpp clean
+      - name: Python wheel and zero-ABI imports
         run: |
-          python -m venv /tmp/skv-venv
-          /tmp/skv-venv/bin/pip install --no-deps .
-          cd /tmp
-          /tmp/skv-venv/bin/shardiokv-calibrate --help
-          /tmp/skv-venv/bin/python -c "import shardiokv_vllm.client, shardiokv_vllm.hisparse_adapter, shardiokv_sglang.hicache, shardiokv_calibrate; print('OK')"
+          python3 -m venv "$RUNNER_TEMP/skv-venv"
+          "$RUNNER_TEMP/skv-venv/bin/pip" install --no-deps .
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/skv-venv/bin/shardiokv-calibrate" --help >/dev/null
+          "$RUNNER_TEMP/skv-venv/bin/python" -c "import shardiokv_vllm.client, shardiokv_vllm.hisparse_adapter, shardiokv_sglang.hicache, shardiokv_calibrate; print('OK')"
+      - name: Shell checks
+        run: shellcheck packaging/release.sh packaging/install.sh scripts/verify-packaging.sh scripts/ci-local.sh
+      - name: Packaging and installer verification
+        run: SHARDIOKV_VERIFY_STRICT=1 scripts/verify-packaging.sh
+      - name: Record scope
+        run: echo 'CPU and synthetic unit tests are not live GPU engine qualification.' >> "$GITHUB_STEP_SUMMARY"

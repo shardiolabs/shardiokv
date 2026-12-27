@@ -6,8 +6,9 @@
 ROOT := ../..
 CXX ?= g++
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -I$(ROOT)/include
-LIBDIR := $(ROOT)/target/release
-LDFLAGS := -L$(LIBDIR) -lshardiokv_client -Wl,-rpath,'$$ORIGIN/../../target/release'
+TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),$(ROOT)/target)
+LIBDIR := $(TARGET_DIR)/release
+LDFLAGS := -L$(LIBDIR) -lshardiokv_client -Wl,-rpath,'$(LIBDIR)'
 
 TARGET := shardiokv-llamacpp-slot
 
