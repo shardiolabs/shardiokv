@@ -36,7 +36,7 @@ fn usage() -> &'static str {
        --per-salt-mib <N>            Synchronous per-salt quota cap in MiB\n\
        --l2-dir <path>               Optional L2 NVMe spillover directory (0700/0600)\n\
        --l2-max-mib <N>              Optional cap on L2 NVMe directory usage in MiB\n\
-       --codec <name>                passthrough | turboquant35 | kvtc (default: turboquant35)\n\
+       --codec <name>                passthrough | fp8 | turboquant35 | turboquant25 | kvtc (default: turboquant35)\n\
        --kvtc-calib <path>           Path to .skvcalib file (required for --codec kvtc)\n\
        --kvtc-device <mode>          auto | cpu | cuda (default: auto)\n\
        --head-dim <N>                Default KV head dimension (default: 128)\n\
@@ -109,7 +109,9 @@ fn main() {
                 i += 1;
                 codec = match args.get(i).map(String::as_str) {
                     Some("passthrough") => CodecId::Passthrough,
+                    Some("fp8" | "fp8_e4m3") => CodecId::Fp8E4m3,
                     Some("turboquant35") => CodecId::TurboQuant35,
+                    Some("turboquant25") => CodecId::TurboQuant25,
                     Some("kvtc") => CodecId::KvtcPerLayer,
                     other => {
                         eprintln!("unsupported --codec: {other:?}");

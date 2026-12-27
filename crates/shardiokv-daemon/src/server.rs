@@ -20,8 +20,9 @@ use shardiokv_core::{
 
 use crate::arena::{ArenaConfig, ArenaError, KvArena};
 use crate::codecs::{decode_with_codec, encode_with_codec};
+use crate::cuda_ipc::CudaIpcPool;
 use crate::kvtc::{KvtcCalibration, KvtcPerLayerRustCodec};
-use crate::shm::{MappedPool, recv_frame_with_fd, send_frame_with_fd, verify_peer_uid};
+use crate::shm::{MappedPool, ShmError, recv_frame_with_fd, send_frame_with_fd, verify_peer_uid};
 use crate::sparse::{SparseSessionStore, execute_sparse_decode_plan};
 
 /// Maximum control frame size (16 MiB).
@@ -57,8 +58,34 @@ pub struct DaemonConfig {
     pub kvtc_use_gpu: bool,
 }
 
+enum PoolBackend {
+    Memfd(MappedPool),
+    CudaIpc(CudaIpcPool),
+}
+
+impl PoolBackend {
+    fn gather_slots(&self, slot_ids: &[u32], slot_bytes: usize) -> Result<Vec<u8>, ShmError> {
+        match self {
+            Self::Memfd(p) => p.gather_slots(slot_ids, slot_bytes),
+            Self::CudaIpc(p) => p.gather_slots(slot_ids, slot_bytes),
+        }
+    }
+
+    fn scatter_slots(
+        &mut self,
+        slot_ids: &[u32],
+        slot_bytes: usize,
+        src: &[u8],
+    ) -> Result<(), ShmError> {
+        match self {
+            Self::Memfd(p) => p.scatter_slots(slot_ids, slot_bytes, src),
+            Self::CudaIpc(p) => p.scatter_slots(slot_ids, slot_bytes, src),
+        }
+    }
+}
+
 struct RegisteredPool {
-    pool: MappedPool,
+    pool: PoolBackend,
     slot_bytes: Option<usize>,
 }
 
@@ -420,7 +447,10 @@ fn handle_connection(
                         conn_n_kv_heads = usize::from(layout.n_kv_heads);
                     }
                     conn_codec = match preferred_codec {
-                        CodecId::Passthrough | CodecId::TurboQuant35 => preferred_codec,
+                        CodecId::Passthrough
+                        | CodecId::Fp8E4m3
+                        | CodecId::TurboQuant35
+                        | CodecId::TurboQuant25 => preferred_codec,
                         CodecId::KvtcPerLayer if shared.kvtc.is_some() => CodecId::KvtcPerLayer,
                         _ => shared.cfg.codec,
                     };
@@ -482,8 +512,8 @@ fn dispatch(
             pool_id,
             kind,
             byte_len,
+            ipc_handle,
             slot_bytes,
-            ..
         } => match kind {
             PoolKind::Memfd => {
                 let Some(fd) = attached_fd else {
@@ -497,7 +527,7 @@ fn dispatch(
                         shared.state.lock().unwrap().pools.insert(
                             (conn_id, pool_id),
                             RegisteredPool {
-                                pool,
+                                pool: PoolBackend::Memfd(pool),
                                 slot_bytes: slot_bytes.filter(|&s| s > 0).map(|s| s as usize),
                             },
                         );
@@ -509,9 +539,21 @@ fn dispatch(
                     },
                 }
             }
-            PoolKind::CudaIpc => WireResponse::Error {
-                code: "unsupported_pool".into(),
-                message: "CudaIpc pool registration is deferred to v0.2.0; use Memfd".into(),
+            PoolKind::CudaIpc => match CudaIpcPool::from_handle(&ipc_handle, byte_len as usize) {
+                Ok(pool) => {
+                    shared.state.lock().unwrap().pools.insert(
+                        (conn_id, pool_id),
+                        RegisteredPool {
+                            pool: PoolBackend::CudaIpc(pool),
+                            slot_bytes: slot_bytes.filter(|&s| s > 0).map(|s| s as usize),
+                        },
+                    );
+                    WireResponse::Ok
+                }
+                Err(e) => WireResponse::Error {
+                    code: "cuda_ipc_failed".into(),
+                    message: e.to_string(),
+                },
             },
         },
         WireRequest::UnregisterPool { pool_id } => {

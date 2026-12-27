@@ -164,6 +164,64 @@ class ShardioKvClient:
             fd=pool.fd,
         )
 
+    def register_cuda_ipc_pool(
+        self,
+        pool_id: int,
+        cuda_tensor: Any,
+        *,
+        slot_bytes: int,
+    ) -> None:
+        """Registers a contiguous CUDA tensor directly via `cudaIpcMemHandle_t` (zero memfd copy).
+
+        Uses stdlib `ctypes` against `libcudart.so` + `libcuda.so.1` so it has zero dependency
+        on private PyTorch IPC APIs and works cleanly on sub-allocated caching-allocator slices.
+        """
+        import ctypes
+
+        cudart = None
+        for lib_name in (
+            "/usr/local/cuda/lib64/libcudart.so.13",
+            "/usr/local/cuda/lib64/libcudart.so.12",
+            "libcudart.so.13",
+            "libcudart.so.12",
+            "libcudart.so",
+        ):
+            try:
+                cudart = ctypes.CDLL(lib_name)
+                break
+            except OSError:
+                continue
+        if cudart is None:
+            raise RuntimeError("libcudart.so not found; CUDA IPC requires NVIDIA CUDA runtime")
+        cuda_drv = ctypes.CDLL("libcuda.so.1")
+
+        data_ptr = int(cuda_tensor.data_ptr())
+        base = ctypes.c_uint64(0)
+        alloc_sz = ctypes.c_size_t(0)
+        rc_range = cuda_drv.cuMemGetAddressRange_v2(
+            ctypes.byref(base), ctypes.byref(alloc_sz), ctypes.c_uint64(data_ptr)
+        )
+        if rc_range != 0:
+            raise RuntimeError(f"cuMemGetAddressRange_v2 failed with error {rc_range}")
+        tensor_offset = data_ptr - int(base.value)
+
+        handle_buf = ctypes.create_string_buffer(64)
+        rc_ipc = cudart.cudaIpcGetMemHandle(handle_buf, ctypes.c_void_p(data_ptr))
+        if rc_ipc != 0:
+            raise RuntimeError(f"cudaIpcGetMemHandle failed with CUDA error {rc_ipc}")
+
+        handle_with_offset = handle_buf.raw + struct.pack("<Q", tensor_offset)
+        self._rpc(
+            {
+                "op": "register_pool",
+                "pool_id": int(pool_id),
+                "kind": "cuda_ipc",
+                "byte_len": int(cuda_tensor.nbytes),
+                "ipc_handle": list(handle_with_offset),
+                "slot_bytes": int(slot_bytes),
+            }
+        )
+
     def unregister_pool(self, pool_id: int) -> None:
         self._rpc({"op": "unregister_pool", "pool_id": int(pool_id)})
 
