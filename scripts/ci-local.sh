@@ -124,7 +124,8 @@ step_python() {
   (
     cd "$tmp_venv"
     "$tmp_venv/bin/shardiokv-calibrate" --help >/dev/null
-    "$tmp_venv/bin/python" -c "import shardiokv_vllm.client, shardiokv_vllm.hisparse_adapter, shardiokv_sglang.hicache, shardiokv_calibrate; print('python wheel OK')"
+    "$tmp_venv/bin/python" -c "import shardiokv_vllm.client, shardiokv_vllm.hisparse_adapter, shardiokv_sglang.hicache, shardiokv_trtllm, shardiokv_llamacpp, shardiokv_tensorfold, shardiokv_mlx, shardiokv_calibrate; print('python wheel OK')"
+    SHARDIOKV_DAEMON_BIN="$CARGO_TARGET_DIR/release/shardiokv-daemon" "$tmp_venv/bin/python" -m unittest discover -s "$root/python/tests" -p 'test_multi_engine_*.py' -v
   )
 }
 step_shellcheck() {
