@@ -63,7 +63,7 @@ Install into your engine's Python virtual environment (`vllm`, `sglang`, `tensor
 
 ```bash
 # From a GitHub release wheel (recommended until published on PyPI)
-pip install --no-deps https://github.com/shardiolabs/shardiokv/releases/latest/download/shardiokv-0.2.1-py3-none-any.whl
+pip install --no-deps https://github.com/shardiolabs/shardiokv/releases/latest/download/shardiokv-0.3.0-py3-none-any.whl
 
 # Or once published to PyPI:
 pip install shardiokv
@@ -101,7 +101,7 @@ Mount a shared `0700` runtime directory so host or sidecar engine containers can
 docker run --rm \
   -v /run/shardiokv:/run/shardiokv \
   -v /var/lib/shardiokv:/var/lib/shardiokv \
-  ghcr.io/shardiolabs/shardiokv:v0.2.1 \
+  ghcr.io/shardiolabs/shardiokv:v0.3.0 \
   serve \
   --socket /run/shardiokv/shardiokv.sock \
   --token-file /var/lib/shardiokv/launch.token \

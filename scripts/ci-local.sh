@@ -113,6 +113,9 @@ step_capi() {
   limited cargo build --release --locked -p shardiokv-daemon -p shardiokv-capi
   "$CARGO_TARGET_DIR/release/shardiokv" --version
   "$CARGO_TARGET_DIR/release/shardiokv" --help >/dev/null
+  "$CARGO_TARGET_DIR/release/shardiokv" run --help >/dev/null
+  "$CARGO_TARGET_DIR/release/shardiokv" proxy --help >/dev/null
+  "$CARGO_TARGET_DIR/release/shardiokv" doctor --help >/dev/null
   "$CARGO_TARGET_DIR/release/shardiokv" serve --help >/dev/null
   "$CARGO_TARGET_DIR/release/shardiokv" status --help >/dev/null
   "$CARGO_TARGET_DIR/release/shardiokv" purge --help >/dev/null
@@ -131,6 +134,7 @@ step_python() {
     SHARDIOKV_PYTHON="$tmp_venv/bin/python" "$CARGO_TARGET_DIR/release/shardiokv" calibrate --help >/dev/null
     "$tmp_venv/bin/python" -c "import shardiokv_vllm.client, shardiokv_vllm.hisparse_adapter, shardiokv_sglang.hicache, shardiokv_trtllm, shardiokv_llamacpp, shardiokv_tensorfold, shardiokv_mlx, shardiokv_calibrate; print('python wheel OK')"
     SHARDIOKV_DAEMON_BIN="$CARGO_TARGET_DIR/release/shardiokv" "$tmp_venv/bin/python" -m unittest discover -s "$root/python/tests" -p 'test_multi_engine_*.py' -v
+    SHARDIOKV_DAEMON_BIN="$CARGO_TARGET_DIR/release/shardiokv" "$tmp_venv/bin/python" -m unittest discover -s "$root/python/tests" -p 'test_run_proxy_doctor_*.py' -v
   )
 }
 step_shellcheck() {

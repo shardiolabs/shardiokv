@@ -2,6 +2,20 @@
 
 All notable changes to `shardiokv` are documented in this file.
 
+## [0.3.0] - 2026-12-27
+
+### Added
+- **`shardiokv run [OPTIONS] -- <engine command...>`**: zero-boilerplate engine launcher that starts a managed in-process daemon (or `--attach`es to an existing one), auto-detects `vllm`, `sglang`, `llama-server`, `tensorfold-native`, or generic commands, runs a fail-fast Python connector import preflight, auto-injects the engine's KV-cache flags, exports `SHARDIOKV_*` environment variables, supports `--dry-run`, and tears down both engine and daemon cleanly on `SIGTERM`/`SIGINT` with zero orphans.
+- **`shardiokv proxy [OPTIONS]`**: lightweight zero-dependency HTTP/1.1 streaming reverse proxy in front of any OpenAI-compatible engine:
+  - `--salt-from-bearer`: derives a non-reversible 32-hex BLAKE3 `cache_salt` from `Authorization: Bearer <token>` (or respects explicit `X-Shardio-Cache-Salt`) and injects it into `/v1/chat/completions` and `/v1/completions` without ever leaking raw API keys.
+  - `--engine llamacpp --slot-save-path <dir>`: transparent automatic `llama-server` KV slot persistence into `shardiokv` over UDS + `memfd` so long prefixes survive slot eviction and full cold `llama-server` restarts with zero client-side `/slots/{id}` calls.
+- **`shardiokv doctor [--json]`**: verifies daemon connectivity, runtime `dlopen` availability of `libcuda.so.1` / `libcudart.so` / `libcublas.so`, detected engine binaries on `PATH`, and installed `shardiokv_*` Python packages.
+- **`from_env()` constructors** on `ShardioTrtLlmConfig`, `ShardioLlamaCppBridge`, `ShardioTensorFoldBridge`, and `ShardioMlxCache` reading `SHARDIOKV_*` environment variables exported by `shardiokv run`.
+
+### Live GPU Verification (`RTX 4090 Laptop`)
+- **`shardiokv run` + `vLLM 0.36.0` (`Qwen3-0.6B`, `TurboQuant35`) + `shardiokv proxy --salt-from-bearer`**: zero `--kv-transfer-config` typed by hand, `205.52 MB → 70.65 MB` (`2.91×`), `196` lookup hits, exact passkey recall, clean `SIGTERM` exit (`rc=0`, `0` orphans, ephemeral socket removed).
+- **`shardiokv proxy --engine llamacpp --salt-from-bearer` + unmodified `llama-server v1.2.0` (`Qwen3-0.6B-Q8_0.gguf`)**: cold turn (`MISS`, `prompt_ms = 77.9 ms`) → full cold `llama-server` kill & restart → warm turn transparently restored **`1,937` tokens** (`X-Shardio-Cache-Status: HIT`, `prompt_ms = 26.6 ms`, **2.93× faster prompt eval**, exact passkey recall) and enforced cross-tenant Bearer isolation (`tenant-beta` → `MISS`, `cache_n = 0`).
+
 ## [0.2.1] - 2026-12-26
 
 ### Changed

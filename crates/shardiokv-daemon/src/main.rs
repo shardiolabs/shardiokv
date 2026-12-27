@@ -1,7 +1,12 @@
-//! Unified `shardiokv` CLI: `serve`, `status`, `purge`, `calibrate`, and `version`.
+//! Unified `shardiokv` CLI: `run`, `proxy`, `serve`, `status`, `purge`, `doctor`,
+//! `calibrate`, and `version`.
 //!
 //! Invoking `shardiokv` directly with daemon flags (e.g. `--socket ...`) or via
 //! the `shardiokv-daemon` compatibility wrapper automatically dispatches to `serve`.
+
+mod cli_doctor;
+mod cli_proxy;
+mod cli_run;
 
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -18,13 +23,13 @@ use serde_json::{Value, json};
 use shardiokv_core::{CodecId, PROTOCOL_VERSION, RetentionMode};
 use shardiokv_daemon::{DaemonConfig, ShardioKvServer};
 
-static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+pub(crate) static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
     SHUTDOWN.store(true, Ordering::Release);
 }
 
-fn install_signal_handlers() {
+pub(crate) fn install_signal_handlers() {
     #[cfg(unix)]
     unsafe {
         let handler = handle_shutdown_signal as *const () as libc::sighandler_t;
@@ -40,9 +45,12 @@ fn top_usage() -> &'static str {
      Usage: shardiokv <COMMAND> [OPTIONS]\n\
      \n\
      Commands:\n\
+       run          Launch an engine with a managed daemon and auto-injected KV flags\n\
+       proxy        Streaming reverse proxy with Bearer cache_salt & transparent llama.cpp slots\n\
        serve        Start the KV-cache daemon over a local Unix domain socket\n\
        status       Query live memory, compression, and hit metrics from a running daemon\n\
        purge        Synchronously evict cached KV chunks (--all, --salt, or --model-digest)\n\
+       doctor       Check daemon health, CUDA runtime (dlopen), engines, and Python connectors\n\
        calibrate    Run KVTC per-layer calibration (delegates to shardiokv_calibrate)\n\
        version      Print version and exit\n\
        help         Print help message\n\
@@ -93,7 +101,7 @@ fn purge_usage() -> &'static str {
        -h, --help                    Print this help message and exit"
 }
 
-fn default_socket_path() -> Option<PathBuf> {
+pub(crate) fn default_socket_path() -> Option<PathBuf> {
     if let Ok(rt) = env::var("XDG_RUNTIME_DIR")
         && !rt.is_empty()
     {
@@ -110,7 +118,7 @@ fn default_socket_path() -> Option<PathBuf> {
     None
 }
 
-fn default_token_path() -> Option<PathBuf> {
+pub(crate) fn default_token_path() -> Option<PathBuf> {
     if let Ok(state) = env::var("XDG_STATE_HOME")
         && !state.is_empty()
     {
@@ -122,7 +130,7 @@ fn default_token_path() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".local/state/shardiokv/launch.token"))
 }
 
-fn ensure_owner_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn ensure_owner_dir(dir: &Path) -> Result<(), String> {
     if !dir.exists() {
         fs::DirBuilder::new()
             .recursive(true)
@@ -133,7 +141,7 @@ fn ensure_owner_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn generate_default_token(path: &Path) -> Result<String, String> {
+pub(crate) fn generate_default_token(path: &Path) -> Result<String, String> {
     if let Some(parent) = path.parent() {
         ensure_owner_dir(parent)?;
     }
@@ -161,7 +169,7 @@ fn generate_default_token(path: &Path) -> Result<String, String> {
     Ok(hex)
 }
 
-fn rpc_roundtrip(stream: &mut UnixStream, req: &Value) -> Result<Value, String> {
+pub(crate) fn rpc_roundtrip(stream: &mut UnixStream, req: &Value) -> Result<Value, String> {
     let payload = serde_json::to_vec(req).map_err(|e| format!("serialize request: {e}"))?;
     let len = u32::try_from(payload.len()).map_err(|_| "request exceeds u32 frame".to_string())?;
     stream
@@ -198,7 +206,7 @@ fn rpc_roundtrip(stream: &mut UnixStream, req: &Value) -> Result<Value, String> 
     Ok(resp)
 }
 
-fn connect_authenticated(
+pub(crate) fn connect_authenticated(
     socket_path: &Path,
     token_file: &Path,
 ) -> Result<(UnixStream, Value), String> {
@@ -706,9 +714,12 @@ fn main() {
         "-h" | "--help" | "help" => {
             println!("{}", top_usage());
         }
+        "run" => cli_run::run_wrapper(&args[1..]),
+        "proxy" => cli_proxy::run_proxy(&args[1..]),
         "serve" => run_serve(&args[1..]),
         "status" => run_status(&args[1..]),
         "purge" => run_purge(&args[1..]),
+        "doctor" => cli_doctor::run_doctor(&args[1..]),
         "calibrate" => run_calibrate(&args[1..]),
         // Backwards compatibility: flags like `--socket ...` dispatch to `serve`.
         flag if flag.starts_with('-') => run_serve(&args),

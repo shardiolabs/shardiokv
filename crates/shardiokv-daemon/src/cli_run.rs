@@ -1,0 +1,879 @@
+//! `shardiokv run [OPTIONS] -- <engine command...>` — zero-boilerplate engine launcher.
+//!
+//! Starts an ephemeral in-process `ShardioKvServer` (or attaches to an existing daemon via
+//! `--attach`), auto-detects the target inference engine (`vllm`, `sglang`, `llama-server`,
+//! `tensorfold-native`, or generic/TRT-LLM/MLX), injects the exact KV-cache flags, runs a
+//! fail-fast connector import preflight, exports `SHARDIOKV_*` environment variables, and
+//! cleanly tears down both child and daemon on exit or `SIGTERM`/`SIGINT`.
+
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use shardiokv_core::{CodecId, RetentionMode};
+use shardiokv_daemon::{DaemonConfig, ShardioKvServer};
+
+use crate::{
+    SHUTDOWN, connect_authenticated, default_socket_path, default_token_path, ensure_owner_dir,
+    generate_default_token, install_signal_handlers,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EngineKind {
+    Vllm,
+    Sglang,
+    LlamaCpp,
+    TensorFold,
+    Generic,
+}
+
+impl EngineKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Vllm => "vllm",
+            Self::Sglang => "sglang",
+            Self::LlamaCpp => "llamacpp",
+            Self::TensorFold => "tensorfold",
+            Self::Generic => "generic",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "vllm" => Some(Self::Vllm),
+            "sglang" => Some(Self::Sglang),
+            "llamacpp" | "llama.cpp" | "llama-server" => Some(Self::LlamaCpp),
+            "tensorfold" | "tensorfold-native" => Some(Self::TensorFold),
+            "generic" | "trtllm" | "mlx" => Some(Self::Generic),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn codec_wire_name(codec: CodecId) -> &'static str {
+    match codec {
+        CodecId::Passthrough => "Passthrough",
+        CodecId::Fp8E4m3 => "Fp8E4m3",
+        CodecId::TurboQuant35 => "TurboQuant35",
+        CodecId::TurboQuant25 => "TurboQuant25",
+        CodecId::KvtcPerLayer => "KvtcPerLayer",
+    }
+}
+
+pub(crate) fn codec_cli_name(codec: CodecId) -> &'static str {
+    match codec {
+        CodecId::Passthrough => "passthrough",
+        CodecId::Fp8E4m3 => "fp8",
+        CodecId::TurboQuant35 => "turboquant35",
+        CodecId::TurboQuant25 => "turboquant25",
+        CodecId::KvtcPerLayer => "kvtc",
+    }
+}
+
+pub(crate) fn run_usage() -> &'static str {
+    "Usage: shardiokv run [OPTIONS] -- <ENGINE COMMAND...>\n\
+     \n\
+     Start a managed Shardio KV daemon (or --attach to an existing one), auto-inject the\n\
+     engine's KV-cache flags, export SHARDIOKV_* env vars, and run the engine command.\n\
+     \n\
+     Examples:\n\
+       shardiokv run -- vllm serve Qwen/Qwen3-8B\n\
+       shardiokv run --codec fp8 --l1-mib 4096 -- python3 -m sglang.launch_server --model-path Qwen/Qwen3-8B\n\
+       shardiokv run --attach -- vllm serve Qwen/Qwen3-8B\n\
+       shardiokv run --dry-run -- vllm serve Qwen/Qwen3-8B\n\
+     \n\
+     Options:\n\
+       --codec <name>                passthrough | fp8 | turboquant35 | turboquant25 | kvtc (default: turboquant35)\n\
+       --l1-mib <N>                  L1 DRAM capacity in MiB (default: 1024)\n\
+       --per-salt-mib <N>            Synchronous per-salt quota cap in MiB\n\
+       --l2-dir <path>               Optional L2 NVMe spillover directory\n\
+       --l2-max-mib <N>              Optional cap on L2 NVMe directory usage in MiB\n\
+       --kvtc-calib <path>           Path to .skvcalib file (required for --codec kvtc)\n\
+       --kvtc-device <mode>          auto | cpu | cuda (default: auto)\n\
+       --head-dim <N>                Default KV head dimension (default: 128)\n\
+       --n-kv-heads <N>              Default KV head count (default: 8)\n\
+       --slot-bytes <N>              Default pool slot stride in bytes (default: 16384)\n\
+       --retention <mode>            standard | zero (default: standard)\n\
+       --chunk-blocks <N>            vLLM chunk_blocks granularity (default: 4)\n\
+       --slot-save-path <dir>        Override llama-server --slot-save-path or TensorFold --prompt-cache-disk\n\
+       --engine <kind>               auto | vllm | sglang | llamacpp | tensorfold | generic (default: auto)\n\
+       --attach                      Attach to an existing daemon instead of starting a managed one\n\
+       --socket <path>               Daemon Unix domain socket path\n\
+       --token-file <path>           0600 launch token file path\n\
+       --no-preflight                Skip Python connector import preflight check\n\
+       --dry-run                     Print resolved command and environment without launching\n\
+       -h, --help                    Print this help message and exit"
+}
+
+pub(crate) fn detect_engine(cmd: &[String]) -> EngineKind {
+    let Some(first) = cmd.first() else {
+        return EngineKind::Generic;
+    };
+    let bin = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first.as_str())
+        .to_ascii_lowercase();
+
+    if bin == "vllm" || bin.starts_with("vllm-") {
+        return EngineKind::Vllm;
+    }
+    if bin == "sglang" {
+        return EngineKind::Sglang;
+    }
+    if bin == "llama-server" || bin == "llama-cli" {
+        return EngineKind::LlamaCpp;
+    }
+    if bin == "tensorfold-native" || bin == "tensorfold" {
+        return EngineKind::TensorFold;
+    }
+
+    // Check `python -m <module>` invocations.
+    if bin == "python" || bin == "python3" || bin.starts_with("python3.") {
+        for idx in 1..cmd.len().saturating_sub(1) {
+            if cmd[idx] == "-m" {
+                let m = cmd[idx + 1].to_ascii_lowercase();
+                if m.starts_with("vllm") {
+                    return EngineKind::Vllm;
+                }
+                if m.starts_with("sglang") {
+                    return EngineKind::Sglang;
+                }
+            }
+        }
+    }
+
+    EngineKind::Generic
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter()
+        .any(|a| a == flag || a.starts_with(&format!("{flag}=")))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct InjectionPlan {
+    pub(crate) engine: EngineKind,
+    pub(crate) argv: Vec<String>,
+    pub(crate) extra_env: Vec<(String, String)>,
+    pub(crate) notes: Vec<String>,
+}
+
+pub(crate) fn build_injection_plan(
+    engine: EngineKind,
+    cmd: &[String],
+    socket_path: &Path,
+    token_file: &Path,
+    codec: CodecId,
+    chunk_blocks: usize,
+    slot_dir: Option<&Path>,
+) -> InjectionPlan {
+    let mut argv = cmd.to_vec();
+    let mut extra_env: Vec<(String, String)> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let wire_codec = codec_wire_name(codec);
+
+    match engine {
+        EngineKind::Vllm => {
+            if has_flag(&argv, "--kv-transfer-config") {
+                notes.push("keeping existing --kv-transfer-config from command line".to_owned());
+            } else {
+                let cfg = json!({
+                    "kv_connector": "ShardioKVConnector",
+                    "kv_connector_module_path": "shardiokv_vllm.connector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {
+                        "socket_path": socket_path.display().to_string(),
+                        "token_file": token_file.display().to_string(),
+                        "codec": wire_codec,
+                        "chunk_blocks": chunk_blocks,
+                    }
+                });
+                argv.push("--kv-transfer-config".to_owned());
+                argv.push(cfg.to_string());
+            }
+        }
+        EngineKind::Sglang => {
+            if !has_flag(&argv, "--enable-hierarchical-cache") {
+                argv.push("--enable-hierarchical-cache".to_owned());
+            }
+            if !has_flag(&argv, "--hicache-storage-backend") {
+                argv.push("--hicache-storage-backend".to_owned());
+                argv.push("dynamic".to_owned());
+            }
+            if has_flag(&argv, "--hicache-storage-backend-extra-config") {
+                notes.push(
+                    "keeping existing --hicache-storage-backend-extra-config from command line"
+                        .to_owned(),
+                );
+            } else {
+                let cfg = json!({
+                    "backend_name": "shardiokv",
+                    "module_path": "shardiokv_sglang.hicache",
+                    "class_name": "ShardioHiCacheStorage",
+                    "socket_path": socket_path.display().to_string(),
+                    "token_file": token_file.display().to_string(),
+                    "codec": wire_codec,
+                });
+                argv.push("--hicache-storage-backend-extra-config".to_owned());
+                argv.push(cfg.to_string());
+            }
+        }
+        EngineKind::LlamaCpp => {
+            if !has_flag(&argv, "--slots") {
+                argv.push("--slots".to_owned());
+            }
+            if !has_flag(&argv, "--slot-save-path")
+                && let Some(dir) = slot_dir
+            {
+                argv.push("--slot-save-path".to_owned());
+                argv.push(dir.display().to_string());
+                extra_env.push((
+                    "SHARDIOKV_LLAMACPP_SLOT_DIR".to_owned(),
+                    dir.display().to_string(),
+                ));
+            }
+        }
+        EngineKind::TensorFold => {
+            if !has_flag(&argv, "--prompt-cache-disk")
+                && let Some(dir) = slot_dir
+            {
+                argv.push("--prompt-cache-disk".to_owned());
+                argv.push(dir.display().to_string());
+                extra_env.push((
+                    "SHARDIOKV_TENSORFOLD_CACHE_DIR".to_owned(),
+                    dir.display().to_string(),
+                ));
+            }
+            if !has_flag(&argv, "--cache-salt-per-key") {
+                argv.push("--cache-salt-per-key".to_owned());
+            }
+        }
+        EngineKind::Generic => {
+            notes.push(
+                "generic command: exporting SHARDIOKV_* env vars without mutating flags".to_owned(),
+            );
+        }
+    }
+
+    InjectionPlan {
+        engine,
+        argv,
+        extra_env,
+        notes,
+    }
+}
+
+/// Resolve the Python interpreter that will execute a Python engine command (`vllm` / `sglang`).
+fn resolve_engine_python(cmd0: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(cmd0);
+    let bin_name = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(cmd0)
+        .to_ascii_lowercase();
+    if bin_name == "python" || bin_name == "python3" || bin_name.starts_with("python3.") {
+        return Some(p);
+    }
+
+    // Locate the actual executable path (either direct or via PATH).
+    let resolved = if p.is_file() {
+        Some(p)
+    } else {
+        env::var_os("PATH").and_then(|path_var| {
+            env::split_paths(&path_var)
+                .map(|d| d.join(cmd0))
+                .find(|c| c.is_file())
+        })
+    }?;
+
+    // Check shebang line `#!<python>` of wrapper scripts like `<venv>/bin/vllm`.
+    if let Ok(file) = fs::File::open(&resolved) {
+        let mut line = String::new();
+        let mut reader = BufReader::new(file);
+        if reader.read_line(&mut line).is_ok()
+            && let Some(shebang) = line.strip_prefix("#!")
+        {
+            let trimmed = shebang.trim();
+            if let Some(first_tok) = trimmed.split_whitespace().next() {
+                if first_tok.ends_with("/env") {
+                    if let Some(second) = trimmed.split_whitespace().nth(1) {
+                        return Some(PathBuf::from(second));
+                    }
+                } else if Path::new(first_tok).is_file() {
+                    return Some(PathBuf::from(first_tok));
+                }
+            }
+        }
+    }
+
+    // Fallback: sibling `python3` in the same bin directory.
+    if let Some(parent) = resolved.parent() {
+        for cand in ["python3", "python"] {
+            let py = parent.join(cand);
+            if py.is_file() {
+                return Some(py);
+            }
+        }
+    }
+
+    None
+}
+
+fn run_python_preflight(engine: EngineKind, cmd0: &str) -> Result<(), String> {
+    let module = match engine {
+        EngineKind::Vllm => "shardiokv_vllm.connector",
+        EngineKind::Sglang => "shardiokv_sglang.hicache",
+        _ => return Ok(()),
+    };
+    let Some(python) = resolve_engine_python(cmd0) else {
+        return Ok(());
+    };
+    let out = Command::new(&python)
+        .args(["-c", &format!("import {module}")])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to run preflight with {}: {e}", python.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(format!(
+            "Python preflight failed: `{}` cannot import `{module}`.\n\
+             Install the Shardio KV Python connectors into that environment:\n\
+             \n  {} -m pip install shardiokv\n\
+             \n(Pass --no-preflight to skip this check. Details: {stderr})",
+            python.display(),
+            python.display(),
+        ));
+    }
+    Ok(())
+}
+
+fn ephemeral_run_dir() -> PathBuf {
+    let pid = std::process::id();
+    if let Ok(rt) = env::var("XDG_RUNTIME_DIR")
+        && !rt.is_empty()
+    {
+        let cand = PathBuf::from(&rt).join(format!("skv-{pid}"));
+        // Keep sun_path well under Linux's 108-byte limit.
+        if cand.join("s.sock").to_string_lossy().len() < 96 {
+            return cand;
+        }
+    }
+    #[cfg(unix)]
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+    PathBuf::from(format!("/tmp/skv-{uid}-{pid}"))
+}
+
+pub(crate) fn run_wrapper(args: &[String]) {
+    let mut codec = CodecId::TurboQuant35;
+    let mut l1_mib: u64 = 1024;
+    let mut per_salt_mib: Option<u64> = None;
+    let mut l2_dir: Option<PathBuf> = None;
+    let mut l2_max_mib: Option<u64> = None;
+    let mut kvtc_calib_path: Option<PathBuf> = None;
+    let mut kvtc_use_gpu = true;
+    let mut head_dim: usize = 128;
+    let mut n_kv_heads: usize = 8;
+    let mut slot_bytes: usize = 16 * 1024;
+    let mut retention = RetentionMode::Standard;
+    let mut chunk_blocks: usize = 4;
+    let mut slot_save_path: Option<PathBuf> = None;
+    let mut engine_override: Option<EngineKind> = None;
+    let mut attach = false;
+    let mut socket_override: Option<PathBuf> = None;
+    let mut token_override: Option<PathBuf> = None;
+    let mut no_preflight = false;
+    let mut dry_run = false;
+
+    let mut cmd_start: Option<usize> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                cmd_start = Some(i + 1);
+                break;
+            }
+            "--codec" => {
+                i += 1;
+                codec = match args.get(i).map(String::as_str) {
+                    Some("passthrough") => CodecId::Passthrough,
+                    Some("fp8" | "fp8_e4m3" | "fp8e4m3") => CodecId::Fp8E4m3,
+                    Some("turboquant35") => CodecId::TurboQuant35,
+                    Some("turboquant25") => CodecId::TurboQuant25,
+                    Some("kvtc") => CodecId::KvtcPerLayer,
+                    other => {
+                        eprintln!("unsupported --codec: {other:?}");
+                        std::process::exit(2);
+                    }
+                };
+            }
+            "--l1-mib" => {
+                i += 1;
+                l1_mib = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1024);
+            }
+            "--per-salt-mib" => {
+                i += 1;
+                per_salt_mib = args.get(i).and_then(|s| s.parse().ok());
+            }
+            "--l2-dir" => {
+                i += 1;
+                l2_dir = args.get(i).map(PathBuf::from);
+            }
+            "--l2-max-mib" => {
+                i += 1;
+                l2_max_mib = args.get(i).and_then(|s| s.parse().ok());
+            }
+            "--kvtc-calib" => {
+                i += 1;
+                kvtc_calib_path = args.get(i).map(PathBuf::from);
+            }
+            "--kvtc-device" => {
+                i += 1;
+                kvtc_use_gpu = match args.get(i).map(String::as_str) {
+                    Some("cpu") => false,
+                    Some("auto" | "cuda") => true,
+                    other => {
+                        eprintln!("unsupported --kvtc-device: {other:?}");
+                        std::process::exit(2);
+                    }
+                };
+            }
+            "--head-dim" => {
+                i += 1;
+                head_dim = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(128);
+            }
+            "--n-kv-heads" => {
+                i += 1;
+                n_kv_heads = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(8);
+            }
+            "--slot-bytes" => {
+                i += 1;
+                slot_bytes = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(16384);
+            }
+            "--retention" => {
+                i += 1;
+                retention = match args.get(i).map(String::as_str) {
+                    Some("standard") => RetentionMode::Standard,
+                    Some("zero") => RetentionMode::Zero,
+                    other => {
+                        eprintln!("unsupported --retention: {other:?}");
+                        std::process::exit(2);
+                    }
+                };
+            }
+            "--chunk-blocks" => {
+                i += 1;
+                chunk_blocks = args
+                    .get(i)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(4);
+            }
+            "--slot-save-path" => {
+                i += 1;
+                slot_save_path = args.get(i).map(PathBuf::from);
+            }
+            "--engine" => {
+                i += 1;
+                match args.get(i).map(String::as_str) {
+                    Some("auto") => engine_override = None,
+                    Some(other) => {
+                        let Some(parsed) = EngineKind::parse(other) else {
+                            eprintln!("unsupported --engine: {other:?}");
+                            std::process::exit(2);
+                        };
+                        engine_override = Some(parsed);
+                    }
+                    None => {
+                        eprintln!("--engine requires a value");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--attach" => attach = true,
+            "--socket" => {
+                i += 1;
+                socket_override = args.get(i).map(PathBuf::from);
+            }
+            "--token-file" => {
+                i += 1;
+                token_override = args.get(i).map(PathBuf::from);
+            }
+            "--no-preflight" => no_preflight = true,
+            "--dry-run" => dry_run = true,
+            "-h" | "--help" => {
+                println!("{}", run_usage());
+                return;
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("unknown option: {flag}\n\n{}", run_usage());
+                std::process::exit(2);
+            }
+            _ => {
+                cmd_start = Some(i);
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(start) = cmd_start else {
+        eprintln!("missing engine command\n\n{}", run_usage());
+        std::process::exit(2);
+    };
+    let child_cmd = &args[start..];
+    if child_cmd.is_empty() {
+        eprintln!("missing engine command after `--`\n\n{}", run_usage());
+        std::process::exit(2);
+    }
+
+    let engine = engine_override.unwrap_or_else(|| detect_engine(child_cmd));
+
+    // Resolve paths.
+    let mut created_ephemeral_dir: Option<PathBuf> = None;
+    let (socket_path, token_file, slot_dir) = if attach {
+        let sock = socket_override
+            .or_else(|| env::var("SHARDIOKV_SOCKET").ok().map(PathBuf::from))
+            .or_else(default_socket_path)
+            .unwrap_or_else(|| {
+                eprintln!("--socket is required with --attach");
+                std::process::exit(2);
+            });
+        let tok = token_override
+            .or_else(|| env::var("SHARDIOKV_TOKEN_FILE").ok().map(PathBuf::from))
+            .or_else(default_token_path)
+            .unwrap_or_else(|| {
+                eprintln!("--token-file is required with --attach");
+                std::process::exit(2);
+            });
+        let slots = slot_save_path.or_else(|| {
+            if matches!(engine, EngineKind::LlamaCpp | EngineKind::TensorFold) {
+                Some(ephemeral_run_dir().join("slots"))
+            } else {
+                None
+            }
+        });
+        (sock, tok, slots)
+    } else {
+        let run_dir = ephemeral_run_dir();
+        let sock = socket_override.unwrap_or_else(|| run_dir.join("s.sock"));
+        let tok = token_override.unwrap_or_else(|| run_dir.join("launch.token"));
+        let slots = slot_save_path.or_else(|| {
+            if matches!(engine, EngineKind::LlamaCpp | EngineKind::TensorFold) {
+                Some(run_dir.join("slots"))
+            } else {
+                None
+            }
+        });
+        created_ephemeral_dir = Some(run_dir);
+        (sock, tok, slots)
+    };
+
+    let plan = build_injection_plan(
+        engine,
+        child_cmd,
+        &socket_path,
+        &token_file,
+        codec,
+        chunk_blocks,
+        slot_dir.as_deref(),
+    );
+
+    if dry_run {
+        let out = json!({
+            "mode": if attach { "attach" } else { "managed" },
+            "engine": plan.engine.as_str(),
+            "codec": codec_wire_name(codec),
+            "socket_path": socket_path.display().to_string(),
+            "token_file": token_file.display().to_string(),
+            "env": {
+                "SHARDIOKV_SOCKET": socket_path.display().to_string(),
+                "SHARDIOKV_TOKEN_FILE": token_file.display().to_string(),
+                "SHARDIOKV_CODEC": codec_cli_name(codec),
+                "SHARDIOKV_WIRE_CODEC": codec_wire_name(codec),
+                "SHARDIOKV_L1_MIB": l1_mib.to_string(),
+                "SHARDIOKV_ENGINE": plan.engine.as_str(),
+            },
+            "extra_env": plan.extra_env,
+            "argv": plan.argv,
+            "notes": plan.notes,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return;
+    }
+
+    if !no_preflight && let Err(e) = run_python_preflight(engine, &child_cmd[0]) {
+        eprintln!("shardiokv run: {e}");
+        std::process::exit(1);
+    }
+
+    // Create directories and either verify attached daemon or start managed in-process daemon.
+    if let Some(ref dir) = slot_dir
+        && let Err(e) = ensure_owner_dir(dir)
+    {
+        eprintln!("shardiokv run: {e}");
+        std::process::exit(1);
+    }
+
+    let mut managed_server: Option<ShardioKvServer> = if attach {
+        if let Err(e) = connect_authenticated(&socket_path, &token_file) {
+            eprintln!("shardiokv run --attach: cannot connect to daemon: {e}");
+            std::process::exit(1);
+        }
+        None
+    } else {
+        if let Some(ref dir) = created_ephemeral_dir
+            && let Err(e) = ensure_owner_dir(dir)
+        {
+            eprintln!("shardiokv run: {e}");
+            std::process::exit(1);
+        }
+        if let Some(parent) = socket_path.parent()
+            && let Err(e) = ensure_owner_dir(parent)
+        {
+            eprintln!("shardiokv run: {e}");
+            std::process::exit(1);
+        }
+        let launch_token_hex = if token_file.exists() {
+            fs::read_to_string(&token_file)
+                .unwrap_or_else(|e| {
+                    eprintln!("failed to read {}: {e}", token_file.display());
+                    std::process::exit(1);
+                })
+                .trim()
+                .to_owned()
+        } else {
+            generate_default_token(&token_file).unwrap_or_else(|e| {
+                eprintln!("shardiokv run: {e}");
+                std::process::exit(1);
+            })
+        };
+
+        let cfg = DaemonConfig {
+            socket_path: socket_path.clone(),
+            launch_token_hex,
+            l1_capacity_bytes: l1_mib * 1024 * 1024,
+            per_salt_quota_bytes: per_salt_mib.map(|m| m * 1024 * 1024),
+            l2_dir,
+            l2_max_bytes: l2_max_mib.map(|m| m * 1024 * 1024),
+            retention,
+            codec,
+            head_dim,
+            n_kv_heads,
+            slot_bytes,
+            kvtc_calib_path,
+            kvtc_use_gpu,
+        };
+        let srv = ShardioKvServer::start(cfg).unwrap_or_else(|e| {
+            eprintln!("shardiokv run: failed to start managed daemon: {e}");
+            std::process::exit(1);
+        });
+        Some(srv)
+    };
+
+    for note in &plan.notes {
+        eprintln!("shardiokv run: note: {note}");
+    }
+    eprintln!(
+        "shardiokv run: engine={} codec={} socket={} ({})",
+        plan.engine.as_str(),
+        codec_wire_name(codec),
+        socket_path.display(),
+        if attach { "attached" } else { "managed daemon" }
+    );
+
+    install_signal_handlers();
+
+    let mut cmd = Command::new(&plan.argv[0]);
+    cmd.args(&plan.argv[1..])
+        .env("SHARDIOKV_SOCKET", &socket_path)
+        .env("SHARDIOKV_TOKEN_FILE", &token_file)
+        .env("SHARDIOKV_CODEC", codec_cli_name(codec))
+        .env("SHARDIOKV_WIRE_CODEC", codec_wire_name(codec))
+        .env("SHARDIOKV_L1_MIB", l1_mib.to_string())
+        .env("SHARDIOKV_ENGINE", plan.engine.as_str());
+    for (k, v) in &plan.extra_env {
+        cmd.env(k, v);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("shardiokv run: failed to spawn `{}`: {e}", plan.argv[0]);
+            if let Some(mut srv) = managed_server.take() {
+                srv.stop();
+            }
+            if let Some(ref dir) = created_ephemeral_dir {
+                let _ = fs::remove_dir_all(dir);
+            }
+            std::process::exit(127);
+        }
+    };
+
+    let mut forwarded_term = false;
+    let mut term_sent_at: Option<Instant> = None;
+
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    break status
+                        .code()
+                        .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1));
+                }
+                #[cfg(not(unix))]
+                {
+                    break status.code().unwrap_or(1);
+                }
+            }
+            Ok(None) => {
+                if SHUTDOWN.load(Ordering::Acquire) {
+                    let pid = child.id() as libc::pid_t;
+                    if !forwarded_term && pid > 1 {
+                        eprintln!("shardiokv run: forwarding SIGTERM to child pid {pid}");
+                        // SAFETY: pid belongs to our spawned child and is > 1.
+                        unsafe {
+                            libc::kill(pid, libc::SIGTERM);
+                        }
+                        forwarded_term = true;
+                        term_sent_at = Some(Instant::now());
+                    } else if let Some(since) = term_sent_at
+                        && since.elapsed() > Duration::from_secs(10)
+                        && pid > 1
+                    {
+                        eprintln!(
+                            "shardiokv run: child pid {pid} did not exit after 10s, sending SIGKILL"
+                        );
+                        unsafe {
+                            libc::kill(pid, libc::SIGKILL);
+                        }
+                        let _ = child.wait();
+                        break 137;
+                    }
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                eprintln!("shardiokv run: wait error: {e}");
+                break 1;
+            }
+        }
+    };
+
+    if let Some(mut srv) = managed_server.take() {
+        srv.stop();
+    }
+    if let Some(ref dir) = created_ephemeral_dir {
+        let _ = fs::remove_dir_all(dir);
+    }
+    std::process::exit(exit_code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_engines_accurately() {
+        assert_eq!(
+            detect_engine(&["vllm".into(), "serve".into(), "Qwen/Qwen3-8B".into()]),
+            EngineKind::Vllm
+        );
+        assert_eq!(
+            detect_engine(&[
+                "/opt/venv/bin/python3".into(),
+                "-m".into(),
+                "sglang.launch_server".into()
+            ]),
+            EngineKind::Sglang
+        );
+        assert_eq!(
+            detect_engine(&[
+                "/usr/local/bin/llama-server".into(),
+                "-m".into(),
+                "m.gguf".into()
+            ]),
+            EngineKind::LlamaCpp
+        );
+        assert_eq!(
+            detect_engine(&["tensorfold-native".into(), "--model".into(), "x".into()]),
+            EngineKind::TensorFold
+        );
+        assert_eq!(
+            detect_engine(&["trtllm-serve".into(), "serve".into()]),
+            EngineKind::Generic
+        );
+    }
+
+    #[test]
+    fn injects_vllm_and_sglang_flags_without_duplicating() {
+        let sock = Path::new("/tmp/skv/s.sock");
+        let tok = Path::new("/tmp/skv/launch.token");
+        let plan = build_injection_plan(
+            EngineKind::Vllm,
+            &["vllm".into(), "serve".into(), "Qwen/Qwen3-0.6B".into()],
+            sock,
+            tok,
+            CodecId::TurboQuant35,
+            4,
+            None,
+        );
+        assert!(plan.argv.iter().any(|a| a == "--kv-transfer-config"));
+        let cfg_str = plan.argv.last().unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(cfg_str).unwrap();
+        assert_eq!(cfg["kv_connector"], "ShardioKVConnector");
+        assert_eq!(cfg["kv_connector_extra_config"]["codec"], "TurboQuant35");
+        assert_eq!(cfg["kv_connector_extra_config"]["chunk_blocks"], 4);
+
+        // Already present -> does not duplicate.
+        let plan2 = build_injection_plan(
+            EngineKind::Vllm,
+            &[
+                "vllm".into(),
+                "serve".into(),
+                "--kv-transfer-config".into(),
+                "{}".into(),
+            ],
+            sock,
+            tok,
+            CodecId::Fp8E4m3,
+            4,
+            None,
+        );
+        assert_eq!(
+            plan2
+                .argv
+                .iter()
+                .filter(|a| *a == "--kv-transfer-config")
+                .count(),
+            1
+        );
+
+        let sg = build_injection_plan(
+            EngineKind::Sglang,
+            &["python3".into(), "-m".into(), "sglang.launch_server".into()],
+            sock,
+            tok,
+            CodecId::Fp8E4m3,
+            4,
+            None,
+        );
+        assert!(sg.argv.iter().any(|a| a == "--enable-hierarchical-cache"));
+        assert!(sg.argv.iter().any(|a| a == "--hicache-storage-backend"));
+        assert!(
+            sg.argv
+                .iter()
+                .any(|a| a == "--hicache-storage-backend-extra-config")
+        );
+    }
+}
