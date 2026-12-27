@@ -1,0 +1,17 @@
+.git/
+target/
+target-ci/
+dist/
+build/
+bench/
+python/
+docs/
+examples/
+assets/
+*.egg-info/
+*.skvcalib
+*.safetensors
+*.pt
+*.bin
+__pycache__/
+*.pyc

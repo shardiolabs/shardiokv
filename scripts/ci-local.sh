@@ -18,6 +18,8 @@ SHELL_FILES=(
   packaging/install.sh
   scripts/verify-packaging.sh
   scripts/ci-local.sh
+  examples/vllm/start-vllm-with-shardiokv.sh
+  examples/sglang/start-sglang-with-shardiokv.sh
 )
 
 cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/shardiokv-ci"

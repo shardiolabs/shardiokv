@@ -6,10 +6,11 @@ sparse-offload daemon (`shardiokv-daemon`), lean UDS+`memfd` transport
 zero-ABI engine connectors (`shardiokv_vllm`, `shardiokv_sglang`,
 `shardiokv_calibrate`).
 
-Current phase: `0.1.0` release candidate on `main`. `0.2.0` work (`CUDA IPC`
-pools, native `Fp8E4m3` / `TurboQuant25`, live 256K–1M `HiSparseConnector`,
-in-process `llama.cpp` / `TensorFold` hooks) lives on feature branches. Only
-the owner publishes releases.
+Current phase: `0.2.0` release preparation (`CUDA IPC` pools, native `Fp8E4m3`
+and `TurboQuant25` codecs, multi-engine connectors for TensorRT-LLM / llama.cpp
+/ TensorFold / MLX, standalone systemd packaging, Docker/PyPI workflows, and
+operator guides). `0.1.0` was the first public release. Only the owner
+publishes releases.
 
 This file is the working agreement for every contributor, human or coding agent.
 

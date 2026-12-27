@@ -1,0 +1,40 @@
+# Shardio KV daemon (shardiokv-daemon), as a systemd user service.
+#
+# Install: docs/guide/install.md. Customize with a drop-in
+# (`systemctl --user edit shardiokv-daemon`), never by editing this file in place.
+# Keep the user manager running while logged out: `loginctl enable-linger`.
+
+[Unit]
+Description=Shardio KV external KV-cache daemon
+Documentation=https://github.com/shardiolabs/shardiokv/blob/main/docs/guide/install.md
+
+[Service]
+Type=simple
+Environment=SHARDIOKV_L1_MIB=4096
+Environment=SHARDIOKV_CODEC=turboquant35
+Environment=SHARDIOKV_EXTRA_ARGS=
+EnvironmentFile=-%E/shardiokv/daemon.env
+
+# Ensure a 0600 256-bit launch token exists on first start.
+ExecStartPre=/bin/sh -c 'test -s %S/shardiokv/launch.token || (umask 077 && od -An -tx1 -N32 /dev/urandom | tr -d " \n" > %S/shardiokv/launch.token)'
+ExecStart=%h/.local/bin/shardiokv-daemon --socket %t/shardiokv/shardiokv.sock --token-file %S/shardiokv/launch.token --l1-mib ${SHARDIOKV_L1_MIB} --codec ${SHARDIOKV_CODEC} --l2-dir %S/shardiokv/l2 $SHARDIOKV_EXTRA_ARGS
+
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+TimeoutStartSec=30s
+
+Restart=on-failure
+RestartSec=5s
+RestartPreventExitStatus=2
+
+LimitNOFILE=65536:524288
+UMask=0077
+RuntimeDirectory=shardiokv
+RuntimeDirectoryMode=0700
+StateDirectory=shardiokv shardiokv/l2
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

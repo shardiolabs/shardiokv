@@ -165,7 +165,7 @@ copy_tracked() {
   done < <(git ls-files -z -- "$@")
 }
 
-copy_tracked 0644 LICENSE NOTICE include/shardiokv.h
+copy_tracked 0644 LICENSE NOTICE include/shardiokv.h packaging/systemd
 
 if find "$pkg" \( -name __pycache__ -o -name '*.pyc' -o -name '*.pyo' -o -type l \) -print -quit | grep -q .; then
   echo "staged tree contains bytecode or symlinks" >&2

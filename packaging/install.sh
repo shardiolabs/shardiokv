@@ -14,8 +14,10 @@
 # Options:
 #   --version V     release to install, e.g. 0.1.0 (a leading "v" is accepted).
 #                   Default: the latest published release.
-#   --system        install under /usr/local (needs root). Default: this user
-#                   only, under ~/.local.
+#   --system        install under /usr/local and /etc/systemd/system (needs root).
+#                   Default: this user only, under ~/.local and ~/.config/systemd/user.
+#   --systemd       also install shardiokv-daemon.service and reload systemd.
+#                   The unit is not enabled or started automatically.
 #   --repo R        GitHub repository, OWNER/NAME (default: shardiolabs/shardiokv).
 #   --uninstall     remove every file this script installed under PREFIX.
 #   -h, --help      this text.
@@ -27,22 +29,24 @@
 #                               or file://), used as is; requires --version.
 #
 # Environment: PREFIX overrides the install prefix (default ~/.local, or
-# /usr/local with --system).
+# /usr/local with --system), UNIT_DIR the systemd unit directory, SYSTEMCTL the
+# systemctl binary (for tests).
 # POSIX sh; shellcheck-clean.
 set -eu
 
 repo=shardiolabs/shardiokv
 version=
 scope=user
+install_systemd=0
 action=install
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 usage() {
   if [ -r "$0" ] && head -n 2 "$0" | grep -q 'Install shardiokv'; then
-    sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'
   else
-    say "usage: install.sh [--version V] [--system] [--repo OWNER/NAME] | --uninstall [--system]"
+    say "usage: install.sh [--version V] [--system] [--systemd] [--repo OWNER/NAME] | --uninstall [--system]"
   fi
 }
 
@@ -51,6 +55,7 @@ while [ $# -gt 0 ]; do
     --version) [ $# -ge 2 ] || die "--version needs a value"; version=$2; shift 2 ;;
     --version=*) version=${1#*=}; shift ;;
     --system) scope=system; shift ;;
+    --systemd) install_systemd=1; shift ;;
     --repo) [ $# -ge 2 ] || die "--repo needs a value"; repo=$2; shift 2 ;;
     --repo=*) repo=${1#*=}; shift ;;
     --uninstall) action=uninstall; shift ;;
@@ -63,9 +68,13 @@ version=${version#v}
 
 if [ "$scope" = system ]; then
   prefix=${PREFIX:-/usr/local}
+  unit_dir=${UNIT_DIR:-/etc/systemd/system}
+  systemctl_scope=
 else
   [ -n "${HOME:-}" ] || die "HOME is not set"
   prefix=${PREFIX:-$HOME/.local}
+  unit_dir=${UNIT_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}
+  systemctl_scope=--user
 fi
 bin_dir=$prefix/bin
 lib_dir=$prefix/lib
@@ -73,18 +82,35 @@ inc_dir=$prefix/include
 share_dir=$prefix/share/shardiokv
 record=$share_dir/installed-files
 
+systemctl_bin=${SYSTEMCTL:-systemctl}
+reload_systemd() {
+  if command -v "$systemctl_bin" >/dev/null 2>&1; then
+    # shellcheck disable=SC2086  # scope flag is empty or one word
+    "$systemctl_bin" $systemctl_scope daemon-reload ||
+      say "warning: systemctl daemon-reload failed; run it yourself"
+  fi
+}
+
 if [ "$action" = uninstall ]; then
   [ -f "$record" ] || die "nothing installed by install.sh under $prefix ($record missing)"
+  had_unit=0
   while IFS= read -r path; do
     case $path in
       "$bin_dir"/shardiokv-daemon | "$bin_dir"/shardiokv-llamacpp-slot | \
       "$lib_dir"/libshardiokv_client.so | "$inc_dir"/shardiokv.h)
         rm -f "$path" && say "removed $path" ;;
+      "$unit_dir"/shardiokv-daemon.service)
+        rm -f "$path" && say "removed $path"
+        had_unit=1 ;;
       *) say "skipped unexpected entry: $path" ;;
     esac
   done <"$record"
   rm -rf "$share_dir"
   say "removed $share_dir"
+  if [ "$had_unit" = 1 ]; then
+    reload_systemd
+  fi
+  say "state directories (for example ~/.local/state/shardiokv or /var/lib/shardiokv) were kept"
   exit 0
 fi
 
@@ -277,14 +303,37 @@ install_atomic "$pkg/include/shardiokv.h" "$inc_dir/shardiokv.h" 0644
 cp "$pkg/BUILDINFO" "$share_dir/BUILDINFO"
 if [ -f "$pkg/LICENSE" ]; then cp "$pkg/LICENSE" "$share_dir/LICENSE"; fi
 if [ -f "$pkg/NOTICE" ]; then cp "$pkg/NOTICE" "$share_dir/NOTICE"; fi
+if [ -d "$pkg/packaging/systemd" ]; then
+  rm -rf "$share_dir/packaging"
+  mkdir -p "$share_dir/packaging"
+  cp -R "$pkg/packaging/systemd" "$share_dir/packaging/"
+fi
 
 {
   printf '%s\n' "$bin_dir/shardiokv-daemon"
   printf '%s\n' "$bin_dir/shardiokv-llamacpp-slot"
   printf '%s\n' "$lib_dir/libshardiokv_client.so"
   printf '%s\n' "$inc_dir/shardiokv.h"
-} | sort -u >"$record.tmp"
-mv -f "$record.tmp" "$record"
+} >"$record.tmp"
+if [ -f "$record" ]; then
+  grep -x "$unit_dir/shardiokv-daemon\\.service" "$record" >>"$record.tmp" || true
+fi
+
+if [ "$install_systemd" = 1 ]; then
+  source_unit=$share_dir/packaging/systemd/$scope/shardiokv-daemon.service
+  [ -f "$source_unit" ] || die "tarball does not ship systemd unit $source_unit"
+  mkdir -p "$unit_dir"
+  sed -e "s#^ExecStart=[^ ]*/bin/shardiokv-daemon #ExecStart=$bin_dir/shardiokv-daemon #" \
+    "$source_unit" >"$unit_dir/.shardiokv-daemon.service.new.$$"
+  chmod 0644 "$unit_dir/.shardiokv-daemon.service.new.$$"
+  mv -f "$unit_dir/.shardiokv-daemon.service.new.$$" "$unit_dir/shardiokv-daemon.service"
+  printf '%s\n' "$unit_dir/shardiokv-daemon.service" >>"$record.tmp"
+  say "installed $unit_dir/shardiokv-daemon.service (not enabled)"
+  reload_systemd
+fi
+
+sort -u "$record.tmp" >"$record"
+rm -f "$record.tmp"
 
 say "installed $bin_dir/shardiokv-daemon ($reported)"
 say "installed $lib_dir/libshardiokv_client.so and $inc_dir/shardiokv.h"
@@ -293,3 +342,4 @@ case ":${PATH:-}:" in
   *":$bin_dir:"*) ;;
   *) say "note: $bin_dir is not on PATH" ;;
 esac
+say "next: https://github.com/shardiolabs/shardiokv/blob/main/docs/guide/install.md"

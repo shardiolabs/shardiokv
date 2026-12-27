@@ -64,7 +64,7 @@ jobs:
           "$RUNNER_TEMP/skv-venv/bin/python" -c "import shardiokv_vllm.client, shardiokv_vllm.hisparse_adapter, shardiokv_sglang.hicache, shardiokv_trtllm, shardiokv_llamacpp, shardiokv_tensorfold, shardiokv_mlx, shardiokv_calibrate; print('OK')"
           SHARDIOKV_DAEMON_BIN="$GITHUB_WORKSPACE/target/release/shardiokv-daemon" "$RUNNER_TEMP/skv-venv/bin/python" -m unittest discover -s "$GITHUB_WORKSPACE/python/tests" -p 'test_multi_engine_*.py' -v
       - name: Shell checks
-        run: shellcheck packaging/release.sh packaging/install.sh scripts/verify-packaging.sh scripts/ci-local.sh
+        run: shellcheck packaging/release.sh packaging/install.sh scripts/verify-packaging.sh scripts/ci-local.sh examples/vllm/start-vllm-with-shardiokv.sh examples/sglang/start-sglang-with-shardiokv.sh
       - name: Packaging and installer verification
         run: SHARDIOKV_VERIFY_STRICT=1 scripts/verify-packaging.sh
       - name: Record scope
