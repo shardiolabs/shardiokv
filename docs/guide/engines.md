@@ -1,14 +1,16 @@
 # Engine Integrations
 
-Shardio KV runs as a single external daemon (`shardiokv`) shared across engines. Every integration uses the same authenticated UDS control plane and enforces lossless storage on recurrent/SSM/sink channels.
+Choose your engine below. For **vLLM** and **SGLang**, install the pure-Python connector wheel in your engine's Python `>= 3.10` environment and put `shardiokv run --` before your usual launch command. For **`llama.cpp`**, start `shardiokv serve` and place `shardiokv proxy --engine llamacpp` in front of `llama-server` (no Python wheel required).
 
-The fastest way to integrate any engine is **`shardiokv run`** (auto-starts a managed daemon or `--attach`es to an existing one, runs preflight, injects exact KV flags, and cleans up on exit) and **`shardiokv proxy`** (injects non-reversible BLAKE3 `cache_salt` from `Authorization: Bearer <key>` and adds transparent `llama-server` KV slot persistence across restarts).
+If you already have a running `shardiokv serve` daemon (or `systemd` unit), pass `--attach` to `shardiokv run` so cached data persists when the engine exits.
+
+> **Security note on `--salt-from-bearer`:** Deriving `cache_salt` from `Authorization: Bearer <token>` isolates cache keys between tenants, but **is not client authentication**. The proxy still accepts requests without a Bearer token, honors explicit `X-Shardio-Cache-Salt` headers, and preserves any `cache_salt` already present in the JSON body.
 
 > **Linux socket path length note:** Linux caps Unix domain socket paths (`sun_path`) at 108 bytes. `shardiokv run` and `shardiokv serve` automatically place sockets under `$XDG_RUNTIME_DIR/shardiokv/` or `/tmp/skv-$UID-$PID/`.
 
 ---
 
-## 1. vLLM (`0.35.0+`, V1 Engine) — *Live-GPU Qualified*
+## 1. vLLM (`0.35.0–0.36.0` Tested, V1 Engine) — *Live-GPU Qualified*
 
 Install `shardiokv` into your vLLM venv, then launch with a single command:
 
@@ -32,7 +34,7 @@ Key features:
 
 ---
 
-## 2. SGLang (`1.0.1+`, Dynamic HiCache L3) — *Live-GPU Qualified*
+## 2. SGLang (`1.0.1` Tested, Dynamic HiCache L3) — *Live-GPU Qualified*
 
 Launch SGLang with one command (`shardiokv run` automatically injects `--enable-hierarchical-cache`, `--hicache-storage-backend dynamic`, and `--hicache-storage-backend-extra-config`):
 
@@ -45,22 +47,31 @@ shardiokv run --codec turboquant35 --l1-mib 4096 -- \
 
 ---
 
-## 3. `llama.cpp` (`llama-server v1.2.0+`) — *Live-GPU Verified*
+## 3. `llama.cpp` (`llama-server v1.2.0` Tested) — *Live-GPU Verified (Zero Python)*
 
-Start `llama-server` with `--slots --slot-save-path <dir>` (or `shardiokv run -- llama-server -m model.gguf`), then put **`shardiokv proxy --engine llamacpp`** in front of it for completely transparent KV slot persistence across slot evictions and cold server restarts:
+Start `shardiokv serve`, start `llama-server` with `--slots --slot-save-path <dir>`, and put **`shardiokv proxy --engine llamacpp`** in front of it for transparent KV slot persistence across slot evictions and cold server restarts (no Python wheel required):
 
 ```bash
-shardiokv serve --codec passthrough --l1-mib 4096 &
-llama-server -m model.gguf -ngl 99 -c 8192 --slots --slot-save-path /tmp/llama-slots --port 8081 &
+# Terminal 1
+shardiokv serve --codec passthrough --l1-mib 4096
+
+# Terminal 2
+mkdir -p "$HOME/.local/state/shardiokv/llama-slots" && chmod 0700 "$HOME/.local/state/shardiokv/llama-slots"
+llama-server -m model.gguf -ngl 99 -c 8192 -np 1 \
+  --slots --slot-save-path "$HOME/.local/state/shardiokv/llama-slots" \
+  --host 127.0.0.1 --port 8081
+
+# Terminal 3 (pass --slots N if running llama-server -np N)
 shardiokv proxy \
   --listen 127.0.0.1:8080 \
   --upstream http://127.0.0.1:8081 \
   --engine llamacpp \
-  --slot-save-path /tmp/llama-slots \
+  --model-id my-model-v1 \
+  --slot-save-path "$HOME/.local/state/shardiokv/llama-slots" \
   --salt-from-bearer
 ```
 
-Send standard OpenAI `/v1/chat/completions` requests to `http://127.0.0.1:8080`: `shardiokv proxy` inspects `X-Shardio-Cache-Status` (`HIT` / `MISS`), restores slots automatically on restart, and isolates tenants cryptographically by Bearer token.
+Send standard OpenAI `/v1/chat/completions` requests to `http://127.0.0.1:8080`: `shardiokv proxy` sets `X-Shardio-Cache-Status` (`HIT` / `HIT-RESIDENT` / `MISS` / `BYPASS`), restores slots automatically after a cold `llama-server` restart, isolates cache keys by Bearer token, and exposes Prometheus metrics at `/shardiokv/metrics`. Use a distinct `--model-id` for each model or incompatible quantization.
 
 You can also orchestrate slots directly via:
 - **Python (`shardiokv_llamacpp.ShardioLlamaCppBridge.from_env()`):** programmatic save/restore/purge.

@@ -58,9 +58,11 @@ Reproducible receipts in [benchmarks/receipts/phase2_live_receipt.json](../../be
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|
 | **32K** | Stock Full-KV | `3,584.0 MiB` | `1.0×` | `5,327.0 MiB` | `0` | `0%` | `35.0` | `69.3 ms` | `4/4` needles, multi-hop ✓, absent ✓ |
 | **32K** | Phase 2 (sync) | `147.1 MiB` | **`24.4×`** | `2,191.0 MiB` | `1,793.0 MiB` (`1.97×`) | `97.62%` | `22.1` | `511.7 ms` | — |
-| **32K** | **Phase 2 (async stagger)** | **`147.7 MiB`** | **`24.3×`** | **`2,191.0 MiB`** (`-58.9%`) | `1,809.0 MiB` (`1.97×`) | **`97.63%`** | `20.2` | **`110.3 ms`** (`4.64×` lower) | `3/4` needles, multi-hop ✓, absent ✓ |
-| **64K** | **Phase 2 (async stagger)** | **`147.3 MiB`** | **`48.6×`** | **`2,191.0 MiB`** (flat) | `3,613.5 MiB` (`1.97×`) | **`98.82%`** | `25.1` | **`83.9 ms`** | — |
-| **128K** | **Phase 2 (async stagger)** | **`147.1 MiB`** | **`97.5×`** | **`2,191.0 MiB`** (flat) | `7,252.9 MiB` (`1.97×`) | **`99.41%`** | `21.9` | `141.7 ms` | — |
+| **32K** | **Phase 2 (async stagger)** | **`147.7 MiB`** | **`24.3×`** | **`2,191.0 MiB`** (`-58.9%`) | `1,809.0 MiB` (`1.97×`) | **`97.63%`** | `20.2` | **`110.3 ms`** (`4.64×` vs sync) | `3/4` needles, multi-hop ✓, absent ✓ |
+| **64K** | **Phase 2 (async stagger)** | **`147.3 MiB`** | **`48.6×`** | **`2,191.0 MiB`** (flat) | `3,613.5 MiB` (`1.97×`) | **`98.82%`** | `25.1` | **`83.9 ms`** | Unmeasured |
+| **128K** | **Phase 2 (async stagger)** | **`147.1 MiB`** | **`97.5×`** | **`2,191.0 MiB`** (flat) | `7,252.9 MiB` (`1.97×`) | **`99.41%`** | `21.9` | `141.7 ms` | Unmeasured |
+
+> **Important tradeoffs:** `97.5×` compares active GPU KV (`147.1 MiB`) against a theoretical `14,336 MiB` (`14.0 GiB`) full KV cache at 128K (not total VRAM). `4.64×` compares asynchronous staggered refresh (`110.3 ms`) against synchronous sparse refresh (`511.7 ms`) at 32K; standard full-KV decode at 32K still had lower p99 latency (`69.3 ms`) and faster initial prefill (`4.82 s` vs `23.76 s`). This benchmark uses the separate Hugging Face `ShardioSparseCache` adapter and is not enabled by ordinary `shardiokv run`.
 
 ---
 
