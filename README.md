@@ -15,7 +15,7 @@ curl -fsSL https://github.com/shardiolabs/shardiokv/releases/latest/download/ins
 # curl -fsSL https://github.com/shardiolabs/shardiokv/releases/latest/download/install.sh | sh -s -- --systemd
 
 # 2. Install the zero-ABI pure-Python engine connectors (vLLM, SGLang, TensorRT-LLM, llama.cpp, TensorFold, MLX)
-pip install https://github.com/shardiolabs/shardiokv/releases/latest/download/shardiokv-0.3.0-py3-none-any.whl
+pip install https://github.com/shardiolabs/shardiokv/releases/latest/download/shardiokv-0.4.0-py3-none-any.whl
 # Or from source: pip install .  (add ".[calibrate]" for shardiokv-calibrate)
 ```
 
@@ -39,7 +39,7 @@ See [docs/guide/install.md](docs/guide/install.md) for system-wide `--system --s
 
 ---
 
-## `v0.2.0` Support Matrix (Honest Qualification Status)
+## `v0.4.0` Support Matrix (Honest Qualification Status)
 
 > **CPU and synthetic unit tests are not live GPU qualification.** Every row below states explicitly what was proved live on GPU hardware vs. daemon-E2E unit-tested.
 
@@ -52,7 +52,7 @@ See [docs/guide/install.md](docs/guide/install.md) for system-wide `--system --s
 | **`TensorFold` `1.4.10`** (`shardiokv_tensorfold`) | **Preview (Daemon E2E Tested)** | Sync/hydrate bridge over `--prompt-cache-disk` (`0600` atomic restore + SHA-256 + `purge_salt`). Confirmed on `tensorfold-native 1.4.10` that CUDA `--prompt-cache-disk` targets hybrid/stateful families (Nemotron, GLM-5.3, Qwen3.5/4 hybrids, Gemma 4, Dory, Spark2.5). |
 | **NVIDIA `TensorRT-LLM`** (`shardiokv_trtllm`) | **Preview (Daemon E2E Tested)** | Implements `KvCacheConnectorScheduler` + `KvCacheConnectorWorker` (`memfd` + `CUDA IPC` + `cache_salt`). Live GPU run on a TensorRT-LLM install pending. |
 | **Apple Silicon `MLX`** (`shardiokv_mlx`) | **Preview (Daemon E2E Tested)** | Hybrid `AttentionKv` (compressed) + `RecurrentState` (lossless) prompt-cache adapter for `mlx-lm`. Live Apple Silicon run pending. |
-| **Phase 2 Sparse Offload (`Super-Box B=64` + `DC-Box B=16`)** | **Experimental Preview** | Native 64K–1M exact Top-UB benchmark (`4.78 ms` at 1M, `99.99%` pruning) + synthetic 64K RTX 4090 async NVMe prefetch (`60.7×` p99 stall reduction). Live 1M vLLM `HiSparseConnector` serving in progress. |
+| **Phase 2 Constant-VRAM Sparse Offload (`ShardioSparseCache` + `Super-Box`/`DC-Box`)** | **Live-GPU Verified (v0.4)** | Live RTX 4090 on frozen `Qwen3-0.6B` (`32K → 64K → 128K`): flat **`147 MiB` GPU KV (`97.5×` smaller than 14.3 GiB Full-KV at 128K)**, flat `2,191 MiB` peak VRAM (`-58.9%`), `99.41%` pruning, staggered async NVMe prefetch (`4.64×` lower p99 stall vs sync refresh), `3/4` needles + `multihop=True` + `absent=True` verified by [benchmarks/verify_receipts.py](benchmarks/verify_receipts.py). Live 1M vLLM `HiSparseConnector` serving in progress. |
 
 ---
 

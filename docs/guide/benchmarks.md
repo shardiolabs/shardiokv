@@ -50,7 +50,21 @@ End-to-end orchestrated deployment (`Qwen/Qwen3-0.6B`, `TurboQuant35`, `pool_mib
 
 ---
 
-## 5. `v0.2` Codecs, CUDA IPC & Phase 2 Sparse Microbenchmarks
+## 5. Live GPU — Phase 2 Constant-VRAM Sparse Offload (`v0.4.0`, RTX 4090, Frozen `Qwen3-0.6B`)
+
+Reproducible receipts in [benchmarks/receipts/phase2_live_receipt.json](../../benchmarks/receipts/phase2_live_receipt.json), verified via `python3 benchmarks/verify_receipts.py` (`ShardioSparseCache` + per-head outward-rounded `Super-Box`/`DC-Box` + packed `.sseg` `0600` NVMe `POSIX_FADV_DONTNEED` + `Fp8E4m3`):
+
+| Context | Mode | Active GPU KV | Reduction vs Full-KV | Peak GPU VRAM | Cold NVMe (`Fp8`) | `DC-Box` Prune | Decode `tok/s` | `p99 ms` | Accuracy |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **32K** | Stock Full-KV | `3,584.0 MiB` | `1.0×` | `5,327.0 MiB` | `0` | `0%` | `35.0` | `69.3 ms` | `4/4` needles, multi-hop ✓, absent ✓ |
+| **32K** | Phase 2 (sync) | `147.1 MiB` | **`24.4×`** | `2,191.0 MiB` | `1,793.0 MiB` (`1.97×`) | `97.62%` | `22.1` | `511.7 ms` | — |
+| **32K** | **Phase 2 (async stagger)** | **`147.7 MiB`** | **`24.3×`** | **`2,191.0 MiB`** (`-58.9%`) | `1,809.0 MiB` (`1.97×`) | **`97.63%`** | `20.2` | **`110.3 ms`** (`4.64×` lower) | `3/4` needles, multi-hop ✓, absent ✓ |
+| **64K** | **Phase 2 (async stagger)** | **`147.3 MiB`** | **`48.6×`** | **`2,191.0 MiB`** (flat) | `3,613.5 MiB` (`1.97×`) | **`98.82%`** | `25.1` | **`83.9 ms`** | — |
+| **128K** | **Phase 2 (async stagger)** | **`147.1 MiB`** | **`97.5×`** | **`2,191.0 MiB`** (flat) | `7,252.9 MiB` (`1.97×`) | **`99.41%`** | `21.9` | `141.7 ms` | — |
+
+---
+
+## 6. `v0.2` Codecs, CUDA IPC & Microbenchmarks
 
 - **Live RTX 4090 `CUDA IPC` + `Fp8E4m3` / `TurboQuant25` (`test_cuda_ipc_and_codecs_e2e.py`):**
   - Cross-process GPU-to-GPU IPC (`PoolKind::CudaIpc`) verified via zero-SDK `dlopen`.

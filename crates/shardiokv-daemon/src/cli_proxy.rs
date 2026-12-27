@@ -7,6 +7,7 @@
 //!    UDS + `memfd` (`SCM_RIGHTS`) so long prefixes survive slot evictions and full `llama-server`
 //!    cold restarts with zero client-side `/slots/{id}` orchestration.
 
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -14,7 +15,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -26,7 +27,10 @@ use shardiokv_core::{
 };
 use shardiokv_ipc::{MappedPool, recv_frame_with_fd, send_frame_with_fd};
 
-use crate::{SHUTDOWN, default_socket_path, default_token_path, install_signal_handlers};
+use crate::{
+    SHUTDOWN, connect_authenticated, default_socket_path, default_token_path,
+    install_signal_handlers, rpc_roundtrip,
+};
 
 const BLOB_SLOT_BYTES: usize = 1024 * 1024; // 1 MiB per memfd slot
 const BLOB_POOL_SLOTS: usize = 32; // 32 MiB slab
@@ -80,7 +84,9 @@ pub(crate) fn proxy_usage() -> &'static str {
        --engine <kind>               generic | vllm | sglang | llamacpp (default: generic)\n\
        --salt-from-bearer            Derive keyed BLAKE3 cache_salt from Authorization Bearer token\n\
        --slot-save-path <dir>        llama-server --slot-save-path directory (required for --engine llamacpp)\n\
-       --slot-id <N>                 llama-server slot ID managed by proxy (default: 0)\n\
+       --slots <N>                   Number of llama-server slots to manage via LRU pool (default: 1)\n\
+       --slot-id <N>                 Starting llama-server slot ID (default: 0)\n\
+       --metrics-path <path>         Prometheus metrics endpoint path on proxy (default: /shardiokv/metrics)\n\
        --prefix-chars <N>            Single-prompt prefix key window in chars (default: 2048)\n\
        --min-prefix-chars <N>        Minimum prompt/prefix chars before caching slot (default: 128)\n\
        --model-id <name>             Logical model identifier for slot cache key scoping (default: default)\n\
@@ -490,8 +496,70 @@ impl DaemonBlobClient {
 struct LlamaSlotState {
     client: DaemonBlobClient,
     slot_save_path: PathBuf,
-    slot_id: u32,
-    last_loaded_key: Option<[u8; 32]>,
+    /// Ordered LRU queue of managed `llama-server` slot IDs (`slot_id .. slot_id + num_slots`).
+    slot_lru: VecDeque<u32>,
+    /// Last known key stored in each managed slot ID.
+    slot_keys: HashMap<u32, [u8; 32]>,
+}
+
+impl LlamaSlotState {
+    fn new(
+        client: DaemonBlobClient,
+        slot_save_path: PathBuf,
+        base_slot: u32,
+        num_slots: u32,
+    ) -> Self {
+        let count = num_slots.max(1);
+        let mut slot_lru = VecDeque::with_capacity(count as usize);
+        for s in base_slot..base_slot + count {
+            slot_lru.push_back(s);
+        }
+        Self {
+            client,
+            slot_save_path,
+            slot_lru,
+            slot_keys: HashMap::new(),
+        }
+    }
+
+    /// Select the slot already holding `key` (resident hit) or the least-recently-used slot.
+    fn select_slot_for_key(&mut self, key: &[u8; 32]) -> (u32, bool) {
+        if let Some((&slot_id, _)) = self.slot_keys.iter().find(|(_, k)| *k == key) {
+            self.touch_slot(slot_id);
+            return (slot_id, true);
+        }
+        let victim = self.slot_lru.pop_front().unwrap_or(0);
+        self.slot_lru.push_back(victim);
+        (victim, false)
+    }
+
+    fn touch_slot(&mut self, slot_id: u32) {
+        self.slot_lru.retain(|&s| s != slot_id);
+        self.slot_lru.push_back(slot_id);
+    }
+
+    fn record_slot_key(&mut self, slot_id: u32, key: [u8; 32]) {
+        self.slot_keys.insert(slot_id, key);
+        self.touch_slot(slot_id);
+    }
+}
+
+struct ProxyMetrics {
+    requests_total: AtomicU64,
+    cache_hits_total: AtomicU64,
+    cache_misses_total: AtomicU64,
+    salt_injected_total: AtomicU64,
+}
+
+impl ProxyMetrics {
+    fn new() -> Self {
+        Self {
+            requests_total: AtomicU64::new(0),
+            cache_hits_total: AtomicU64::new(0),
+            cache_misses_total: AtomicU64::new(0),
+            salt_injected_total: AtomicU64::new(0),
+        }
+    }
 }
 
 struct ProxyConfig {
@@ -502,6 +570,10 @@ struct ProxyConfig {
     prefix_chars: usize,
     min_prefix_chars: usize,
     model_id: String,
+    metrics_path: String,
+    daemon_socket: Option<PathBuf>,
+    daemon_token: Option<PathBuf>,
+    metrics: ProxyMetrics,
     llama_state: Option<Mutex<LlamaSlotState>>,
 }
 
@@ -674,6 +746,73 @@ fn llama_slot_is_empty(addr: &str, host_hdr: &str, slot_id: u32) -> bool {
     true
 }
 
+fn render_prometheus_metrics(cfg: &ProxyConfig) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "# HELP shardiokv_proxy_requests_total Total HTTP requests handled by shardiokv proxy.\n",
+    );
+    out.push_str("# TYPE shardiokv_proxy_requests_total counter\n");
+    out.push_str(&format!(
+        "shardiokv_proxy_requests_total {}\n",
+        cfg.metrics.requests_total.load(Ordering::Relaxed)
+    ));
+    out.push_str("# HELP shardiokv_proxy_cache_hits_total Transparent slot cache hits (daemon restore or resident).\n");
+    out.push_str("# TYPE shardiokv_proxy_cache_hits_total counter\n");
+    out.push_str(&format!(
+        "shardiokv_proxy_cache_hits_total {}\n",
+        cfg.metrics.cache_hits_total.load(Ordering::Relaxed)
+    ));
+    out.push_str("# HELP shardiokv_proxy_cache_misses_total Transparent slot cache misses.\n");
+    out.push_str("# TYPE shardiokv_proxy_cache_misses_total counter\n");
+    out.push_str(&format!(
+        "shardiokv_proxy_cache_misses_total {}\n",
+        cfg.metrics.cache_misses_total.load(Ordering::Relaxed)
+    ));
+    out.push_str(
+        "# HELP shardiokv_proxy_salt_injected_total Requests with cache_salt derived or applied.\n",
+    );
+    out.push_str("# TYPE shardiokv_proxy_salt_injected_total counter\n");
+    out.push_str(&format!(
+        "shardiokv_proxy_salt_injected_total {}\n",
+        cfg.metrics.salt_injected_total.load(Ordering::Relaxed)
+    ));
+
+    if let (Some(sock), Some(tok)) = (&cfg.daemon_socket, &cfg.daemon_token)
+        && sock.exists()
+        && tok.exists()
+        && let Ok((mut stream, _ack)) = connect_authenticated(sock, tok)
+        && let Ok(m) = rpc_roundtrip(&mut stream, &json!({ "op": "metrics" }))
+    {
+        let gauges = [
+            ("l1_used_bytes", "shardiokv_l1_used_bytes", "gauge"),
+            ("l1_capacity_bytes", "shardiokv_l1_capacity_bytes", "gauge"),
+            ("l2_used_bytes", "shardiokv_l2_used_bytes", "gauge"),
+            ("raw_bytes_stored", "shardiokv_raw_bytes_stored", "gauge"),
+            (
+                "compressed_bytes_stored",
+                "shardiokv_compressed_bytes_stored",
+                "gauge",
+            ),
+            ("lookup_hits", "shardiokv_lookup_hits_total", "counter"),
+            ("lookup_misses", "shardiokv_lookup_misses_total", "counter"),
+            ("evictions_total", "shardiokv_evictions_total", "counter"),
+            (
+                "quota_rejections_total",
+                "shardiokv_quota_rejections_total",
+                "counter",
+            ),
+            ("encode_p50_us", "shardiokv_encode_p50_us", "gauge"),
+            ("decode_p50_us", "shardiokv_decode_p50_us", "gauge"),
+        ];
+        for (json_key, prom_name, kind) in gauges {
+            if let Some(v) = m.get(json_key).and_then(Value::as_u64) {
+                out.push_str(&format!("# TYPE {prom_name} {kind}\n{prom_name} {v}\n"));
+            }
+        }
+    }
+    out
+}
+
 fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
     let _ = client_stream.set_read_timeout(Some(Duration::from_secs(300)));
     let _ = client_stream.set_write_timeout(Some(Duration::from_secs(300)));
@@ -691,6 +830,21 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
         }
     };
 
+    // Built-in Prometheus scrape endpoint (does not collide with upstream OpenAI routes).
+    let clean_target = req.target.split('?').next().unwrap_or(&req.target);
+    if req.method.eq_ignore_ascii_case("GET") && clean_target == cfg.metrics_path {
+        let body = render_prometheus_metrics(&cfg);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = client_stream.write_all(resp.as_bytes());
+        let _ = client_stream.flush();
+        return;
+    }
+
+    cfg.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+
     let mut body = req.body;
     let is_comp = req.method.eq_ignore_ascii_case("POST") && is_completion_endpoint(&req.target);
     let resolved_salt = resolve_request_salt(&req.headers, cfg.salt_from_bearer);
@@ -699,8 +853,13 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
 
     // Optional llama.cpp slot restore/save metadata for this request.
     let mut llama_key_salt: Option<([u8; 32], Vec<u8>)> = None;
+    let mut parsed_json: Option<Value> = if is_comp {
+        serde_json::from_slice::<Value>(&body).ok()
+    } else {
+        None
+    };
 
-    if is_comp && let Ok(mut json_body) = serde_json::from_slice::<Value>(&body) {
+    if let Some(ref mut json_body) = parsed_json {
         if let Some(ref salt) = resolved_salt
             && matches!(
                 cfg.engine,
@@ -723,7 +882,7 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
                 salt_applied = true;
             }
             if let Some(prefix) = extract_cacheable_prefix(
-                &json_body,
+                json_body,
                 &req.headers,
                 cfg.prefix_chars,
                 cfg.min_prefix_chars,
@@ -731,41 +890,40 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
                 let key = derive_slot_blob_key(&cfg.model_id, &salt_bytes, &prefix);
                 llama_key_salt = Some((key, salt_bytes));
             }
-            if let Some(ref llama_mtx) = cfg.llama_state
-                && let Ok(st) = llama_mtx.lock()
-                && let Some(obj) = json_body.as_object_mut()
-            {
-                obj.entry("cache_prompt".to_owned())
-                    .or_insert(Value::Bool(true));
-                obj.entry("id_slot".to_owned())
-                    .or_insert(Value::Number(st.slot_id.into()));
-            }
-        }
-
-        if let Ok(re_encoded) = serde_json::to_vec(&json_body) {
-            body = re_encoded;
         }
     }
 
-    // For llama.cpp with a cacheable key, hold the slot lock across restore -> forward -> save
-    // so concurrent requests cannot race on the same llama-server slot_id.
+    if salt_applied {
+        cfg.metrics
+            .salt_injected_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    // For llama.cpp with a cacheable key, acquire the slot pool lock, select the resident or LRU
+    // slot ID, restore from shardiokv if needed, and stamp `id_slot` + `cache_prompt` into body.
     let mut llama_guard = if cfg.engine == ProxyEngine::LlamaCpp && llama_key_salt.is_some() {
         cfg.llama_state.as_ref().and_then(|m| m.lock().ok())
     } else {
         None
     };
 
+    let mut active_slot_id: u32 = 0;
     if let (Some(st), Some((key, salt))) = (llama_guard.as_deref_mut(), llama_key_salt.as_ref()) {
-        let slot_empty =
-            llama_slot_is_empty(&cfg.upstream_addr, &cfg.upstream_host_header, st.slot_id);
-        let need_restore = slot_empty || st.last_loaded_key != Some(*key);
+        let (chosen_slot, was_resident_key) = st.select_slot_for_key(key);
+        active_slot_id = chosen_slot;
+        let slot_empty = llama_slot_is_empty(
+            &cfg.upstream_addr,
+            &cfg.upstream_host_header,
+            active_slot_id,
+        );
+        let need_restore = slot_empty || !was_resident_key;
         if need_restore {
             match st.client.load_blob(key, salt) {
                 Ok(Some(blob)) => {
-                    let filename = format!("skv_slot_{}.bin", st.slot_id);
+                    let filename = format!("skv_slot_{active_slot_id}.bin");
                     let full_path = st.slot_save_path.join(&filename);
                     if fs::write(&full_path, &blob).is_ok() {
-                        let restore_path = format!("/slots/{}?action=restore", st.slot_id);
+                        let restore_path = format!("/slots/{active_slot_id}?action=restore");
                         match http_json_call(
                             &cfg.upstream_addr,
                             &cfg.upstream_host_header,
@@ -774,18 +932,25 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
                             Some(&json!({ "filename": filename })),
                         ) {
                             Ok((200, _)) => {
-                                st.last_loaded_key = Some(*key);
+                                st.record_slot_key(active_slot_id, *key);
                                 cache_status = "HIT";
+                                cfg.metrics.cache_hits_total.fetch_add(1, Ordering::Relaxed);
                             }
                             Ok((code, resp)) => {
                                 eprintln!(
                                     "shardiokv proxy: llama-server restore returned {code}: {resp}"
                                 );
                                 cache_status = "MISS";
+                                cfg.metrics
+                                    .cache_misses_total
+                                    .fetch_add(1, Ordering::Relaxed);
                             }
                             Err(e) => {
                                 eprintln!("shardiokv proxy: llama-server restore error: {e}");
                                 cache_status = "MISS";
+                                cfg.metrics
+                                    .cache_misses_total
+                                    .fetch_add(1, Ordering::Relaxed);
                             }
                         }
                         let _ = fs::remove_file(&full_path);
@@ -793,15 +958,36 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
                 }
                 Ok(None) => {
                     cache_status = "MISS";
+                    cfg.metrics
+                        .cache_misses_total
+                        .fetch_add(1, Ordering::Relaxed);
                 }
                 Err(e) => {
                     eprintln!("shardiokv proxy: daemon load_blob error: {e}");
                     cache_status = "MISS";
+                    cfg.metrics
+                        .cache_misses_total
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
         } else {
             cache_status = "HIT-RESIDENT";
+            cfg.metrics.cache_hits_total.fetch_add(1, Ordering::Relaxed);
         }
+
+        if let Some(ref mut json_body) = parsed_json
+            && let Some(obj) = json_body.as_object_mut()
+        {
+            obj.entry("cache_prompt".to_owned())
+                .or_insert(Value::Bool(true));
+            obj.insert("id_slot".to_owned(), Value::Number(active_slot_id.into()));
+        }
+    }
+
+    if let Some(ref json_body) = parsed_json
+        && let Ok(re_encoded) = serde_json::to_vec(json_body)
+    {
+        body = re_encoded;
     }
 
     // Forward HTTP/1.1 request to upstream.
@@ -896,12 +1082,13 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
         && llama_key_salt.is_some();
 
     let save_llama_slot = |guard: &mut Option<std::sync::MutexGuard<'_, LlamaSlotState>>,
-                           key_salt: Option<&([u8; 32], Vec<u8>)>|
+                           key_salt: Option<&([u8; 32], Vec<u8>)>,
+                           slot_id_used: u32|
      -> bool {
         if let (Some(st), Some((key, salt))) = (guard.as_deref_mut(), key_salt) {
-            let filename = format!("skv_slot_{}.bin", st.slot_id);
+            let filename = format!("skv_slot_{slot_id_used}.bin");
             let full_path = st.slot_save_path.join(&filename);
-            let save_path = format!("/slots/{}?action=save", st.slot_id);
+            let save_path = format!("/slots/{slot_id_used}?action=save");
             match http_json_call(
                 &cfg.upstream_addr,
                 &cfg.upstream_host_header,
@@ -915,7 +1102,7 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
                         if let Err(e) = st.client.save_blob(key, salt, &blob) {
                             eprintln!("shardiokv proxy: daemon save_blob error: {e}");
                         } else {
-                            st.last_loaded_key = Some(*key);
+                            st.record_slot_key(slot_id_used, *key);
                             saved = true;
                         }
                     }
@@ -939,7 +1126,7 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
         let mut buffered_body = Vec::new();
         let _ = up_reader.read_to_end(&mut buffered_body);
         drop(up_reader);
-        if save_llama_slot(&mut llama_guard, llama_key_salt.as_ref()) {
+        if save_llama_slot(&mut llama_guard, llama_key_salt.as_ref(), active_slot_id) {
             resp_head.extend_from_slice(b"X-Shardio-Cache-Saved: 1\r\n");
         }
         resp_head.extend_from_slice(b"\r\n");
@@ -970,7 +1157,7 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
     }
 
     if need_llama_save {
-        let _ = save_llama_slot(&mut llama_guard, llama_key_salt.as_ref());
+        let _ = save_llama_slot(&mut llama_guard, llama_key_salt.as_ref(), active_slot_id);
     }
 }
 
@@ -997,6 +1184,8 @@ pub(crate) fn run_proxy(args: &[String]) {
     let mut salt_from_bearer = false;
     let mut slot_save_path: Option<PathBuf> = None;
     let mut slot_id: u32 = 0;
+    let mut num_slots: u32 = 1;
+    let mut metrics_path = "/shardiokv/metrics".to_owned();
     let mut prefix_chars: usize = 2048;
     let mut min_prefix_chars: usize = 128;
     let mut model_id = "default".to_owned();
@@ -1034,6 +1223,20 @@ pub(crate) fn run_proxy(args: &[String]) {
             "--slot-id" => {
                 i += 1;
                 slot_id = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+            }
+            "--slots" => {
+                i += 1;
+                num_slots = args
+                    .get(i)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(1);
+            }
+            "--metrics-path" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    metrics_path = v.clone();
+                }
             }
             "--prefix-chars" => {
                 i += 1;
@@ -1082,6 +1285,13 @@ pub(crate) fn run_proxy(args: &[String]) {
             std::process::exit(2);
         });
 
+    let resolved_socket = socket_path
+        .or_else(|| env::var("SHARDIOKV_SOCKET").ok().map(PathBuf::from))
+        .or_else(default_socket_path);
+    let resolved_token = token_file
+        .or_else(|| env::var("SHARDIOKV_TOKEN_FILE").ok().map(PathBuf::from))
+        .or_else(default_token_path);
+
     let llama_state = if engine == ProxyEngine::LlamaCpp {
         let dir = slot_save_path
             .or_else(|| {
@@ -1093,30 +1303,21 @@ pub(crate) fn run_proxy(args: &[String]) {
                 eprintln!("--slot-save-path <dir> is required for --engine llamacpp");
                 std::process::exit(2);
             });
-        let sock = socket_path
-            .or_else(|| env::var("SHARDIOKV_SOCKET").ok().map(PathBuf::from))
-            .or_else(default_socket_path)
-            .unwrap_or_else(|| {
-                eprintln!("--socket is required for --engine llamacpp");
-                std::process::exit(2);
-            });
-        let tok = token_file
-            .or_else(|| env::var("SHARDIOKV_TOKEN_FILE").ok().map(PathBuf::from))
-            .or_else(default_token_path)
-            .unwrap_or_else(|| {
-                eprintln!("--token-file is required for --engine llamacpp");
-                std::process::exit(2);
-            });
+        let sock = resolved_socket.clone().unwrap_or_else(|| {
+            eprintln!("--socket is required for --engine llamacpp");
+            std::process::exit(2);
+        });
+        let tok = resolved_token.clone().unwrap_or_else(|| {
+            eprintln!("--token-file is required for --engine llamacpp");
+            std::process::exit(2);
+        });
         let client = DaemonBlobClient::connect(&sock, &tok, &model_id).unwrap_or_else(|e| {
             eprintln!("shardiokv proxy: failed to connect to shardiokv daemon: {e}");
             std::process::exit(1);
         });
-        Some(Mutex::new(LlamaSlotState {
-            client,
-            slot_save_path: dir,
-            slot_id,
-            last_loaded_key: None,
-        }))
+        Some(Mutex::new(LlamaSlotState::new(
+            client, dir, slot_id, num_slots,
+        )))
     } else {
         None
     };
@@ -1137,6 +1338,10 @@ pub(crate) fn run_proxy(args: &[String]) {
         prefix_chars,
         min_prefix_chars,
         model_id,
+        metrics_path,
+        daemon_socket: resolved_socket,
+        daemon_token: resolved_token,
+        metrics: ProxyMetrics::new(),
         llama_state,
     });
 
