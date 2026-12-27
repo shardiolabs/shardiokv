@@ -51,6 +51,30 @@ class ShardioTensorFoldBridge:
         self._model_digest = hashlib.sha256(model_id.encode("utf-8")).digest()
         self._layout_digest = hashlib.sha256(b"tensorfold:prompt_cache_disk:v1").digest()
 
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        model_id: str = "tensorfold-model",
+        prompt_cache_dir: Optional[str | Path] = None,
+        timeout_s: float = 30.0,
+    ) -> "ShardioTensorFoldBridge":
+        """Build a bridge from `SHARDIOKV_*` environment variables (exported by `shardiokv run`)."""
+        sock = os.environ.get("SHARDIOKV_SOCKET")
+        tok = os.environ.get("SHARDIOKV_TOKEN_FILE")
+        cache_dir = prompt_cache_dir or os.environ.get("SHARDIOKV_TENSORFOLD_CACHE_DIR")
+        if not sock or not tok or not cache_dir:
+            raise ValueError(
+                "SHARDIOKV_SOCKET, SHARDIOKV_TOKEN_FILE, and SHARDIOKV_TENSORFOLD_CACHE_DIR (or prompt_cache_dir) are required"
+            )
+        return cls(
+            prompt_cache_dir=cache_dir,
+            socket_path=sock,
+            token_file=tok,
+            model_id=model_id,
+            timeout_s=timeout_s,
+        )
+
     def _connect(self) -> ShardioKvClient:
         client = ShardioKvClient(
             self.socket_path,

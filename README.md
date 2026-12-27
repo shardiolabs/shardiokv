@@ -15,7 +15,7 @@ curl -fsSL https://github.com/shardiolabs/shardiokv/releases/latest/download/ins
 # curl -fsSL https://github.com/shardiolabs/shardiokv/releases/latest/download/install.sh | sh -s -- --systemd
 
 # 2. Install the zero-ABI pure-Python engine connectors (vLLM, SGLang, TensorRT-LLM, llama.cpp, TensorFold, MLX)
-pip install https://github.com/shardiolabs/shardiokv/releases/latest/download/shardiokv-0.2.1-py3-none-any.whl
+pip install https://github.com/shardiolabs/shardiokv/releases/latest/download/shardiokv-0.3.0-py3-none-any.whl
 # Or from source: pip install .  (add ".[calibrate]" for shardiokv-calibrate)
 ```
 
@@ -23,8 +23,7 @@ Verify the installation:
 
 ```bash
 shardiokv --version
-shardiokv --help
-shardiokv calibrate --help
+shardiokv doctor
 ```
 
 See [docs/guide/install.md](docs/guide/install.md) for system-wide `--system --systemd` installs, Docker/GHCR containers, and source builds.
@@ -57,36 +56,43 @@ See [docs/guide/install.md](docs/guide/install.md) for system-wide `--system --s
 
 ---
 
-## Quickstart: Run `shardiokv` + vLLM
+## Quickstart: One-Command Launch (`shardiokv run` & `shardiokv proxy`)
+
+Launch vLLM, SGLang, `llama-server`, or `tensorfold-native` with a managed daemon and **zero JSON flags to type**:
 
 ```bash
-# Start the daemon (auto-provisions 0700 socket dir + 0600 launch.token by default)
-shardiokv serve --l1-mib 4096 --codec turboquant35
+# 1. vLLM — auto-starts daemon, runs preflight, injects --kv-transfer-config, cleans up on SIGTERM
+shardiokv run --codec turboquant35 --l1-mib 4096 -- vllm serve Qwen/Qwen3-8B
 
-# Inspect live memory, compression ratio, and hit counts
-shardiokv status
+# 2. SGLang — auto-injects --enable-hierarchical-cache & dynamic HiCache L3 config
+shardiokv run --codec turboquant35 --l1-mib 4096 -- python3 -m sglang.launch_server --model-path Qwen/Qwen3-8B
 
-# Synchronously purge a tenant's cached KV chunks
-shardiokv purge --salt tenant-a
+# 3. Preview exact injected flags without launching anything
+shardiokv run --dry-run -- vllm serve Qwen/Qwen3-8B
 ```
 
-*(Need explicit paths or L2 spillover? Pass `--socket`, `--token-file`, `--l2-dir`, and `--l2-max-mib`. Existing scripts invoking `shardiokv-daemon` continue to work via the included compatibility alias.)*
-
-Then point vLLM at it:
+Need multi-tenant Bearer isolation or **transparent `llama.cpp` KV persistence across restarts**? Put `shardiokv proxy` in front of any OpenAI-compatible engine:
 
 ```bash
-vllm serve Qwen/Qwen3-1.7B --kv-transfer-config '{
-  "kv_connector": "ShardioKVConnector",
-  "kv_connector_module_path": "shardiokv_vllm.connector",
-  "kv_role": "kv_both",
-  "kv_connector_extra_config": {
-    "socket_path": "/run/user/1000/shardiokv/shardiokv.sock",
-    "token_file": "/run/user/1000/shardiokv/launch.token",
-    "codec": "TurboQuant35",
-    "chunk_blocks": 4
-  }
-}'
+# Derive a non-reversible BLAKE3 cache_salt from Authorization: Bearer <key>
+shardiokv proxy --listen 127.0.0.1:8080 --upstream http://127.0.0.1:8000 --engine vllm --salt-from-bearer
+
+# Transparent llama-server KV slot persistence across slot evictions & cold restarts
+shardiokv proxy --listen 127.0.0.1:8080 --upstream http://127.0.0.1:8081 \
+  --engine llamacpp --slot-save-path /tmp/llama-slots --salt-from-bearer
 ```
+
+Prefer a long-lived daemon (or `systemd` service) shared across multiple engines?
+
+```bash
+shardiokv serve --l1-mib 4096 --codec turboquant35   # auto-provisions 0700 socket + 0600 token
+shardiokv run --attach -- vllm serve Qwen/Qwen3-8B   # attach to the running daemon
+shardiokv status                                     # live memory, compression ratio & hit counts
+shardiokv purge --salt tenant-a                      # synchronous tenant eviction
+shardiokv doctor                                     # check daemon, CUDA dlopen, engines & Python wheel
+```
+
+*(Existing scripts invoking `shardiokv-daemon` continue to work via the included compatibility alias.)*
 
 For full runnable scripts for every engine, see [`examples/`](examples/) and [docs/guide/engines.md](docs/guide/engines.md).
 

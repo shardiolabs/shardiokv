@@ -12,6 +12,7 @@ Zero hard dependency on `mlx` or `torch` — works with `mlx.core.array`, `numpy
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -77,6 +78,36 @@ class ShardioMlxCache:
             preferred_codec=codec,
         )
         self.active_codec = str(ack.get("active_codec", codec))
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        model_id: str = "mlx-model",
+        codec: Optional[str] = None,
+        dtype: str = "bf16",
+        head_dim: int = 128,
+        n_kv_heads: int = 8,
+        timeout_s: float = 15.0,
+    ) -> "ShardioMlxCache":
+        """Connect using `SHARDIOKV_*` environment variables (exported by `shardiokv run`)."""
+        sock = os.environ.get("SHARDIOKV_SOCKET")
+        tok = os.environ.get("SHARDIOKV_TOKEN_FILE")
+        if not sock or not tok:
+            raise ValueError(
+                "SHARDIOKV_SOCKET and SHARDIOKV_TOKEN_FILE must be set (or run under `shardiokv run -- ...`)"
+            )
+        resolved_codec = codec or os.environ.get("SHARDIOKV_WIRE_CODEC", "TurboQuant35")
+        return cls(
+            socket_path=sock,
+            token_file=tok,
+            model_id=model_id,
+            codec=resolved_codec,
+            dtype=dtype,
+            head_dim=head_dim,
+            n_kv_heads=n_kv_heads,
+            timeout_s=timeout_s,
+        )
 
     def _layer_key(
         self, token_ids: Sequence[int], layer_idx: int, channel: str, cache_salt: bytes

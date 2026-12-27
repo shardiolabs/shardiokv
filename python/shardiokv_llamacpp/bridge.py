@@ -55,6 +55,34 @@ class ShardioLlamaCppBridge:
         self._model_digest = hashlib.sha256(model_id.encode("utf-8")).digest()
         self._layout_digest = hashlib.sha256(b"llamacpp:slot:v1").digest()
 
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        llama_url: str = "http://127.0.0.1:8080",
+        model_id: str = "llamacpp-model",
+        slot_save_path: Optional[str | Path] = None,
+        slot_cli_bin: Optional[str | Path] = None,
+        timeout_s: float = 30.0,
+    ) -> "ShardioLlamaCppBridge":
+        """Build a bridge from `SHARDIOKV_*` environment variables (exported by `shardiokv run`)."""
+        sock = os.environ.get("SHARDIOKV_SOCKET")
+        tok = os.environ.get("SHARDIOKV_TOKEN_FILE")
+        slots = slot_save_path or os.environ.get("SHARDIOKV_LLAMACPP_SLOT_DIR")
+        if not sock or not tok or not slots:
+            raise ValueError(
+                "SHARDIOKV_SOCKET, SHARDIOKV_TOKEN_FILE, and SHARDIOKV_LLAMACPP_SLOT_DIR (or slot_save_path) are required"
+            )
+        return cls(
+            llama_url=llama_url,
+            slot_save_path=slots,
+            socket_path=sock,
+            token_file=tok,
+            model_id=model_id,
+            slot_cli_bin=slot_cli_bin,
+            timeout_s=timeout_s,
+        )
+
     def _http_post(self, path: str, body: Dict[str, Any]) -> Dict[str, Any]:
         req = urllib.request.Request(
             f"{self.llama_url}{path}",

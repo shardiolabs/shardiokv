@@ -53,6 +53,9 @@ jobs:
           cargo build --release --locked -p shardiokv-daemon -p shardiokv-capi
           ./target/release/shardiokv --version
           ./target/release/shardiokv --help >/dev/null
+          ./target/release/shardiokv run --help >/dev/null
+          ./target/release/shardiokv proxy --help >/dev/null
+          ./target/release/shardiokv doctor --help >/dev/null
           ./target/release/shardiokv serve --help >/dev/null
           ./target/release/shardiokv status --help >/dev/null
           ./target/release/shardiokv purge --help >/dev/null
@@ -66,6 +69,7 @@ jobs:
           SHARDIOKV_PYTHON="$RUNNER_TEMP/skv-venv/bin/python" "$GITHUB_WORKSPACE/target/release/shardiokv" calibrate --help >/dev/null
           "$RUNNER_TEMP/skv-venv/bin/python" -c "import shardiokv_vllm.client, shardiokv_vllm.hisparse_adapter, shardiokv_sglang.hicache, shardiokv_trtllm, shardiokv_llamacpp, shardiokv_tensorfold, shardiokv_mlx, shardiokv_calibrate; print('OK')"
           SHARDIOKV_DAEMON_BIN="$GITHUB_WORKSPACE/target/release/shardiokv" "$RUNNER_TEMP/skv-venv/bin/python" -m unittest discover -s "$GITHUB_WORKSPACE/python/tests" -p 'test_multi_engine_*.py' -v
+          SHARDIOKV_DAEMON_BIN="$GITHUB_WORKSPACE/target/release/shardiokv" "$RUNNER_TEMP/skv-venv/bin/python" -m unittest discover -s "$GITHUB_WORKSPACE/python/tests" -p 'test_run_proxy_doctor_*.py' -v
       - name: Shell checks
         run: shellcheck packaging/release.sh packaging/install.sh scripts/verify-packaging.sh scripts/ci-local.sh examples/vllm/start-vllm-with-shardiokv.sh examples/sglang/start-sglang-with-shardiokv.sh
       - name: Packaging and installer verification

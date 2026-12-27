@@ -6,6 +6,18 @@ live under [docs/changes/](../changes/README.md).
 **CPU and synthetic unit tests are not live GPU qualification.** Every item
 below states explicitly what was proved live on GPU vs. unit-tested.
 
+## 0.3.0 Zero-Boilerplate `run`, `proxy`, and `doctor` — 2026-12-27
+
+### Live-GPU Verified (`RTX 4090 Laptop`)
+- **`shardiokv run` + `shardiokv proxy` with `vLLM 0.36.0` (`Qwen3-0.6B`, `TurboQuant35`)**:
+  - Single-command launch with zero `--kv-transfer-config` JSON typed; `shardiokv run` passed Python preflight, started the managed daemon, auto-injected `--kv-transfer-config`, and paired with `shardiokv proxy --engine vllm --salt-from-bearer`.
+  - `205.52 MB → 70.65 MB` (`2.91×`), `196` lookup hits, exact passkey recall, clean `SIGTERM` shutdown (`code=0`, `0` orphans, ephemeral socket removed).
+- **`shardiokv proxy --engine llamacpp --salt-from-bearer` with unmodified `llama-server v1.2.0` (`Qwen3-0.6B-Q8_0.gguf`)**:
+  - Cold Turn 1 (`Bearer tenant-alpha`): `MISS`, `cache_n = 0`, `prompt_ms = 77.9 ms`, exact passkey recall.
+  - After full cold kill & restart of `llama-server`: Turn 2 transparently restored `1,937` tokens (`X-Shardio-Cache-Status: HIT`, `prompt_ms = 26.6 ms`, `2.93×` faster prompt eval) with zero manual `/slots` calls.
+  - Cross-tenant Bearer check (`Bearer tenant-beta`, identical system document): `MISS`, `cache_n = 0`.
+- **CLI & Python connectors**: added `shardiokv doctor [--json]` and `from_env()` on `ShardioTrtLlmConfig`, `ShardioLlamaCppBridge`, `ShardioTensorFoldBridge`, and `ShardioMlxCache`.
+
 ## 0.2.0 Standalone Product & Multi-Engine Coverage — 2026-12-26
 
 ### Live-GPU Qualified / Verified (`TP=1`)

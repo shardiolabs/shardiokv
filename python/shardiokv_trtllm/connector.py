@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -56,6 +57,23 @@ class ShardioTrtLlmConfig:
     use_cuda_ipc: bool = False
     calib_digest_hex: str = ""
     timeout_s: float = 10.0
+
+    @classmethod
+    def from_env(cls, **overrides: Any) -> "ShardioTrtLlmConfig":
+        """Build a config from `SHARDIOKV_*` environment variables (exported by `shardiokv run`)."""
+        socket_path = overrides.pop("socket_path", None) or os.environ.get("SHARDIOKV_SOCKET")
+        token_file = overrides.pop("token_file", None) or os.environ.get("SHARDIOKV_TOKEN_FILE")
+        if not socket_path or not token_file:
+            raise ValueError(
+                "SHARDIOKV_SOCKET and SHARDIOKV_TOKEN_FILE must be set (or run under `shardiokv run -- ...`)"
+            )
+        codec = overrides.pop("codec", None) or os.environ.get("SHARDIOKV_WIRE_CODEC", "TurboQuant35")
+        return cls(
+            socket_path=str(socket_path),
+            token_file=str(token_file),
+            codec=str(codec),
+            **overrides,
+        )
 
     @classmethod
     def from_llm_args(cls, llm_args: Any) -> "ShardioTrtLlmConfig":
