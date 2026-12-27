@@ -42,7 +42,7 @@ When compliance or host policy forbids retaining prompt-derived KV state:
 
 ## 4. `systemd` Hardening
 
-The shipped system unit ([packaging/systemd/system/shardiokv-daemon.service](../../packaging/systemd/system/shardiokv-daemon.service)) runs as an unprivileged `shardiokv:shardiokv` user with:
+The shipped system unit ([packaging/systemd/system/shardiokv.service](../../packaging/systemd/system/shardiokv.service)) runs as an unprivileged `shardiokv:shardiokv` user with:
 - `UMask=0077`, `RuntimeDirectoryMode=0700`, `StateDirectoryMode=0700`
 - `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`
 - `ProtectKernelModules=yes`, `ProtectKernelLogs=yes`, `ProtectKernelTunables=yes`, `ProtectControlGroups=yes`, `ProtectHostname=yes`

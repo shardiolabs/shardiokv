@@ -73,6 +73,7 @@ expected="$work/expected"
 actual="$work/actual"
 {
   printf '%s\n' \
+    bin/shardiokv \
     bin/shardiokv-daemon \
     bin/shardiokv-llamacpp-slot \
     lib/libshardiokv_client.so \
@@ -109,7 +110,7 @@ mode_problems=$(tar --numeric-owner -tvzf "$tarball" | awk -v pkg="$name/" '
     if (owner != "0/0") print "owner " owner ": " path
     if (perms ~ /^l/ || perms ~ /^h/) print "link: " path
     if (path ~ /__pycache__|\.py[co]$/) print "bytecode: " path
-    if (rel == "bin/shardiokv-daemon" || rel == "bin/shardiokv-llamacpp-slot" || rel == "lib/libshardiokv_client.so") {
+    if (rel == "bin/shardiokv" || rel == "bin/shardiokv-daemon" || rel == "bin/shardiokv-llamacpp-slot" || rel == "lib/libshardiokv_client.so") {
       want = "-rwxr-xr-x"
     } else {
       want = (perms ~ /^d/) ? "drwxr-xr-x" : "-rw-r--r--"
@@ -151,14 +152,15 @@ fi
 
 # --- 4. binaries, glibc floor, strip, RPATH ----------------------------------
 version=$(sed -n 's/^version: //p' "$pkg/BUILDINFO")
-if [ "$("$pkg/bin/shardiokv-daemon" --version)" = "shardiokv-daemon $version" ]; then
-  pass "bin/shardiokv-daemon --version reports $version"
+if [ "$("$pkg/bin/shardiokv" --version)" = "shardiokv $version" ] &&
+  [ "$("$pkg/bin/shardiokv-daemon" --version)" = "shardiokv $version" ]; then
+  pass "bin/shardiokv and compat alias report $version"
 else
-  fail "bin/shardiokv-daemon --version does not report BUILDINFO version $version"
+  fail "bin/shardiokv --version does not report BUILDINFO version $version"
 fi
 
 elfs=(
-  "$pkg/bin/shardiokv-daemon"
+  "$pkg/bin/shardiokv"
   "$pkg/lib/libshardiokv_client.so"
   "$pkg/bin/shardiokv-llamacpp-slot"
 )
@@ -240,7 +242,7 @@ service_value() {
     END { print value }' "$1"
 }
 for kind in user system; do
-  unit="packaging/systemd/$kind/shardiokv-daemon.service"
+  unit="packaging/systemd/$kind/shardiokv.service"
   if [ ! -f "$unit" ]; then
     fail "$unit missing"
     continue
@@ -259,13 +261,14 @@ prefix="$work/install-prefix"
 unit_out="$work/units"
 if SHARDIOKV_INSTALL_BASE_URL="file://$release_dir" PREFIX="$prefix" UNIT_DIR="$unit_out" SYSTEMCTL=true \
   sh packaging/install.sh --version "$version" --systemd >"$work/install.log" 2>&1; then
-  if [ "$("$prefix/bin/shardiokv-daemon" --version)" = "shardiokv-daemon $version" ] &&
+  if [ "$("$prefix/bin/shardiokv" --version)" = "shardiokv $version" ] &&
+    [ "$("$prefix/bin/shardiokv-daemon" --version)" = "shardiokv $version" ] &&
     [ -f "$prefix/lib/libshardiokv_client.so" ] &&
     [ -f "$prefix/include/shardiokv.h" ] &&
     [ -x "$prefix/bin/shardiokv-llamacpp-slot" ] &&
-    [ -f "$unit_out/shardiokv-daemon.service" ] &&
-    grep -q "^ExecStart=$prefix/bin/shardiokv-daemon " "$unit_out/shardiokv-daemon.service"; then
-    pass "install.sh --systemd installs working daemon, C-ABI lib/header, slot adapter, and rewritten unit"
+    [ -f "$unit_out/shardiokv.service" ] &&
+    grep -q "^ExecStart=$prefix/bin/shardiokv " "$unit_out/shardiokv.service"; then
+    pass "install.sh --systemd installs working shardiokv CLI, compat alias, C-ABI, slot adapter, and rewritten unit"
   else
     fail "install.sh --systemd finished but expected installed files or unit ExecStart check failed"
     cat "$work/install.log" >&2
@@ -278,12 +281,13 @@ fi
 if PREFIX="$prefix" UNIT_DIR="$unit_out" SYSTEMCTL=true sh packaging/install.sh --uninstall >"$work/uninstall.log" 2>&1; then
   leftovers=()
   for p in \
+    "$prefix/bin/shardiokv" \
     "$prefix/bin/shardiokv-daemon" \
     "$prefix/bin/shardiokv-llamacpp-slot" \
     "$prefix/lib/libshardiokv_client.so" \
     "$prefix/include/shardiokv.h" \
     "$prefix/share/shardiokv" \
-    "$unit_out/shardiokv-daemon.service"; do
+    "$unit_out/shardiokv.service"; do
     [ -e "$p" ] && leftovers+=("$p")
   done
   if [ "${#leftovers[@]}" -eq 0 ]; then

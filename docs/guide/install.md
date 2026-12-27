@@ -2,7 +2,7 @@
 
 Shardio KV ships two clean, independent components:
 
-1. **Native Linux binaries** (`shardiokv-daemon`, `libshardiokv_client.so`, `include/shardiokv.h`, `shardiokv-llamacpp-slot`, and `systemd` service units) — zero Python dependency, glibc `>= 2.35` (`x86_64` and `aarch64`).
+1. **Native Linux CLI & daemon** (`shardiokv`, `shardiokv-daemon` compat alias, `libshardiokv_client.so`, `include/shardiokv.h`, `shardiokv-llamacpp-slot`, and `systemd` service units) — zero Python dependency, glibc `>= 2.35` (`x86_64` and `aarch64`).
 2. **Zero-ABI pure-Python wheel** (`shardiokv`) — stdlib-only connectors for vLLM, SGLang, NVIDIA TensorRT-LLM, `llama.cpp`, `TensorFold`, and `MLX`, plus the `shardiokv-calibrate` CLI.
 
 ---
@@ -21,7 +21,8 @@ Install the user `systemd` unit at the same time:
 
 ```bash
 curl -fsSL https://github.com/shardiolabs/shardiokv/releases/latest/download/install.sh | sh -s -- --systemd
-systemctl --user enable --now shardiokv-daemon
+systemctl --user enable --now shardiokv
+shardiokv status
 ```
 
 Keep the user service running after logout:
@@ -35,7 +36,7 @@ loginctl enable-linger "$USER"
 ```bash
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin shardiokv
 curl -fsSL https://github.com/shardiolabs/shardiokv/releases/latest/download/install.sh | sudo sh -s -- --system --systemd
-sudo systemctl enable --now shardiokv-daemon
+sudo systemctl enable --now shardiokv
 ```
 
 Customize daemon settings (pool size, codec, L2 cap) via an environment file instead of editing the unit directly:
@@ -62,7 +63,7 @@ Install into your engine's Python virtual environment (`vllm`, `sglang`, `tensor
 
 ```bash
 # From a GitHub release wheel (recommended until published on PyPI)
-pip install --no-deps https://github.com/shardiolabs/shardiokv/releases/latest/download/shardiokv-0.2.0-py3-none-any.whl
+pip install --no-deps https://github.com/shardiolabs/shardiokv/releases/latest/download/shardiokv-0.2.1-py3-none-any.whl
 
 # Or once published to PyPI:
 pip install shardiokv
@@ -100,7 +101,8 @@ Mount a shared `0700` runtime directory so host or sidecar engine containers can
 docker run --rm \
   -v /run/shardiokv:/run/shardiokv \
   -v /var/lib/shardiokv:/var/lib/shardiokv \
-  ghcr.io/shardiolabs/shardiokv:v0.2.0 \
+  ghcr.io/shardiolabs/shardiokv:v0.2.1 \
+  serve \
   --socket /run/shardiokv/shardiokv.sock \
   --token-file /var/lib/shardiokv/launch.token \
   --l1-mib 4096 \

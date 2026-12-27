@@ -26,7 +26,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-shardiokv-daemon \
+shardiokv serve \
   --socket "$SOCK" \
   --token-file "$TOK" \
   --l1-mib "$L1_MIB" \

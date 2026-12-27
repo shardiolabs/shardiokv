@@ -1,13 +1,21 @@
-//! `shardiokv-daemon` CLI entrypoint with graceful `SIGTERM`/`SIGINT` shutdown.
+//! Unified `shardiokv` CLI: `serve`, `status`, `purge`, `calibrate`, and `version`.
+//!
+//! Invoking `shardiokv` directly with daemon flags (e.g. `--socket ...`) or via
+//! the `shardiokv-daemon` compatibility wrapper automatically dispatches to `serve`.
 
 use std::env;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use shardiokv_core::{CodecId, RetentionMode};
+use serde_json::{Value, json};
+use shardiokv_core::{CodecId, PROTOCOL_VERSION, RetentionMode};
 use shardiokv_daemon::{DaemonConfig, ShardioKvServer};
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -26,12 +34,28 @@ fn install_signal_handlers() {
     }
 }
 
-fn usage() -> &'static str {
-    "Usage: shardiokv-daemon --socket <path> --token-file <path> [OPTIONS]\n\
+fn top_usage() -> &'static str {
+    "Shardio KV — engine-independent external KV-cache daemon and CLI\n\
+     \n\
+     Usage: shardiokv <COMMAND> [OPTIONS]\n\
+     \n\
+     Commands:\n\
+       serve        Start the KV-cache daemon over a local Unix domain socket\n\
+       status       Query live memory, compression, and hit metrics from a running daemon\n\
+       purge        Synchronously evict cached KV chunks (--all, --salt, or --model-digest)\n\
+       calibrate    Run KVTC per-layer calibration (delegates to shardiokv_calibrate)\n\
+       version      Print version and exit\n\
+       help         Print help message\n\
+     \n\
+     Run `shardiokv <COMMAND> --help` for command-specific options."
+}
+
+fn serve_usage() -> &'static str {
+    "Usage: shardiokv serve [OPTIONS]\n\
      \n\
      Options:\n\
-       --socket <path>               Unix domain socket path (required)\n\
-       --token-file <path>           0600 file containing launch auth token (required)\n\
+       --socket <path>               Unix domain socket path (default: $XDG_RUNTIME_DIR/shardiokv/shardiokv.sock)\n\
+       --token-file <path>           0600 file containing launch auth token (default: ~/.local/state/shardiokv/launch.token)\n\
        --l1-mib <N>                  L1 DRAM capacity in MiB (default: 1024)\n\
        --per-salt-mib <N>            Synchronous per-salt quota cap in MiB\n\
        --l2-dir <path>               Optional L2 NVMe spillover directory (0700/0600)\n\
@@ -43,12 +67,450 @@ fn usage() -> &'static str {
        --n-kv-heads <N>              Default KV head count (default: 8)\n\
        --slot-bytes <N>              Default pool slot stride in bytes (default: 16384)\n\
        --retention <mode>            standard | zero (default: standard)\n\
-       -V, --version                 Print version and exit\n\
        -h, --help                    Print this help message and exit"
 }
 
-fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+fn status_usage() -> &'static str {
+    "Usage: shardiokv status [OPTIONS]\n\
+     \n\
+     Options:\n\
+       --socket <path>               Daemon Unix domain socket (default: $XDG_RUNTIME_DIR/shardiokv/shardiokv.sock)\n\
+       --token-file <path>           0600 launch token file (default: ~/.local/state/shardiokv/launch.token)\n\
+       --json                        Output raw JSON metrics\n\
+       -h, --help                    Print this help message and exit"
+}
+
+fn purge_usage() -> &'static str {
+    "Usage: shardiokv purge (--all | --salt <text> | --model-digest <hex>) [OPTIONS]\n\
+     \n\
+     Options:\n\
+       --all                         Purge all cached KV chunks\n\
+       --salt <text>                 Purge all chunks belonging to UTF-8 cache_salt <text>\n\
+       --model-digest <hex>          Purge all chunks matching 64-hex-char model digest\n\
+       --socket <path>               Daemon Unix domain socket (default: $XDG_RUNTIME_DIR/shardiokv/shardiokv.sock)\n\
+       --token-file <path>           0600 launch token file (default: ~/.local/state/shardiokv/launch.token)\n\
+       --json                        Output raw JSON response\n\
+       -h, --help                    Print this help message and exit"
+}
+
+fn default_socket_path() -> Option<PathBuf> {
+    if let Ok(rt) = env::var("XDG_RUNTIME_DIR")
+        && !rt.is_empty()
+    {
+        return Some(PathBuf::from(rt).join("shardiokv").join("shardiokv.sock"));
+    }
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::geteuid() };
+        Some(PathBuf::from(format!(
+            "/tmp/shardiokv-{uid}/shardiokv.sock"
+        )))
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+fn default_token_path() -> Option<PathBuf> {
+    if let Ok(state) = env::var("XDG_STATE_HOME")
+        && !state.is_empty()
+    {
+        return Some(PathBuf::from(state).join("shardiokv").join("launch.token"));
+    }
+    env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".local/state/shardiokv/launch.token"))
+}
+
+fn ensure_owner_dir(dir: &Path) -> Result<(), String> {
+    if !dir.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn generate_default_token(path: &Path) -> Result<String, String> {
+    if let Some(parent) = path.parent() {
+        ensure_owner_dir(parent)?;
+    }
+    let mut raw = [0u8; 32];
+    let mut urandom =
+        fs::File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
+    urandom
+        .read_exact(&mut raw)
+        .map_err(|e| format!("read /dev/urandom: {e}"))?;
+    let mut hex = String::with_capacity(64);
+    for b in raw {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("create token file {}: {e}", path.display()))?;
+    file.write_all(format!("{hex}\n").as_bytes())
+        .map_err(|e| format!("write token file {}: {e}", path.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("sync token file {}: {e}", path.display()))?;
+    Ok(hex)
+}
+
+fn rpc_roundtrip(stream: &mut UnixStream, req: &Value) -> Result<Value, String> {
+    let payload = serde_json::to_vec(req).map_err(|e| format!("serialize request: {e}"))?;
+    let len = u32::try_from(payload.len()).map_err(|_| "request exceeds u32 frame".to_string())?;
+    stream
+        .write_all(&len.to_le_bytes())
+        .and_then(|()| stream.write_all(&payload))
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("write UDS frame: {e}"))?;
+
+    let mut hdr = [0u8; 4];
+    stream
+        .read_exact(&mut hdr)
+        .map_err(|e| format!("read UDS response header: {e}"))?;
+    let resp_len = u32::from_le_bytes(hdr) as usize;
+    if resp_len == 0 || resp_len > 4 * 1024 * 1024 {
+        return Err(format!("invalid response frame size: {resp_len}"));
+    }
+    let mut buf = vec![0u8; resp_len];
+    stream
+        .read_exact(&mut buf)
+        .map_err(|e| format!("read UDS response body: {e}"))?;
+    let resp: Value =
+        serde_json::from_slice(&buf).map_err(|e| format!("decode JSON response: {e}"))?;
+    if resp.get("status").and_then(Value::as_str) == Some("error") {
+        let code = resp
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let msg = resp
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("daemon error");
+        return Err(format!("daemon error [{code}]: {msg}"));
+    }
+    Ok(resp)
+}
+
+fn connect_authenticated(
+    socket_path: &Path,
+    token_file: &Path,
+) -> Result<(UnixStream, Value), String> {
+    let token_hex = fs::read_to_string(token_file)
+        .map_err(|e| format!("failed to read token file {}: {e}", token_file.display()))?
+        .trim()
+        .to_string();
+    let mut stream = UnixStream::connect(socket_path)
+        .map_err(|e| format!("failed to connect to {}: {e}", socket_path.display()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let zero_digest = [0u8; 32];
+    let hello = json!({
+        "op": "hello",
+        "protocol_version": PROTOCOL_VERSION,
+        "launch_token_hex": token_hex,
+        "engine_id": "shardiokv-cli",
+        "layout": {
+            "engine_kind": "cli",
+            "dtype": "bf16",
+            "layout_tag": "CLI",
+            "tp_size": 1,
+            "kv_rank": 0,
+            "head_dim": 128,
+            "n_kv_heads": 8,
+        },
+        "preferred_codec": "Passthrough",
+        "calib_digest": zero_digest,
+    });
+    let ack = rpc_roundtrip(&mut stream, &hello)?;
+    Ok((stream, ack))
+}
+
+fn fmt_mib(bytes: u64) -> String {
+    format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn run_status(args: &[String]) {
+    let mut socket_path: Option<PathBuf> = None;
+    let mut token_file: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket" => {
+                i += 1;
+                socket_path = args.get(i).map(PathBuf::from);
+            }
+            "--token-file" => {
+                i += 1;
+                token_file = args.get(i).map(PathBuf::from);
+            }
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!("{}", status_usage());
+                return;
+            }
+            other => {
+                eprintln!("unknown argument: {other}\n{}", status_usage());
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    let socket_path = socket_path.or_else(default_socket_path).unwrap_or_else(|| {
+        eprintln!("--socket is required");
+        std::process::exit(2);
+    });
+    let token_file = token_file.or_else(default_token_path).unwrap_or_else(|| {
+        eprintln!("--token-file is required");
+        std::process::exit(2);
+    });
+
+    let (mut stream, ack) = connect_authenticated(&socket_path, &token_file).unwrap_or_else(|e| {
+        eprintln!("shardiokv status: {e}");
+        std::process::exit(1);
+    });
+    let metrics = rpc_roundtrip(&mut stream, &json!({ "op": "metrics" })).unwrap_or_else(|e| {
+        eprintln!("shardiokv status: {e}");
+        std::process::exit(1);
+    });
+
+    if as_json {
+        let out = json!({
+            "socket": socket_path.display().to_string(),
+            "active_codec": ack.get("active_codec").cloned().unwrap_or(Value::Null),
+            "l2_enabled": ack.get("l2_enabled").cloned().unwrap_or(Value::Null),
+            "metrics": metrics,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return;
+    }
+
+    let codec = ack
+        .get("active_codec")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let l1_used = metrics
+        .get("l1_used_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let l1_cap = metrics
+        .get("l1_capacity_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let l2_used = metrics
+        .get("l2_used_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let raw = metrics
+        .get("raw_bytes_stored")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let comp = metrics
+        .get("compressed_bytes_stored")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let ratio = if comp > 0 {
+        format!("{:.2}x", raw as f64 / comp as f64)
+    } else {
+        "-".into()
+    };
+    let hits = metrics
+        .get("lookup_hits")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let misses = metrics
+        .get("lookup_misses")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let evictions = metrics
+        .get("evictions_total")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let rejects = metrics
+        .get("quota_rejections_total")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let enc_us = metrics
+        .get("encode_p50_us")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let dec_us = metrics
+        .get("decode_p50_us")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    println!("Shardio KV ({})", socket_path.display());
+    println!("  Codec        {codec}");
+    println!("  L1 DRAM      {} / {}", fmt_mib(l1_used), fmt_mib(l1_cap));
+    println!("  L2 Disk      {}", fmt_mib(l2_used));
+    println!(
+        "  Stored       {} raw -> {} compressed ({ratio})",
+        fmt_mib(raw),
+        fmt_mib(comp)
+    );
+    println!("  Lookups      {hits} hits / {misses} misses");
+    println!("  Evictions    {evictions} (quota rejections: {rejects})");
+    println!(
+        "  Latency p50  encode {:.2} ms, decode {:.2} ms",
+        enc_us as f64 / 1000.0,
+        dec_us as f64 / 1000.0
+    );
+}
+
+fn parse_digest32_hex(hex: &str) -> Result<[u8; 32], String> {
+    if hex.len() != 64 {
+        return Err(format!(
+            "expected 64 hex chars for model digest, got {}",
+            hex.len()
+        ));
+    }
+    let mut out = [0u8; 32];
+    for (idx, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let s = std::str::from_utf8(chunk).map_err(|_| "non-UTF-8 hex".to_string())?;
+        out[idx] = u8::from_str_radix(s, 16).map_err(|_| format!("invalid hex byte: {s}"))?;
+    }
+    Ok(out)
+}
+
+fn run_purge(args: &[String]) {
+    let mut socket_path: Option<PathBuf> = None;
+    let mut token_file: Option<PathBuf> = None;
+    let mut scope: Option<Value> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket" => {
+                i += 1;
+                socket_path = args.get(i).map(PathBuf::from);
+            }
+            "--token-file" => {
+                i += 1;
+                token_file = args.get(i).map(PathBuf::from);
+            }
+            "--all" => scope = Some(Value::String("all".into())),
+            "--salt" => {
+                i += 1;
+                let Some(salt) = args.get(i) else {
+                    eprintln!("--salt requires a value");
+                    std::process::exit(2);
+                };
+                scope = Some(json!({ "salt": salt.as_bytes() }));
+            }
+            "--model-digest" => {
+                i += 1;
+                let Some(hex) = args.get(i) else {
+                    eprintln!("--model-digest requires a 64-hex digest");
+                    std::process::exit(2);
+                };
+                let digest = parse_digest32_hex(hex).unwrap_or_else(|e| {
+                    eprintln!("invalid --model-digest: {e}");
+                    std::process::exit(2);
+                });
+                scope = Some(json!({ "model": digest }));
+            }
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!("{}", purge_usage());
+                return;
+            }
+            other => {
+                eprintln!("unknown argument: {other}\n{}", purge_usage());
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    let Some(scope) = scope else {
+        eprintln!(
+            "one of --all, --salt, or --model-digest is required\n{}",
+            purge_usage()
+        );
+        std::process::exit(2);
+    };
+    let socket_path = socket_path.or_else(default_socket_path).unwrap_or_else(|| {
+        eprintln!("--socket is required");
+        std::process::exit(2);
+    });
+    let token_file = token_file.or_else(default_token_path).unwrap_or_else(|| {
+        eprintln!("--token-file is required");
+        std::process::exit(2);
+    });
+
+    let (mut stream, _ack) = connect_authenticated(&socket_path, &token_file).unwrap_or_else(|e| {
+        eprintln!("shardiokv purge: {e}");
+        std::process::exit(1);
+    });
+    let resp = rpc_roundtrip(&mut stream, &json!({ "op": "purge", "scope": scope }))
+        .unwrap_or_else(|e| {
+            eprintln!("shardiokv purge: {e}");
+            std::process::exit(1);
+        });
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        return;
+    }
+    let chunks = resp
+        .get("chunks_removed")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let freed = resp.get("bytes_freed").and_then(Value::as_u64).unwrap_or(0);
+    println!("Purged {chunks} chunks ({} freed)", fmt_mib(freed));
+}
+
+fn run_calibrate(args: &[String]) {
+    // 1. Prefer an explicit SHARDIOKV_PYTHON interpreter if set.
+    if let Ok(py) = env::var("SHARDIOKV_PYTHON")
+        && !py.is_empty()
+    {
+        let status = Command::new(&py)
+            .args(["-m", "shardiokv_calibrate"])
+            .args(args)
+            .status();
+        match status {
+            Ok(st) => std::process::exit(st.code().unwrap_or(1)),
+            Err(e) => {
+                eprintln!("failed to run {py} -m shardiokv_calibrate: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // 2. Try `shardiokv-calibrate` on PATH (installed by the Python wheel).
+    if let Ok(st) = Command::new("shardiokv-calibrate").args(args).status() {
+        std::process::exit(st.code().unwrap_or(1));
+    }
+
+    // 3. Fall back to `python3 -m shardiokv_calibrate`.
+    if let Ok(st) = Command::new("python3")
+        .args(["-m", "shardiokv_calibrate"])
+        .args(args)
+        .status()
+        && (st.success() || st.code() == Some(2))
+    {
+        std::process::exit(st.code().unwrap_or(0));
+    }
+
+    eprintln!(
+        "shardiokv calibrate requires the Python calibrator package.\n\
+         Install it into your Python environment:\n\
+         \n  pip install \"shardiokv[calibrate]\"\n\
+         \nOr set SHARDIOKV_PYTHON=/path/to/venv/bin/python."
+    );
+    std::process::exit(1);
+}
+
+fn run_serve(args: &[String]) {
     let mut socket_path: Option<PathBuf> = None;
     let mut token_file: Option<PathBuf> = None;
     let mut l1_mib: u64 = 1024;
@@ -109,7 +571,7 @@ fn main() {
                 i += 1;
                 codec = match args.get(i).map(String::as_str) {
                     Some("passthrough") => CodecId::Passthrough,
-                    Some("fp8" | "fp8_e4m3") => CodecId::Fp8E4m3,
+                    Some("fp8" | "fp8_e4m3" | "fp8e4m3") => CodecId::Fp8E4m3,
                     Some("turboquant35") => CodecId::TurboQuant35,
                     Some("turboquant25") => CodecId::TurboQuant25,
                     Some("kvtc") => CodecId::KvtcPerLayer,
@@ -143,36 +605,56 @@ fn main() {
                 };
             }
             "-V" | "--version" => {
-                println!("shardiokv-daemon {}", env!("CARGO_PKG_VERSION"));
+                println!("shardiokv {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
             "-h" | "--help" => {
-                println!("{}", usage());
+                println!("{}", serve_usage());
                 return;
             }
             other => {
-                eprintln!("unknown argument: {other}\n{}", usage());
+                eprintln!("unknown argument: {other}\n{}", serve_usage());
                 std::process::exit(2);
             }
         }
         i += 1;
     }
 
-    let Some(socket_path) = socket_path else {
-        eprintln!("--socket is required\n{}", usage());
+    let socket_path = socket_path.or_else(default_socket_path).unwrap_or_else(|| {
+        eprintln!("--socket is required\n{}", serve_usage());
         std::process::exit(2);
+    });
+    if let Some(parent) = socket_path.parent()
+        && let Err(e) = ensure_owner_dir(parent)
+    {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+
+    let (token_path, auto_create_token) = match token_file {
+        Some(explicit) => (explicit, false),
+        None => match default_token_path() {
+            Some(def) => (def, true),
+            None => {
+                eprintln!("--token-file is required\n{}", serve_usage());
+                std::process::exit(2);
+            }
+        },
     };
-    let Some(token_file) = token_file else {
-        eprintln!("--token-file is required\n{}", usage());
-        std::process::exit(2);
-    };
-    let launch_token_hex = fs::read_to_string(&token_file)
-        .unwrap_or_else(|e| {
-            eprintln!("failed to read token file {}: {e}", token_file.display());
+    let launch_token_hex = if auto_create_token && !token_path.exists() {
+        generate_default_token(&token_path).unwrap_or_else(|e| {
+            eprintln!("{e}");
             std::process::exit(1);
         })
-        .trim()
-        .to_string();
+    } else {
+        fs::read_to_string(&token_path)
+            .unwrap_or_else(|e| {
+                eprintln!("failed to read token file {}: {e}", token_path.display());
+                std::process::exit(1);
+            })
+            .trim()
+            .to_string()
+    };
 
     let cfg = DaemonConfig {
         socket_path: socket_path.clone(),
@@ -193,18 +675,46 @@ fn main() {
     install_signal_handlers();
 
     let mut server = ShardioKvServer::start(cfg).unwrap_or_else(|e| {
-        eprintln!("failed to start shardiokv-daemon: {e}");
+        eprintln!("failed to start shardiokv: {e}");
         std::process::exit(1);
     });
     eprintln!(
-        "shardiokv-daemon {} listening on {}",
+        "shardiokv {} listening on {} (token: {})",
         env!("CARGO_PKG_VERSION"),
-        socket_path.display()
+        socket_path.display(),
+        token_path.display()
     );
 
     while !SHUTDOWN.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(100));
     }
-    eprintln!("shardiokv-daemon shutting down cleanly");
+    eprintln!("shardiokv shutting down cleanly");
     server.stop();
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let Some(first) = args.first().map(String::as_str) else {
+        println!("{}", top_usage());
+        return;
+    };
+
+    match first {
+        "-V" | "--version" | "version" => {
+            println!("shardiokv {}", env!("CARGO_PKG_VERSION"));
+        }
+        "-h" | "--help" | "help" => {
+            println!("{}", top_usage());
+        }
+        "serve" => run_serve(&args[1..]),
+        "status" => run_status(&args[1..]),
+        "purge" => run_purge(&args[1..]),
+        "calibrate" => run_calibrate(&args[1..]),
+        // Backwards compatibility: flags like `--socket ...` dispatch to `serve`.
+        flag if flag.starts_with('-') => run_serve(&args),
+        other => {
+            eprintln!("unknown command: {other}\n\n{}", top_usage());
+            std::process::exit(2);
+        }
+    }
 }

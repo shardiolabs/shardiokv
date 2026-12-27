@@ -16,11 +16,11 @@ All codecs are implemented natively in Rust inside `shardiokv-daemon` (with opti
 
 ## Calibrating `KvtcPerLayer` (`.skvcalib`)
 
-Generate a per-model PCA + bit-allocation calibration artifact once using `shardiokv-calibrate`:
+Generate a per-model PCA + bit-allocation calibration artifact once using `shardiokv calibrate`:
 
 ```bash
 pip install "shardiokv[calibrate]"
-shardiokv-calibrate \
+shardiokv calibrate \
   --model Qwen/Qwen3-1.7B \
   --output /var/lib/shardiokv/qwen3-1.7b.skvcalib \
   --target-ratio 16.0
