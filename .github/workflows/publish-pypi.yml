@@ -1,0 +1,61 @@
+# Manual PyPI wheel + sdist publish via OIDC Trusted Publishing.
+# Configure Trusted Publisher for shardiolabs/shardiokv (environment: pypi) on
+# https://pypi.org/manage/account/publishing/ before running with publish=true.
+name: Publish PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Upload to PyPI (leave false to build & smoke-test artifacts only)
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build sdist and pure-Python wheel
+        run: |
+          python3 -m venv "$RUNNER_TEMP/build-venv"
+          "$RUNNER_TEMP/build-venv/bin/pip" install --quiet build twine
+          "$RUNNER_TEMP/build-venv/bin/python" -m build --outdir dist .
+          "$RUNNER_TEMP/build-venv/bin/twine" check dist/*
+      - name: Smoke-test wheel in clean venv
+        run: |
+          python3 -m venv "$RUNNER_TEMP/smoke-venv"
+          "$RUNNER_TEMP/smoke-venv/bin/pip" install --no-deps dist/shardiokv-*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/smoke-venv/bin/shardiokv-calibrate" --help >/dev/null
+          "$RUNNER_TEMP/smoke-venv/bin/python" -c "import shardiokv_vllm.connector, shardiokv_sglang.hicache, shardiokv_trtllm, shardiokv_llamacpp, shardiokv_tensorfold, shardiokv_mlx, shardiokv_calibrate; print('PyPI wheel smoke OK')"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pypi-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: inputs.publish == true
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/p/shardiokv
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pypi-dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1

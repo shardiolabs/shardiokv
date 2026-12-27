@@ -81,6 +81,7 @@ actual="$work/actual"
     NOTICE \
     BUILDINFO \
     SHA256SUMS
+  git ls-files -- packaging/systemd
 } >"$work/files"
 {
   echo "$name/"
@@ -231,17 +232,42 @@ else
   fail "shipped ELFs leak builder paths: ${bin_leaks[*]}"
 fi
 
-# --- 6. install.sh roundtrip against file:// release -------------------------
+# --- 6. systemd unit invariants + install.sh roundtrip -----------------------
+service_value() {
+  awk -v key="$2" '
+    /^\[/ { section = $0; next }
+    section == "[Service]" && index($0, key "=") == 1 { value = substr($0, length(key) + 2) }
+    END { print value }' "$1"
+}
+for kind in user system; do
+  unit="packaging/systemd/$kind/shardiokv-daemon.service"
+  if [ ! -f "$unit" ]; then
+    fail "$unit missing"
+    continue
+  fi
+  unit_ok=1
+  [ "$(service_value "$unit" Type)" = simple ] || { fail "$unit: Type != simple"; unit_ok=0; }
+  [ "$(service_value "$unit" Restart)" = on-failure ] || { fail "$unit: Restart != on-failure"; unit_ok=0; }
+  [ "$(service_value "$unit" UMask)" = 0077 ] || { fail "$unit: UMask != 0077"; unit_ok=0; }
+  [ "$(service_value "$unit" NoNewPrivileges)" = yes ] || { fail "$unit: NoNewPrivileges != yes"; unit_ok=0; }
+  [ "$(service_value "$unit" RuntimeDirectoryMode)" = 0700 ] || { fail "$unit: RuntimeDirectoryMode != 0700"; unit_ok=0; }
+  [ "$(service_value "$unit" StateDirectoryMode)" = 0700 ] || { fail "$unit: StateDirectoryMode != 0700"; unit_ok=0; }
+  [ "$unit_ok" = 1 ] && pass "$unit invariants"
+done
+
 prefix="$work/install-prefix"
-if SHARDIOKV_INSTALL_BASE_URL="file://$release_dir" PREFIX="$prefix" \
-  sh packaging/install.sh --version "$version" >"$work/install.log" 2>&1; then
+unit_out="$work/units"
+if SHARDIOKV_INSTALL_BASE_URL="file://$release_dir" PREFIX="$prefix" UNIT_DIR="$unit_out" SYSTEMCTL=true \
+  sh packaging/install.sh --version "$version" --systemd >"$work/install.log" 2>&1; then
   if [ "$("$prefix/bin/shardiokv-daemon" --version)" = "shardiokv-daemon $version" ] &&
     [ -f "$prefix/lib/libshardiokv_client.so" ] &&
     [ -f "$prefix/include/shardiokv.h" ] &&
-    [ -x "$prefix/bin/shardiokv-llamacpp-slot" ]; then
-    pass "install.sh installs working daemon, C-ABI lib/header, and slot adapter"
+    [ -x "$prefix/bin/shardiokv-llamacpp-slot" ] &&
+    [ -f "$unit_out/shardiokv-daemon.service" ] &&
+    grep -q "^ExecStart=$prefix/bin/shardiokv-daemon " "$unit_out/shardiokv-daemon.service"; then
+    pass "install.sh --systemd installs working daemon, C-ABI lib/header, slot adapter, and rewritten unit"
   else
-    fail "install.sh finished but expected installed files or --version failed"
+    fail "install.sh --systemd finished but expected installed files or unit ExecStart check failed"
     cat "$work/install.log" >&2
   fi
 else
@@ -249,18 +275,19 @@ else
   cat "$work/install.log" >&2
 fi
 
-if PREFIX="$prefix" sh packaging/install.sh --uninstall >"$work/uninstall.log" 2>&1; then
+if PREFIX="$prefix" UNIT_DIR="$unit_out" SYSTEMCTL=true sh packaging/install.sh --uninstall >"$work/uninstall.log" 2>&1; then
   leftovers=()
   for p in \
     "$prefix/bin/shardiokv-daemon" \
     "$prefix/bin/shardiokv-llamacpp-slot" \
     "$prefix/lib/libshardiokv_client.so" \
     "$prefix/include/shardiokv.h" \
-    "$prefix/share/shardiokv"; do
+    "$prefix/share/shardiokv" \
+    "$unit_out/shardiokv-daemon.service"; do
     [ -e "$p" ] && leftovers+=("$p")
   done
   if [ "${#leftovers[@]}" -eq 0 ]; then
-    pass "install.sh --uninstall cleanly removes all installed files"
+    pass "install.sh --uninstall cleanly removes all installed files and systemd unit"
   else
     fail "install.sh --uninstall left files behind: ${leftovers[*]}"
   fi

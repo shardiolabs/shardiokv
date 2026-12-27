@@ -1,0 +1,61 @@
+# Benchmarks & Qualification Receipts
+
+**Honest qualification rule:** CPU and synthetic unit tests are **never** counted as live GPU qualification. Every measurement below states the exact hardware, engine version, model, and whether it ran live end-to-end or in a microbenchmark.
+
+---
+
+## 1. Live GPU — vLLM `0.36.0` on RTX 4090 Laptop (`Qwen/Qwen3-1.7B`)
+
+Verified end-to-end with `enable_prefix_caching=False` (forcing all prefix hits through `shardiokv-daemon`), chunk 0 verbatim sink protection:
+
+| Codec | Raw → Stored | Overall / Compressed Ratio | External Hits | Recall | Cross-Salt Leaks | Decode p50 |
+|---|---:|---:|---:|---:|---:|---:|
+| `Passthrough` | 95.42 MB → 95.42 MB | `1.00×` / `1.00×` | 364/364 | Exact | 0 | ~0.05 ms |
+| `TurboQuant35` (zero-calib, Rust CPU) | 95.42 MB → 29.02 MB | **`3.29×`** / **`4.06×`** | 364/364 | Exact | 0 | 3.02 ms |
+| `KvtcPerLayer` (`16×` calib, **cuBLAS**) | 95.42 MB → **12.51 MB** | **`7.63×`** / **`17.04×`** | 364/364 | Exact | 0 | **0.85 ms** |
+| `KvtcPerLayer` + `0600` L2 NVMe spill (`--l1-mib 8`) | — | **`5.34×`** / **`19.35×`** | 196/196 | Exact | 0 | — |
+
+- **`kv_cache_dtype=fp8`:** `224/224` bit-exact hits (`112 MB`), `0` leaks.
+- **`cumem` deep-park `sleep`/`wake_up`:** `8.12 GiB → 0.45 GiB` VRAM, `0.33 s` wake, auto-re-registered `memfd` pools, `196/196` warm hits, synchronous `PURGE(Salt)` removed `196` chunks (`0` post-purge hits).
+
+---
+
+## 2. Live GPU — Keystone Standalone + Published `shardiokv v0.1.0` + vLLM `0.36.0` (RTX 4090)
+
+End-to-end orchestrated deployment (`Qwen/Qwen3-0.6B`, `TurboQuant35`, `pool_mib: 512`):
+- Supervised `shardiokv-daemon 0.1.0` spawned via `keystone deploy model --activate --wait`.
+- **264.2 MB raw KV → 84.4 MB compressed (`3.13×`)**, `encode_p50 = 29.5 ms`, exact passkey recall (`ALPHA-0042-OMEGA`, `ALPHA-0073-OMEGA`).
+- `keystone stop deployment`: **0 orphan daemons**, GPU memory returned to `109 MiB` idle.
+
+---
+
+## 3. Live GPU — GB10 Unified Memory (`aarch64`, 121 GiB)
+
+- **Qwen4-35B-A3B-NVFP4 (vLLM `0.35.0`, 30 GDN + 10 QSA + PLE hybrid):**
+  - 5-turn 38K agentic coding + subagent fork ([gb10-qwen4-35b-agentic-before-after.json](../../bench/e2e_before_after/results/gb10-qwen4-35b-agentic-before-after.json)):
+  - **5/5 exact pass**, **`28.36 s`** total vs `61.96 s` raw (`41.13 s` steady-state), **`6,916 tok/s` (`1.88×`)** on the T5 subagent fork, **`461 MB`** across 4 branching checkpoints (**`6.47×`** vs naive), `0` cross-salt leaks.
+- **Qwen3.8-27B-NVFP4 (vLLM `0.35.0`, 16 full-attn + 48 GDN hybrid):**
+  - 4K–32K prefix reuse + 4-tenant 48K GPU LRU thrash ([gb10-qwen38-27b-before-after.json](../../bench/e2e_before_after/results/gb10-qwen38-27b-before-after.json)).
+
+---
+
+## 4. Live GPU — SGLang `1.0.1` & `llama.cpp` `v1.2.0` (RTX 4090)
+
+- **SGLang `1.0.1` (`ShardioHiCacheStorage` dynamic L3, `Qwen/Qwen3-1.7B`):**
+  - BF16: **`4.33×`** (`58.22 MB / 252 MB`), `21/21` warm L3 hits after `/flush_cache`.
+  - `fp8_e4m3`: `35/35` bit-exact hits (`126 MB`).
+- **`llama.cpp` `v1.2.0` (`llama-server`):**
+  - `LFM2.5-24B-A2B-Q4_0` via C++17 `shardiokv-llamacpp-slot`: `24.70 MB` saved in `98.7 ms`, restored in `104.6 ms`, **`4.4×`** prefill speedup (`380.7 ms → 86.9 ms`), `0` leaks.
+  - `Qwen3-0.6B-Q8_0.gguf` via `ShardioLlamaCppBridge`: saved `232.6 MB` (`2,028` tokens), killed and restarted `llama-server` completely cold, rejected wrong `cache_salt`, restored `2,028` tokens in **`54.3 ms`**, warm request hit **`cache_n = 2,000`** (`prompt_n = 5` vs `2,005` cold) with exact passkey recall.
+
+---
+
+## 5. `v0.2` Codecs, CUDA IPC & Phase 2 Sparse Microbenchmarks
+
+- **Live RTX 4090 `CUDA IPC` + `Fp8E4m3` / `TurboQuant25` (`test_cuda_ipc_and_codecs_e2e.py`):**
+  - Cross-process GPU-to-GPU IPC (`PoolKind::CudaIpc`) verified via zero-SDK `dlopen`.
+  - `Fp8E4m3`: **`1.97×`**, `cos = 0.99966`.
+  - `TurboQuant25`: **`5.44×`**, `cos = 0.98253`.
+- **Synthetic Phase 2 Sparse (`Super-Box B=64` + `DC-Box B=16`, *not yet live-served in vLLM*):**
+  - Exact Top-UB branch-and-bound at 1M tokens: **`4.78 ms`** (`5.30×–6.01×` faster scan, `99.99%` leaf pruning, `0` underestimation).
+  - Double-buffered async NVMe prefetch at 64K tokens (RTX 4090): `71.98 ms → 1.19 ms` p99 visible stall (**`60.66×`** reduction).

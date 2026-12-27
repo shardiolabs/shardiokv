@@ -1,0 +1,51 @@
+# Codecs, CUDA IPC & Tuning
+
+## Codec Selection Guide
+
+All codecs are implemented natively in Rust inside `shardiokv-daemon` (with optional runtime-`dlopen` cuBLAS acceleration for `KvtcPerLayer`). Lossy codecs apply **only** to `Channel::AttentionKv`; `Channel::RecurrentState` and `Channel::SinkOrTail` are always stored losslessly (`Passthrough`).
+
+| Codec (`--codec` / wire name) | Calibration Required? | Measured Compression (BF16) | Fidelity | Best For |
+|---|---|---|---|---|
+| `passthrough` (`Passthrough`) | No | `1.00×` | Bit-exact | Debugging, already-quantized FP8/NVFP4 KV caches, opaque slot blobs (`llama.cpp`, `TensorFold`) |
+| `fp8e4m3` (`Fp8E4m3`) | No | `~1.97×` | `cos = 0.99966` | Lowest-overhead ~2× compression with near-lossless accuracy |
+| `turboquant35` (`TurboQuant35`, default) | No | `3.29×–4.33×` | Exact passkey recall | General default: zero calibration, strong 3–4× compression across models |
+| `turboquant25` (`TurboQuant25`) | No | `~5.44×` | `cos = 0.98253` | High-density multi-tenant host RAM when calibration is impractical |
+| `kvtc` (`KvtcPerLayer`) | Yes (`.skvcalib`) | `7.63×` overall / `17×–19×` non-sink | Exact passkey recall (`0.85 ms` cuBLAS p50) | Maximum compression for long-lived production models |
+
+---
+
+## Calibrating `KvtcPerLayer` (`.skvcalib`)
+
+Generate a per-model PCA + bit-allocation calibration artifact once using `shardiokv-calibrate`:
+
+```bash
+pip install "shardiokv[calibrate]"
+shardiokv-calibrate \
+  --model Qwen/Qwen3-1.7B \
+  --output /var/lib/shardiokv/qwen3-1.7b.skvcalib \
+  --target-ratio 16.0
+```
+
+Then start the daemon with `--codec kvtc --kvtc-calib /var/lib/shardiokv/qwen3-1.7b.skvcalib`:
+- `--kvtc-device auto` (default): uses `dlopen` `libcublas.so` when a GPU is available, falling back to CPU.
+- `--kvtc-device cpu`: keeps `shardiokv-daemon` 100% CPU-only so it never creates a CUDA context on GPU 0 (recommended when running alongside deep-parked GPU engines such as Keystone `residency: deep`).
+- `--kvtc-device cuda`: forces cuBLAS acceleration.
+
+The daemon computes the SHA-256 digest of the `.skvcalib` file and returns it in `HelloAck`; connectors bind chunk keys to that exact `calib_digest` so swapping calibration files never serves mismatched projections.
+
+---
+
+## Data-Plane Transport: `memfd` vs. Zero-SDK `CUDA IPC`
+
+| Transport | How It Works | When to Use |
+|---|---|---|
+| **`memfd` (`SCM_RIGHTS`)** | Engine writes contiguous host slab into an anonymous Linux `memfd`; daemon `mmap`s it zero-copy with `fstat` size guards. | Default on all Linux hosts, unified memory (DGX Spark / GB10), CPU-only daemon (`--kvtc-device cpu`), or multi-container mounts. |
+| **`CUDA IPC` (`PoolKind::CudaIpc`, `v0.2`)** | Engine exports a 64-byte `cudaIpcMemHandle_t` + allocation offset via stdlib `ctypes` (`libcudart.so` + `libcuda.so.1`); daemon opens GPU memory directly via runtime `dlopen` (zero CUDA SDK required at compile time). | Discrete GPUs where you want direct GPU-to-daemon DMA without an intermediate host `memfd` copy. Automatically falls back to `memfd` if CUDA IPC is unavailable. |
+
+---
+
+## Sizing L1 DRAM and L2 NVMe
+
+- **`--l1-mib <N>`**: Hard cap on compressed bytes held in L1 DRAM (true LRU eviction, protected by a 5-second `BatchExists → StartLoad` pin lease so an evicted chunk is never dropped mid-fetch).
+- **`--per-salt-mib <N>`**: Optional hard cap per `cache_salt` so no single tenant can evict another tenant's hot prefix cache.
+- **`--l2-dir <path>` + `--l2-max-mib <N>`**: Optional L2 NVMe spillover. Evicted L1 chunks spill atomically (`temp + rename`, mode `0600`) with `POSIX_FADV_DONTNEED` to avoid polluting the Linux page cache. Orphan temporary files are swept automatically on daemon startup.

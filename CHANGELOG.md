@@ -2,6 +2,21 @@
 
 All notable changes to `shardiokv` are documented in this file.
 
+## [0.2.0] - 2026-12-26
+
+### Added
+- **Zero-SDK `CUDA IPC` pools (`PoolKind::CudaIpc`)**: runtime-`dlopen` `libcudart.so` + `libcuda.so.1` GPU-to-daemon IPC pools with zero compile-time CUDA SDK dependency, plus automatic `memfd` fallback.
+- **Native Rust `Fp8E4m3` (`~1.97×`, `cos=0.99966`) and `TurboQuant25` (`~5.44×`, `cos=0.98253`) codecs** alongside `Passthrough`, `TurboQuant35`, and `KvtcPerLayer`.
+- **Expanded zero-ABI engine connectors** in the pure-Python `shardiokv` wheel:
+  - `shardiokv_trtllm`: NVIDIA TensorRT-LLM PyTorch backend `KvCacheConnectorScheduler` + `KvCacheConnectorWorker` (`memfd` + `CUDA IPC`, `cache_salt`).
+  - `shardiokv_llamacpp`: `ShardioLlamaCppBridge` coordinating `llama-server --slot-save-path` with `shardiokv-daemon` (live RTX 4090 verified across full cold server restart).
+  - `shardiokv_tensorfold`: `ShardioTensorFoldBridge` syncing/hydrating `tensorfold-native --prompt-cache-disk` snapshots with atomic `0600` SHA-256 restore and `purge_salt`.
+  - `shardiokv_mlx`: `ShardioMlxCache` hybrid attention (compressed) + recurrent (lossless) prompt-cache adapter for Apple Silicon `mlx-lm`.
+- **Standalone product packaging & documentation**:
+  - Hardened `systemd` user & system service units (`packaging/systemd/{user,system}/shardiokv-daemon.service`) + `install.sh --systemd` and unit invariant verification.
+  - Multi-stage non-root `Dockerfile`, manual multi-arch GHCR container workflow (`.github/workflows/container.yml`), and OIDC PyPI Trusted Publishing workflow (`.github/workflows/publish-pypi.yml`).
+  - Complete operator documentation (`docs/guide/{install,engines,codecs-and-tuning,security-and-isolation,benchmarks}.md`) and copy-paste examples under `examples/`.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

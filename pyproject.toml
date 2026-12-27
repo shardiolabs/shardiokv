@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shardiokv"
-version = "0.1.0"
-description = "Engine-independent Python connectors (vLLM, SGLang, HiSparse) and KVTC calibration CLI for shardiokv-daemon"
+version = "0.2.0"
+description = "Engine-independent Python connectors (vLLM, SGLang, TensorRT-LLM, llama.cpp, TensorFold, MLX, HiSparse) and KVTC calibration CLI for shardiokv-daemon"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
@@ -24,4 +24,12 @@ package-dir = { "" = "python" }
 
 [tool.setuptools.packages.find]
 where = ["python"]
-include = ["shardiokv_vllm*", "shardiokv_sglang*", "shardiokv_calibrate*"]
+include = [
+    "shardiokv_vllm*",
+    "shardiokv_sglang*",
+    "shardiokv_trtllm*",
+    "shardiokv_llamacpp*",
+    "shardiokv_tensorfold*",
+    "shardiokv_mlx*",
+    "shardiokv_calibrate*",
+]
