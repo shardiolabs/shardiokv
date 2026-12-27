@@ -24,6 +24,18 @@ Add `shardiokv proxy` in front of vLLM to automatically isolate tenants by API k
 shardiokv proxy --listen 127.0.0.1:8080 --upstream http://127.0.0.1:8000 --engine vllm --salt-from-bearer
 ```
 
+### Constant-VRAM Sparse Offload (`shardiokv run --sparse`)
+
+For long contexts that would otherwise exhaust GPU VRAM (32K–128K+ tokens), pass `--sparse`:
+
+```bash
+shardiokv run --sparse -- vllm serve Qwen/Qwen3-0.6B --max-model-len 40960
+```
+
+`shardiokv run --sparse` registers Shardio KV's vLLM attention plugin (`--attention-backend CUSTOM` via `vllm.general_plugins`), caps vLLM's internal KV pool to `--kv-cache-mib` (default `64 MiB`), spills cold KV blocks to `0600` packed NVMe segments (`Fp8E4m3` by default), and retrieves only the relevant blocks asynchronously on decode. Tunables: `--sparse-sink` (default `64`), `--sparse-recent` (default `512`), `--sparse-max-blocks` (default `48`), `--sparse-refresh` (default `8`), and `--kv-cache-mib` (default `64`).
+
+> **Tradeoffs:** Use default `shardiokv run` when your active context fits comfortably in VRAM and you want full-KV speed and exactness. Use `--sparse` when long-context KV cache would otherwise OOM your GPU; initial prefill and decode are slower than in-VRAM full KV, and sparse retrieval may miss some needles compared to full attention.
+
 *(Need explicit flags for an orchestrator or `systemd` service? Run `shardiokv run --dry-run -- vllm serve ...` to inspect the exact `--kv-transfer-config` JSON, or pass `--attach` to connect to an existing `shardiokv serve` daemon.)*
 
 Key features:

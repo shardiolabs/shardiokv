@@ -44,6 +44,7 @@ Run `shardiokv doctor` to check your binary, CUDA runtime libraries, and Python 
 | Goal | Command | Notes |
 |---|---|---|
 | Quick single-command trial with vLLM or SGLang | `shardiokv run -- vllm serve ...` | Starts a private temporary daemon; exits cleanly when the engine exits. |
+| Flat-VRAM long-context serving with vLLM | `shardiokv run --sparse -- vllm serve ...` | Keeps active GPU KV memory constant as context grows by spilling cold blocks to NVMe and retrieving relevant blocks on demand. |
 | Keep cache across engine restarts & inspect `shardiokv status` | `shardiokv serve` + `shardiokv run --attach -- ...` | Plain `shardiokv status` / `doctor` talk to the default `shardiokv serve` socket automatically. |
 | Transparent `llama.cpp` KV persistence across restarts (zero Python) | `shardiokv serve` + `shardiokv proxy --engine llamacpp` | Saves and restores `llama-server` slots automatically behind an OpenAI-compatible HTTP endpoint. |
 | Multi-tenant `cache_salt` from API keys in front of vLLM | `shardiokv proxy --engine vllm --salt-from-bearer` | Derives a non-reversible BLAKE3 `cache_salt` from `Authorization: Bearer <key>`. *(Cache isolation only — not client authentication.)* |
@@ -129,4 +130,4 @@ Now test persistence across a **full cold server restart**:
 - [Installation & systemd](install.md) — run `shardiokv serve` as a background user or system service.
 - [Engine Integrations](engines.md) — SGLang, TensorFold, TensorRT-LLM, MLX, and C-ABI details.
 - [Codecs, CUDA IPC & Tuning](codecs-and-tuning.md) — pick between `passthrough`, `fp8`, `turboquant35`, `turboquant25`, and calibrated `kvtc`.
-- [Benchmarks & Receipts](benchmarks.md) — live GPU numbers and Phase 2 sparse-offload tradeoffs.
+- [Benchmarks & Receipts](benchmarks.md) — live GPU numbers and sparse-offload tradeoffs.

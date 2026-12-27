@@ -50,19 +50,33 @@ End-to-end orchestrated deployment (`Qwen/Qwen3-0.6B`, `TurboQuant35`, `pool_mib
 
 ---
 
-## 5. Live GPU — Phase 2 Constant-VRAM Sparse Offload (`v0.4.0`, RTX 4090, Frozen `Qwen3-0.6B`)
+## 5. Live GPU — Constant-VRAM Sparse Offload (RTX 4090, Frozen `Qwen3-0.6B`)
+
+### Live `vLLM 0.36.0` via `shardiokv run --sparse`
+
+Verified end-to-end against unmodified `vllm serve` over the OpenAI `/v1/completions` and `/v1/chat/completions` APIs (`--kv-cache-memory-bytes 67108864`, `Fp8E4m3` packed `.sseg` NVMe with `POSIX_FADV_DONTNEED`, 8 dedicated async prefetch banks):
+
+| Context | Mode | Total GPU VRAM (`nvidia-smi`) | Cold NVMe (`Fp8`) | Elapsed | Notes |
+|---|---|---:|---:|---:|---|
+| **Boot / Short** | `shardiokv run --sparse` | `2,007 MiB` | `0 MiB` | `0.08 s` | `--max-model-len 131072` (YaRN 4×) boots on 16 GiB GPU |
+| **32K (`32,071` tok)** | `shardiokv run --sparse` | **`2,485 MiB`** | `1,750.3 MiB` | `21.72 s` | Flat VRAM |
+| **64K (`64,064` tok)** | `shardiokv run --sparse` | **`2,485 MiB`** (flat) | `3,528.2 MiB` | `45.14 s` | `0 MiB` VRAM growth; slot recycled & old `.sseg` purged |
+| **120K (`120,072` tok)** | `shardiokv run --sparse` | **`2,485 MiB`** (flat) | `6,639.5 MiB` | `99.44 s` | `0 MiB` VRAM growth (theoretical 128K full KV = `14.0 GiB`) |
+| **~30K ChatML (native)** | `shardiokv run --sparse --sparse-refresh 8` | **`2,461 MiB`** | `1,585.0 MiB` | `23.4–24.9 s` | Exact needle recall at 15% (`COBALT-8841-RIDGE`) & 80% (`QUARTZ-2073-EAST`) + absent-fact refusal; 50% needle missed (`2/3` needles + absent guard). GPU returned to `109 MiB` idle on shutdown. |
+
+### Standalone Hugging Face Benchmark Receipts (`ShardioSparseCache`)
 
 Reproducible receipts in [benchmarks/receipts/phase2_live_receipt.json](../../benchmarks/receipts/phase2_live_receipt.json), verified via `python3 benchmarks/verify_receipts.py` (`ShardioSparseCache` + per-head outward-rounded `Super-Box`/`DC-Box` + packed `.sseg` `0600` NVMe `POSIX_FADV_DONTNEED` + `Fp8E4m3`):
 
 | Context | Mode | Active GPU KV | Reduction vs Full-KV | Peak GPU VRAM | Cold NVMe (`Fp8`) | `DC-Box` Prune | Decode `tok/s` | `p99 ms` | Accuracy |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|
 | **32K** | Stock Full-KV | `3,584.0 MiB` | `1.0×` | `5,327.0 MiB` | `0` | `0%` | `35.0` | `69.3 ms` | `4/4` needles, multi-hop ✓, absent ✓ |
-| **32K** | Phase 2 (sync) | `147.1 MiB` | **`24.4×`** | `2,191.0 MiB` | `1,793.0 MiB` (`1.97×`) | `97.62%` | `22.1` | `511.7 ms` | — |
-| **32K** | **Phase 2 (async stagger)** | **`147.7 MiB`** | **`24.3×`** | **`2,191.0 MiB`** (`-58.9%`) | `1,809.0 MiB` (`1.97×`) | **`97.63%`** | `20.2` | **`110.3 ms`** (`4.64×` vs sync) | `3/4` needles, multi-hop ✓, absent ✓ |
-| **64K** | **Phase 2 (async stagger)** | **`147.3 MiB`** | **`48.6×`** | **`2,191.0 MiB`** (flat) | `3,613.5 MiB` (`1.97×`) | **`98.82%`** | `25.1` | **`83.9 ms`** | Unmeasured |
-| **128K** | **Phase 2 (async stagger)** | **`147.1 MiB`** | **`97.5×`** | **`2,191.0 MiB`** (flat) | `7,252.9 MiB` (`1.97×`) | **`99.41%`** | `21.9` | `141.7 ms` | Unmeasured |
+| **32K** | Sparse (sync) | `147.1 MiB` | **`24.4×`** | `2,191.0 MiB` | `1,793.0 MiB` (`1.97×`) | `97.62%` | `22.1` | `511.7 ms` | — |
+| **32K** | **Sparse (async stagger)** | **`147.7 MiB`** | **`24.3×`** | **`2,191.0 MiB`** (`-58.9%`) | `1,809.0 MiB` (`1.97×`) | **`97.63%`** | `20.2` | **`110.3 ms`** (`4.64×` vs sync) | `3/4` needles, multi-hop ✓, absent ✓ |
+| **64K** | **Sparse (async stagger)** | **`147.3 MiB`** | **`48.6×`** | **`2,191.0 MiB`** (flat) | `3,613.5 MiB` (`1.97×`) | **`98.82%`** | `25.1` | **`83.9 ms`** | Unmeasured |
+| **128K** | **Sparse (async stagger)** | **`147.1 MiB`** | **`97.5×`** | **`2,191.0 MiB`** (flat) | `7,252.9 MiB` (`1.97×`) | **`99.41%`** | `21.9` | `141.7 ms` | Unmeasured |
 
-> **Important tradeoffs:** `97.5×` compares active GPU KV (`147.1 MiB`) against a theoretical `14,336 MiB` (`14.0 GiB`) full KV cache at 128K (not total VRAM). `4.64×` compares asynchronous staggered refresh (`110.3 ms`) against synchronous sparse refresh (`511.7 ms`) at 32K; standard full-KV decode at 32K still had lower p99 latency (`69.3 ms`) and faster initial prefill (`4.82 s` vs `23.76 s`). This benchmark uses the separate Hugging Face `ShardioSparseCache` adapter and is not enabled by ordinary `shardiokv run`.
+> **Important tradeoffs:** `97.5×` compares active GPU KV (`147.1 MiB`) against a theoretical `14,336 MiB` (`14.0 GiB`) full KV cache at 128K (not total VRAM). `4.64×` compares asynchronous staggered refresh (`110.3 ms`) against synchronous sparse refresh (`511.7 ms`) at 32K; when full KV fits in VRAM, standard full-KV decode still has lower p99 latency (`69.3 ms`), faster initial prefill (`4.82 s` vs `23.76 s`), and higher needle recall.
 
 ---
 
@@ -72,6 +86,6 @@ Reproducible receipts in [benchmarks/receipts/phase2_live_receipt.json](../../be
   - Cross-process GPU-to-GPU IPC (`PoolKind::CudaIpc`) verified via zero-SDK `dlopen`.
   - `Fp8E4m3`: **`1.97×`**, `cos = 0.99966`.
   - `TurboQuant25`: **`5.44×`**, `cos = 0.98253`.
-- **Synthetic Phase 2 Sparse (`Super-Box B=64` + `DC-Box B=16`, *not yet live-served in vLLM*):**
+- **Synthetic Sparse Index Microbenchmarks (`Super-Box B=64` + `DC-Box B=16`):**
   - Exact Top-UB branch-and-bound at 1M tokens: **`4.78 ms`** (`5.30×–6.01×` faster scan, `99.99%` leaf pruning, `0` underestimation).
   - Double-buffered async NVMe prefetch at 64K tokens (RTX 4090): `71.98 ms → 1.19 ms` p99 visible stall (**`60.66×`** reduction).

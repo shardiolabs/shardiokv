@@ -18,7 +18,7 @@ It works independently of Keystone. The native binary runs without Python, and t
 - **Store more cached prompts in the same RAM:** In a live `vLLM 0.36.0` test with `Qwen3-0.6B`, the default `TurboQuant35` codec compressed **205.5 MB down to 70.7 MB** (`2.91×`, zero calibration), and calibrated `KvtcPerLayer` reached `7.63×` overall (`17×–19×` on compressed non-sink chunks) on `Qwen3-1.7B`.
 - **Safe on hybrid models by construction:** Full-attention `(K, V)` layers use the configured codec while recurrent/SSM/linear-attention states (`Qwen3.5`, `Qwen4`, `Nemotron-H`, `LFM2`, `Mamba`) and attention sinks ride lossless channels where lossy codecs are refused.
 - **Keep your engine environment simpler:** The Python connector wheel has zero required dependencies and ships no compiled PyTorch extensions, so upgrading your engine does not require rebuilding a KV extension. (Check the tested engine versions below before upgrading.)
-- **Explore longer contexts (Phase 2 sparse offload):** In a separate Hugging Face `Qwen3-0.6B` benchmark on an RTX 4090 Laptop GPU, sparse offload kept active GPU KV near **147 MiB** at 32K, 64K, and 128K tokens (compared to 3,584 MiB at 32K and a theoretical 14,336 MiB / 14.0 GiB full cache at 128K). Sparse offload uses a separate setup and carries speed and accuracy tradeoffs; see [docs/guide/benchmarks.md](docs/guide/benchmarks.md).
+- **Run longer contexts in flat VRAM (`shardiokv run --sparse`):** Pass `--sparse` with vLLM to keep active GPU KV memory flat as prompts grow. In live `vLLM 0.36.0` tests (`Qwen3-0.6B` on an RTX 4090 Laptop GPU), total VRAM stayed flat at **2,485 MiB** from 32K to 120K tokens while cold blocks spilled to NVMe (where a full 128K KV cache needs 14.0 GiB on its own). Sparse offload has prefill, decode speed, and retrieval tradeoffs; see [docs/guide/benchmarks.md](docs/guide/benchmarks.md).
 
 *Results depend on your model, engine, hardware, and workload.*
 
@@ -64,6 +64,7 @@ Want cached prompts to survive an engine restart, or want to watch live cache me
 | What you want | Start with | What you need |
 |---|---|---|
 | Try external caching with vLLM or SGLang | `shardiokv run -- <engine cmd>` | Native binary + Python wheel. The temporary cache service exits with your engine. |
+| Run long contexts in flat GPU VRAM with vLLM | `shardiokv run --sparse -- vllm serve ...` | Native binary + Python wheel. Offloads cold KV blocks to NVMe and retrieves relevant blocks on demand (trades speed and some retrieval recall for flat VRAM). |
 | Keep cached prompts across engine restarts & check `shardiokv status` | `shardiokv serve` (or `systemd` unit), then `shardiokv run --attach -- <engine cmd>` | Keep the same `shardiokv serve` process running. Entries remain subject to L1/L2 eviction; restarting `shardiokv` clears the cache. |
 | Restore `llama.cpp` prompt data after restarting `llama-server` | `shardiokv serve --codec passthrough` + `shardiokv proxy --engine llamacpp` | Native binary, running `llama-server --slots --slot-save-path ...`, and a shared slot directory. **No Python wheel needed.** |
 | Derive per-tenant `cache_salt` from vLLM client API keys | `shardiokv proxy --engine vllm --salt-from-bearer` | A running vLLM server configured with the connector. *(Derives cache isolation keys; not client authentication.)* |
@@ -83,7 +84,7 @@ Want cached prompts to survive an engine restart, or want to watch live cache me
 | **SGLang `1.0.1`** (`shardiokv_sglang`) | **Supported** | Live RTX 4090 (`Qwen3-1.7B` BF16 `4.33×` & `fp8_e4m3` bit-exact dynamic `HiCacheStorage` L3). *Deployment-scoped cache; per-request `cache_salt` awaits upstream SGLang support.* |
 | **`llama.cpp` `v1.2.0`** (`shardiokv proxy`, `shardiokv-llamacpp-slot`, `shardiokv_llamacpp`) | **Supported** | Live RTX 4090 against unmodified `llama-server`: `shardiokv proxy --engine llamacpp --salt-from-bearer` transparently restored `1,937` tokens across a full cold server restart (`77.9 ms → 26.6 ms`, cross-tenant Bearer miss); C++17 CLI `4.4×` prefill speedup on `LFM2.5-24B-A2B-Q4_0` |
 | **Zero-SDK `CUDA IPC` + `Fp8E4m3` / `TurboQuant25`** | **Verified** | Live RTX 4090 cross-process GPU-to-GPU IPC (`PoolKind::CudaIpc`) and `Fp8E4m3` (`1.97×`, `cos=0.99966`) / `TurboQuant25` (`5.44×`, `cos=0.98253`) |
-| **Phase 2 Sparse Offload (`ShardioSparseCache`)** | **Live Benchmark** | Separate Hugging Face `Qwen3-0.6B` RTX 4090 benchmark (`32K → 64K → 128K`): flat `147.1–147.7 MiB` active GPU KV (`97.5×` smaller than 14,336 MiB / 14.0 GiB theoretical full KV at 128K), flat `2,191 MiB` peak GPU VRAM, `99.41%` pruning, `3/4` needles + multi-hop + absent-fact at 32K ([benchmarks/verify_receipts.py](benchmarks/verify_receipts.py)). *Not enabled by `shardiokv run`; live 1M vLLM `HiSparseConnector` serving still in progress.* |
+| **Constant-VRAM Sparse Offload (`shardiokv run --sparse` & `ShardioSparseCache`)** | **Supported (vLLM) / Verified** | Live `vLLM 0.36.0` (`Qwen3-0.6B` on RTX 4090 via `shardiokv run --sparse`): flat `2,485 MiB` total VRAM across `32K → 64K → 120K` tokens (`6.48 GiB` FP8 cold NVMe), exact needle recall at 15% & 80% depth + absent-fact refusal at ~30K ChatML. Standalone HF benchmark (`32K → 128K`): flat `147.1–147.7 MiB` active GPU KV (`97.5×` smaller than 14.0 GiB theoretical full KV at 128K), `99.41%` pruning ([benchmarks/verify_receipts.py](benchmarks/verify_receipts.py)). |
 
 ### Preview (Daemon-E2E Unit-Tested — Live Target-Engine GPU Run Pending)
 
@@ -104,7 +105,7 @@ Want cached prompts to survive an engine restart, or want to watch live cache me
 | [Engine Integrations](docs/guide/engines.md) | Setup & examples for vLLM, SGLang, `llama.cpp`, `TensorFold`, `TensorRT-LLM`, `MLX`, and C-ABI |
 | [Codecs, CUDA IPC & Tuning](docs/guide/codecs-and-tuning.md) | `Passthrough`, `Fp8E4m3`, `TurboQuant35`, `TurboQuant25`, `KvtcPerLayer` calibration, L1/L2 NVMe sizing |
 | [Security & Isolation](docs/guide/security-and-isolation.md) | `0700`/`0600` UDS auth, `cache_salt`, hard per-salt quotas, `PurgeScope`, `retention: zero`, systemd hardening |
-| [Benchmarks & Receipts](docs/guide/benchmarks.md) | Live RTX 4090 & GB10 measurements, hybrid Qwen4-35B-A3B agentic flows, Phase 2 sparse receipts |
+| [Benchmarks & Receipts](docs/guide/benchmarks.md) | Live RTX 4090 & GB10 measurements, hybrid Qwen4-35B-A3B agentic flows, constant-VRAM sparse offload receipts |
 | [Architecture & Wire Protocol](docs/ARCHITECTURE.md) | Wire protocol v1, canonical BLAKE3 keys, codec math, isolation invariants |
 | [Releasing & Verification](docs/operations/releasing.md) | Reproducible builds, `scripts/ci-local.sh`, `scripts/verify-packaging.sh` |
 | [Current Status](docs/runbooks/current-status.md) | Authoritative status ledger (live-qualified vs. preview vs. roadmap) |
@@ -116,7 +117,7 @@ Want cached prompts to survive an engine restart, or want to watch live cache me
 - `crates/shardiokv-daemon`: Standalone Rust `shardiokv` CLI & daemon (`run`, `proxy`, `serve`, `status`, `purge`, `doctor`, `calibrate`), L1 LRU + L2 NVMe spillover, native codecs, zero-SDK `dlopen` `CUDA IPC` + cuBLAS, packed `.sseg` sparse store.
 - `crates/shardiokv-capi` + `include/shardiokv.h` + `cpp/shardiokv_llamacpp/`: Zero-Python C-ABI library (`libshardiokv_client.so`) and C++17 `llama-server` slot CLI.
 - `python/`: Zero-ABI pure-Python connectors (`shardiokv_vllm`, `shardiokv_sglang`, `shardiokv_trtllm`, `shardiokv_llamacpp`, `shardiokv_tensorfold`, `shardiokv_mlx`, `shardiokv_calibrate`).
-- `benchmarks/`: Live GPU Phase 2 benchmark (`phase2_live_receipts.py`), receipts, and automated verifier (`verify_receipts.py`).
+- `benchmarks/`: Live GPU constant-VRAM sparse offload benchmark (`phase2_live_receipts.py`), receipts, and automated verifier (`verify_receipts.py`).
 - `packaging/` & `examples/`: Reproducible tarball builder, POSIX `install.sh`, hardened `systemd` units, and runnable engine scripts.
 
 ## License
