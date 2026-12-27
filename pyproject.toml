@@ -19,6 +19,9 @@ calibrate = ["numpy>=1.24", "torch>=2.1", "transformers>=4.40"]
 [project.scripts]
 shardiokv-calibrate = "shardiokv_calibrate.cli:main"
 
+[project.entry-points."vllm.general_plugins"]
+shardiokv_sparse = "shardiokv_vllm.plugin:register"
+
 [tool.setuptools]
 package-dir = { "" = "python" }
 
