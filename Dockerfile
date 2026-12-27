@@ -13,7 +13,7 @@ COPY include ./include
 COPY cpp ./cpp
 
 RUN cargo build --release --locked -p shardiokv-daemon -p shardiokv-capi \
-    && strip --strip-all target/release/shardiokv-daemon \
+    && strip --strip-all target/release/shardiokv \
     && strip --strip-unneeded target/release/libshardiokv_client.so \
     && g++ -O2 -std=c++17 -Wall -Wextra -Iinclude \
          -o target/release/shardiokv-llamacpp-slot \
@@ -33,7 +33,9 @@ RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin shar
     && mkdir -p -m 0700 /run/shardiokv /var/lib/shardiokv/l2 \
     && chown -R shardiokv:shardiokv /run/shardiokv /var/lib/shardiokv
 
-COPY --from=builder /src/target/release/shardiokv-daemon /usr/local/bin/shardiokv-daemon
+COPY --from=builder /src/target/release/shardiokv /usr/local/bin/shardiokv
+RUN printf '#!/bin/sh\nexec /usr/local/bin/shardiokv "$@"\n' >/usr/local/bin/shardiokv-daemon \
+    && chmod 0755 /usr/local/bin/shardiokv-daemon
 COPY --from=builder /src/target/release/shardiokv-llamacpp-slot /usr/local/bin/shardiokv-llamacpp-slot
 COPY --from=builder /src/target/release/libshardiokv_client.so /usr/local/lib/libshardiokv_client.so
 COPY --from=builder /src/include/shardiokv.h /usr/local/include/shardiokv.h
@@ -41,5 +43,5 @@ COPY --from=builder /src/LICENSE /usr/local/share/shardiokv/LICENSE
 COPY --from=builder /src/NOTICE /usr/local/share/shardiokv/NOTICE
 
 USER shardiokv:shardiokv
-ENTRYPOINT ["/usr/local/bin/shardiokv-daemon"]
+ENTRYPOINT ["/usr/local/bin/shardiokv"]
 CMD ["--help"]

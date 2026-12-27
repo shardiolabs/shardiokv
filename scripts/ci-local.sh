@@ -111,8 +111,11 @@ step_clippy() { limited cargo clippy --workspace --all-targets --locked -- -D wa
 step_unit() { limited cargo test --workspace --locked --no-fail-fast; }
 step_capi() {
   limited cargo build --release --locked -p shardiokv-daemon -p shardiokv-capi
-  "$CARGO_TARGET_DIR/release/shardiokv-daemon" --version
-  "$CARGO_TARGET_DIR/release/shardiokv-daemon" --help >/dev/null
+  "$CARGO_TARGET_DIR/release/shardiokv" --version
+  "$CARGO_TARGET_DIR/release/shardiokv" --help >/dev/null
+  "$CARGO_TARGET_DIR/release/shardiokv" serve --help >/dev/null
+  "$CARGO_TARGET_DIR/release/shardiokv" status --help >/dev/null
+  "$CARGO_TARGET_DIR/release/shardiokv" purge --help >/dev/null
   limited make -C cpp/shardiokv_llamacpp clean all
   make -C cpp/shardiokv_llamacpp clean
 }
@@ -125,9 +128,9 @@ step_python() {
   limited "$tmp_venv/bin/pip" install --quiet --no-deps .
   (
     cd "$tmp_venv"
-    "$tmp_venv/bin/shardiokv-calibrate" --help >/dev/null
+    SHARDIOKV_PYTHON="$tmp_venv/bin/python" "$CARGO_TARGET_DIR/release/shardiokv" calibrate --help >/dev/null
     "$tmp_venv/bin/python" -c "import shardiokv_vllm.client, shardiokv_vllm.hisparse_adapter, shardiokv_sglang.hicache, shardiokv_trtllm, shardiokv_llamacpp, shardiokv_tensorfold, shardiokv_mlx, shardiokv_calibrate; print('python wheel OK')"
-    SHARDIOKV_DAEMON_BIN="$CARGO_TARGET_DIR/release/shardiokv-daemon" "$tmp_venv/bin/python" -m unittest discover -s "$root/python/tests" -p 'test_multi_engine_*.py' -v
+    SHARDIOKV_DAEMON_BIN="$CARGO_TARGET_DIR/release/shardiokv" "$tmp_venv/bin/python" -m unittest discover -s "$root/python/tests" -p 'test_multi_engine_*.py' -v
   )
 }
 step_shellcheck() {

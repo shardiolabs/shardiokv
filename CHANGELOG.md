@@ -2,6 +2,14 @@
 
 All notable changes to `shardiokv` are documented in this file.
 
+## [0.2.1] - 2026-12-26
+
+### Changed
+- **Unified `shardiokv` CLI**: replaced `shardiokv-daemon` / `shardiokv-calibrate` UX with a single `shardiokv` binary supporting `shardiokv serve`, `shardiokv status [--json]`, `shardiokv purge (--all | --salt | --model-digest)`, `shardiokv calibrate`, and `shardiokv --version` / `shardiokv --help`.
+- `shardiokv serve` now defaults to `$XDG_RUNTIME_DIR/shardiokv/shardiokv.sock` and `~/.local/state/shardiokv/launch.token` (auto-creating `0700` dir and `0600` token on first start when omitted).
+- Renamed `systemd` service units to `shardiokv.service` (`systemctl --user enable --now shardiokv`).
+- Retained `bin/shardiokv-daemon` as a POSIX compatibility alias (`exec shardiokv "$@"`) and `shardiokv-calibrate` wheel entrypoint so existing scripts and orchestrators (including Keystone) continue working unchanged.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

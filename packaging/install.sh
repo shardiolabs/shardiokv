@@ -1,6 +1,6 @@
 #!/bin/sh
-# Install shardiokv (shardiokv-daemon, libshardiokv_client.so, shardiokv.h,
-# and shardiokv-llamacpp-slot) from a GitHub release.
+# Install shardiokv (shardiokv CLI/daemon, libshardiokv_client.so, shardiokv.h,
+# shardiokv-llamacpp-slot, and optional systemd unit) from a GitHub release.
 #
 #   curl -fsSL <install URL> | sh                      # latest release
 #   curl -fsSL <install URL> | sh -s -- [OPTIONS]      # with options
@@ -16,7 +16,7 @@
 #                   Default: the latest published release.
 #   --system        install under /usr/local and /etc/systemd/system (needs root).
 #                   Default: this user only, under ~/.local and ~/.config/systemd/user.
-#   --systemd       also install shardiokv-daemon.service and reload systemd.
+#   --systemd       also install shardiokv.service and reload systemd.
 #                   The unit is not enabled or started automatically.
 #   --repo R        GitHub repository, OWNER/NAME (default: shardiolabs/shardiokv).
 #   --uninstall     remove every file this script installed under PREFIX.
@@ -96,10 +96,10 @@ if [ "$action" = uninstall ]; then
   had_unit=0
   while IFS= read -r path; do
     case $path in
-      "$bin_dir"/shardiokv-daemon | "$bin_dir"/shardiokv-llamacpp-slot | \
+      "$bin_dir"/shardiokv | "$bin_dir"/shardiokv-daemon | "$bin_dir"/shardiokv-llamacpp-slot | \
       "$lib_dir"/libshardiokv_client.so | "$inc_dir"/shardiokv.h)
         rm -f "$path" && say "removed $path" ;;
-      "$unit_dir"/shardiokv-daemon.service)
+      "$unit_dir"/shardiokv.service | "$unit_dir"/shardiokv-daemon.service)
         rm -f "$path" && say "removed $path"
         had_unit=1 ;;
       *) say "skipped unexpected entry: $path" ;;
@@ -242,6 +242,7 @@ umask 022
 tar -xzf "$tmp/$tarball" -C "$tmp" --no-same-owner
 pkg=$tmp/$name
 {
+  [ -f "$pkg/bin/shardiokv" ] &&
   [ -f "$pkg/bin/shardiokv-daemon" ] &&
   [ -f "$pkg/bin/shardiokv-llamacpp-slot" ] &&
   [ -f "$pkg/lib/libshardiokv_client.so" ] &&
@@ -279,10 +280,10 @@ if [ -n "$glibc_required" ]; then
   esac
 fi
 
-reported=$("$pkg/bin/shardiokv-daemon" --version) ||
+reported=$("$pkg/bin/shardiokv" --version) ||
   die "the downloaded binary does not run on this machine (C library: $libc_desc)"
-[ "$reported" = "shardiokv-daemon $version" ] ||
-  die "the downloaded binary reports '$reported', not shardiokv-daemon $version"
+[ "$reported" = "shardiokv $version" ] ||
+  die "the downloaded binary reports '$reported', not shardiokv $version"
 
 mkdir -p "$bin_dir" "$lib_dir" "$inc_dir" "$share_dir"
 
@@ -296,6 +297,7 @@ install_atomic() { # $1 src, $2 dst, $3 mode
   mv -f "$tmp_dst" "$dst"
 }
 
+install_atomic "$pkg/bin/shardiokv" "$bin_dir/shardiokv" 0755
 install_atomic "$pkg/bin/shardiokv-daemon" "$bin_dir/shardiokv-daemon" 0755
 install_atomic "$pkg/bin/shardiokv-llamacpp-slot" "$bin_dir/shardiokv-llamacpp-slot" 0755
 install_atomic "$pkg/lib/libshardiokv_client.so" "$lib_dir/libshardiokv_client.so" 0755
@@ -310,32 +312,34 @@ if [ -d "$pkg/packaging/systemd" ]; then
 fi
 
 {
+  printf '%s\n' "$bin_dir/shardiokv"
   printf '%s\n' "$bin_dir/shardiokv-daemon"
   printf '%s\n' "$bin_dir/shardiokv-llamacpp-slot"
   printf '%s\n' "$lib_dir/libshardiokv_client.so"
   printf '%s\n' "$inc_dir/shardiokv.h"
 } >"$record.tmp"
 if [ -f "$record" ]; then
-  grep -x "$unit_dir/shardiokv-daemon\\.service" "$record" >>"$record.tmp" || true
+  grep -x "$unit_dir/shardiokv\\.service" "$record" >>"$record.tmp" || true
 fi
 
 if [ "$install_systemd" = 1 ]; then
-  source_unit=$share_dir/packaging/systemd/$scope/shardiokv-daemon.service
+  source_unit=$share_dir/packaging/systemd/$scope/shardiokv.service
   [ -f "$source_unit" ] || die "tarball does not ship systemd unit $source_unit"
   mkdir -p "$unit_dir"
-  sed -e "s#^ExecStart=[^ ]*/bin/shardiokv-daemon #ExecStart=$bin_dir/shardiokv-daemon #" \
-    "$source_unit" >"$unit_dir/.shardiokv-daemon.service.new.$$"
-  chmod 0644 "$unit_dir/.shardiokv-daemon.service.new.$$"
-  mv -f "$unit_dir/.shardiokv-daemon.service.new.$$" "$unit_dir/shardiokv-daemon.service"
-  printf '%s\n' "$unit_dir/shardiokv-daemon.service" >>"$record.tmp"
-  say "installed $unit_dir/shardiokv-daemon.service (not enabled)"
+  sed -e "s#^ExecStart=[^ ]*/bin/shardiokv #ExecStart=$bin_dir/shardiokv #" \
+    "$source_unit" >"$unit_dir/.shardiokv.service.new.$$"
+  chmod 0644 "$unit_dir/.shardiokv.service.new.$$"
+  mv -f "$unit_dir/.shardiokv.service.new.$$" "$unit_dir/shardiokv.service"
+  printf '%s\n' "$unit_dir/shardiokv.service" >>"$record.tmp"
+  say "installed $unit_dir/shardiokv.service (not enabled)"
   reload_systemd
 fi
 
 sort -u "$record.tmp" >"$record"
 rm -f "$record.tmp"
 
-say "installed $bin_dir/shardiokv-daemon ($reported)"
+say "installed $bin_dir/shardiokv ($reported)"
+say "installed $bin_dir/shardiokv-daemon (compatibility alias)"
 say "installed $lib_dir/libshardiokv_client.so and $inc_dir/shardiokv.h"
 say "installed $bin_dir/shardiokv-llamacpp-slot"
 case ":${PATH:-}:" in

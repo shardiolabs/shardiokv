@@ -15,15 +15,16 @@ curl -fsSL https://github.com/shardiolabs/shardiokv/releases/latest/download/ins
 # curl -fsSL https://github.com/shardiolabs/shardiokv/releases/latest/download/install.sh | sh -s -- --systemd
 
 # 2. Install the zero-ABI pure-Python engine connectors (vLLM, SGLang, TensorRT-LLM, llama.cpp, TensorFold, MLX)
-pip install https://github.com/shardiolabs/shardiokv/releases/latest/download/shardiokv-0.2.0-py3-none-any.whl
+pip install https://github.com/shardiolabs/shardiokv/releases/latest/download/shardiokv-0.2.1-py3-none-any.whl
 # Or from source: pip install .  (add ".[calibrate]" for shardiokv-calibrate)
 ```
 
 Verify the installation:
 
 ```bash
-shardiokv-daemon --version
-shardiokv-calibrate --help
+shardiokv --version
+shardiokv --help
+shardiokv calibrate --help
 ```
 
 See [docs/guide/install.md](docs/guide/install.md) for system-wide `--system --systemd` installs, Docker/GHCR containers, and source builds.
@@ -56,20 +57,20 @@ See [docs/guide/install.md](docs/guide/install.md) for system-wide `--system --s
 
 ---
 
-## Quickstart: Run `shardiokv-daemon` + vLLM
+## Quickstart: Run `shardiokv` + vLLM
 
 ```bash
-mkdir -p -m 0700 /run/user/$(id -u)/shardiokv
-(umask 077 && od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > /run/user/$(id -u)/shardiokv/launch.token)
+# Start the daemon (auto-provisions 0700 socket dir + 0600 launch.token by default)
+shardiokv serve --l1-mib 4096 --codec turboquant35
 
-shardiokv-daemon \
-  --socket /run/user/$(id -u)/shardiokv/shardiokv.sock \
-  --token-file /run/user/$(id -u)/shardiokv/launch.token \
-  --l1-mib 4096 \
-  --l2-dir /var/tmp/shardiokv-l2 \
-  --l2-max-mib 16384 \
-  --codec turboquant35
+# Inspect live memory, compression ratio, and hit counts
+shardiokv status
+
+# Synchronously purge a tenant's cached KV chunks
+shardiokv purge --salt tenant-a
 ```
+
+*(Need explicit paths or L2 spillover? Pass `--socket`, `--token-file`, `--l2-dir`, and `--l2-max-mib`. Existing scripts invoking `shardiokv-daemon` continue to work via the included compatibility alias.)*
 
 Then point vLLM at it:
 

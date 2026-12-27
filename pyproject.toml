@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shardiokv"
-version = "0.2.0"
+version = "0.2.1"
 description = "Engine-independent Python connectors (vLLM, SGLang, TensorRT-LLM, llama.cpp, TensorFold, MLX, HiSparse) and KVTC calibration CLI for shardiokv-daemon"
 readme = "README.md"
 license = "Apache-2.0"

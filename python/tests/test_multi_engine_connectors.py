@@ -33,13 +33,15 @@ def _find_daemon() -> str:
         return env
     repo = Path(__file__).resolve().parents[2]
     for cand in (
+        repo / "target-ci" / "release" / "shardiokv",
+        repo / "target" / "release" / "shardiokv",
+        repo / "target" / "debug" / "shardiokv",
         repo / "target-ci" / "release" / "shardiokv-daemon",
         repo / "target" / "release" / "shardiokv-daemon",
-        repo / "target" / "debug" / "shardiokv-daemon",
     ):
         if cand.is_file():
             return str(cand)
-    found = shutil.which("shardiokv-daemon")
+    found = shutil.which("shardiokv") or shutil.which("shardiokv-daemon")
     if found:
         return found
     raise RuntimeError("shardiokv-daemon binary not found; set SHARDIOKV_DAEMON_BIN")
@@ -295,6 +297,25 @@ class MultiEngineConnectorTests(unittest.TestCase):
             self.assertEqual(len(loaded[0]), len(attn_bytes))
         finally:
             cache.close()
+
+    def test_unified_cli_status_and_purge(self) -> None:
+        import json as _json
+
+        cli = _find_daemon()
+        st_out = subprocess.check_output(
+            [cli, "status", "--socket", str(self.sock), "--token-file", str(self.tok), "--json"],
+            text=True,
+        )
+        parsed = _json.loads(st_out)
+        self.assertEqual(parsed["active_codec"], "TurboQuant35")
+        self.assertIn("l1_capacity_bytes", parsed["metrics"])
+
+        purge_out = subprocess.check_output(
+            [cli, "purge", "--socket", str(self.sock), "--token-file", str(self.tok), "--all", "--json"],
+            text=True,
+        )
+        pjson = _json.loads(purge_out)
+        self.assertEqual(pjson["status"], "purged")
 
 
 if __name__ == "__main__":

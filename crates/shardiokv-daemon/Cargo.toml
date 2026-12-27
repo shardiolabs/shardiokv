@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 description = "Standalone Rust external KV-cache storage and compression daemon over UDS + memfd."
 
+[[bin]]
+name = "shardiokv"
+path = "src/main.rs"
+
 [dependencies]
 blake3.workspace = true
 flate2 = "1.1"

@@ -446,13 +446,17 @@ fn handle_connection(
                     if layout.n_kv_heads > 0 {
                         conn_n_kv_heads = usize::from(layout.n_kv_heads);
                     }
-                    conn_codec = match preferred_codec {
-                        CodecId::Passthrough
-                        | CodecId::Fp8E4m3
-                        | CodecId::TurboQuant35
-                        | CodecId::TurboQuant25 => preferred_codec,
-                        CodecId::KvtcPerLayer if shared.kvtc.is_some() => CodecId::KvtcPerLayer,
-                        _ => shared.cfg.codec,
+                    conn_codec = if layout.engine_kind == "cli" {
+                        shared.cfg.codec
+                    } else {
+                        match preferred_codec {
+                            CodecId::Passthrough
+                            | CodecId::Fp8E4m3
+                            | CodecId::TurboQuant35
+                            | CodecId::TurboQuant25 => preferred_codec,
+                            CodecId::KvtcPerLayer if shared.kvtc.is_some() => CodecId::KvtcPerLayer,
+                            _ => shared.cfg.codec,
+                        }
                     };
                     send_resp(
                         &stream,

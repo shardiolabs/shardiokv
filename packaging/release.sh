@@ -13,11 +13,13 @@
 #
 # The archive unpacks into one directory, shardiokv-<version>-linux-<arch>/:
 #
-#   bin/shardiokv-daemon         stripped release daemon binary
+#   bin/shardiokv                stripped unified CLI & KV-cache daemon
+#   bin/shardiokv-daemon         POSIX compatibility shim -> bin/shardiokv
 #   bin/shardiokv-llamacpp-slot  stripped C++17 llama.cpp slot adapter
 #                                (RPATH $ORIGIN/../lib -> ../lib/libshardiokv_client.so)
 #   lib/libshardiokv_client.so   stripped C-ABI client shared library
 #   include/shardiokv.h          C-ABI public header
+#   packaging/systemd/           user and system systemd service units
 #   LICENSE                      Apache-2.0 license
 #   NOTICE                       attribution and third-party notices
 #   BUILDINFO                    version, commit, target, toolchain, build time,
@@ -133,12 +135,19 @@ pkg="$stage/$name"
 umask 022
 mkdir -p "$pkg/bin" "$pkg/lib" "$pkg/include"
 
-install -m 0755 "$target_dir/release/shardiokv-daemon" "$pkg/bin/shardiokv-daemon"
-strip --strip-all "$pkg/bin/shardiokv-daemon"
-if ! "$pkg/bin/shardiokv-daemon" --version >/dev/null; then
-  echo "stripped shardiokv-daemon does not run" >&2
+install -m 0755 "$target_dir/release/shardiokv" "$pkg/bin/shardiokv"
+strip --strip-all "$pkg/bin/shardiokv"
+if ! "$pkg/bin/shardiokv" --version >/dev/null; then
+  echo "stripped shardiokv binary does not run" >&2
   exit 1
 fi
+
+# Backwards-compatible wrapper for scripts/orchestrators invoking shardiokv-daemon.
+cat >"$pkg/bin/shardiokv-daemon" <<'EOF'
+#!/bin/sh
+exec "$(dirname "$0")/shardiokv" "$@"
+EOF
+chmod 0755 "$pkg/bin/shardiokv-daemon"
 
 install -m 0755 "$target_dir/release/libshardiokv_client.so" "$pkg/lib/libshardiokv_client.so"
 strip --strip-unneeded "$pkg/lib/libshardiokv_client.so"
@@ -174,7 +183,7 @@ fi
 
 toolchain=$(rustc --version)
 glibc=$(glibc_requirements \
-  "$pkg/bin/shardiokv-daemon" \
+  "$pkg/bin/shardiokv" \
   "$pkg/lib/libshardiokv_client.so" \
   "$pkg/bin/shardiokv-llamacpp-slot")
 read -r glibc_required glibc_warns_below <<<"$glibc"

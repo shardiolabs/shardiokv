@@ -1,7 +1,7 @@
-# Shardio KV daemon (shardiokv-daemon), as a hardened systemd system service.
+# Shardio KV daemon (`shardiokv serve`), as a hardened systemd system service.
 #
 # Install: docs/guide/install.md. Customize with a drop-in
-# (`systemctl edit shardiokv-daemon`), never by editing this file in place.
+# (`systemctl edit shardiokv`), never by editing this file in place.
 
 [Unit]
 Description=Shardio KV external KV-cache daemon
@@ -19,7 +19,7 @@ EnvironmentFile=-/etc/shardiokv/daemon.env
 
 # Ensure a 0600 256-bit launch token exists on first start.
 ExecStartPre=/bin/sh -c 'test -s /var/lib/shardiokv/launch.token || (umask 077 && od -An -tx1 -N32 /dev/urandom | tr -d " \n" > /var/lib/shardiokv/launch.token)'
-ExecStart=/usr/local/bin/shardiokv-daemon --socket /run/shardiokv/shardiokv.sock --token-file /var/lib/shardiokv/launch.token --l1-mib ${SHARDIOKV_L1_MIB} --codec ${SHARDIOKV_CODEC} --l2-dir /var/lib/shardiokv/l2 $SHARDIOKV_EXTRA_ARGS
+ExecStart=/usr/local/bin/shardiokv serve --socket /run/shardiokv/shardiokv.sock --token-file /var/lib/shardiokv/launch.token --l1-mib ${SHARDIOKV_L1_MIB} --codec ${SHARDIOKV_CODEC} --l2-dir /var/lib/shardiokv/l2 $SHARDIOKV_EXTRA_ARGS
 
 KillMode=mixed
 KillSignal=SIGTERM
