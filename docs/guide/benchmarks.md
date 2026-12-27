@@ -36,6 +36,8 @@ End-to-end orchestrated deployment (`Qwen/Qwen3-0.6B`, `TurboQuant35`, `pool_mib
   - **5/5 exact pass**, **`28.36 s`** total vs `61.96 s` raw (`41.13 s` steady-state), **`6,916 tok/s` (`1.88×`)** on the T5 subagent fork, **`461 MB`** across 4 branching checkpoints (**`6.47×`** vs naive), `0` cross-salt leaks.
 - **Qwen3.8-27B-NVFP4 (vLLM `0.35.0`, 16 full-attn + 48 GDN hybrid):**
   - 4K–32K prefix reuse + 4-tenant 48K GPU LRU thrash ([gb10-qwen38-27b-before-after.json](../../bench/e2e_before_after/results/gb10-qwen38-27b-before-after.json)).
+- **Muse-Glimmer-1.5-30B-fp8 (vLLM `0.35.0`, 39 SWA `sw=2048` + 13 NoPE full-attn, `SupportsHMA`):**
+  - 28K two-turn shared-prefix run (`--no-enable-prefix-caching`, `TurboQuant35`): **`208.00 MiB → 58.72 MiB` (`3.54×`)**, **`416/416` external hits (`0` misses)**, `encode p50 = 3.40 ms` / `decode p50 = 1.01 ms`, exact recall on Turn 1 (`COBALT-8841-RIDGE`) and Turn 2 (`QUARTZ-2073-EAST`).
 
 ---
 
@@ -63,6 +65,20 @@ Verified end-to-end against unmodified `vllm serve` over the OpenAI `/v1/complet
 | **64K (`64,064` tok)** | `shardiokv run --sparse` | **`2,485 MiB`** (flat) | `3,528.2 MiB` | `45.14 s` | `0 MiB` VRAM growth; slot recycled & old `.sseg` purged |
 | **120K (`120,072` tok)** | `shardiokv run --sparse` | **`2,485 MiB`** (flat) | `6,639.5 MiB` | `99.44 s` | `0 MiB` VRAM growth (theoretical 128K full KV = `14.0 GiB`) |
 | **~30K ChatML (native)** | `shardiokv run --sparse --sparse-refresh 8` | **`2,461 MiB`** | `1,585.0 MiB` | `23.4–24.9 s` | Exact needle recall at 15% (`COBALT-8841-RIDGE`) & 80% (`QUARTZ-2073-EAST`) + absent-fact refusal; 50% needle missed (`2/3` needles + absent guard). GPU returned to `109 MiB` idle on shutdown. |
+
+### Live `vLLM 0.35.0` Large-Model Scaling on GB10 (`121 GiB`, `shardiokv run --sparse`)
+
+Verified end-to-end across dense, hybrid linear+attention, and interleaved SWA+NoPE 27B–32B models (`--sparse-refresh 8`, `Fp8E4m3` packed `.sseg` NVMe, `--max-model-len 131072`):
+
+| Model (Architecture) | Context | Total Mem (`MemUsed`, delta vs boot) | Cold NVMe (`Fp8`) | Elapsed | Live Recall & Notes |
+|---|---|---:|---:|---:|---|
+| **`Qwen3-32B-NVFP4`** (Dense, `64` full-attn, `kvh=8, hd=128`, YaRN 4×) | **30K** (`30,140` tok) | `31,371 MiB` (`+3,152 MiB`) | `3,756.9 MiB` | `70.7–75.7 s` | **`3/4` exact** (`ALPHA@15%`, `GAMMA@80%`, literal `NOT PRESENT`; `BETA@50%` missed code) |
+| **`Qwen3-32B-NVFP4`** | **64K** (`64,132` tok) | `32,132 MiB` (`+3,913 MiB`) | `8,072.6 MiB` | `156.5 s` | **Exact `COBALT-8841-RIDGE`** (vs `16.0 GiB` full BF16 KV) |
+| **`Qwen3-32B-NVFP4`** | **120K** (`120,132` tok) | `32,741 MiB` (`+4,522 MiB`) | `14,723.1 MiB` | `293.0 s` | `NOT PRESENT` (no hallucination; vs `~29.3 GiB` theoretical full BF16 KV). Receipt: [gb10-qwen3-32b-dense-sparse.json](../../bench/e2e_before_after/results/gb10-qwen3-32b-dense-sparse.json) |
+| **`Qwen3.8-27B-NVFP4`** (Hybrid, `48` GDN + `16` full-attn, `kvh=4, hd=256`) | **31K** (`31,215` tok) | `44,840 MiB` (`+219 MiB`) | `965.3 MiB` | `16.8–18.1 s` | `ABSENT` exact (`NOT PRESENT`), `ALPHA@15%` partial (`COBALT-8841`), `BETA@50%` missed |
+| **`Qwen3.8-27B-NVFP4`** | **66K** (`66,421` tok) | `45,164 MiB` (`+543 MiB`) | `3,039.5 MiB` | `39.3 s` | `NOT PRESENT` |
+| **`Qwen3.8-27B-NVFP4`** | **124K** (`124,421` tok) | **`45,557 MiB` (`+936 MiB`)** | `5,976.1 MiB` | **`75.4 s`** (`1,650 tok/s`) | **Exact `VAULT_CODE_ALPHA: COBALT-8841-RIDGE`** at `124,421` tokens! Receipt: [gb10-qwen38-27b-hybrid-sparse.json](../../bench/e2e_before_after/results/gb10-qwen38-27b-hybrid-sparse.json) |
+| **`Muse-Glimmer-1.5-30B-fp8`** (`39` SWA `2048` + `13` NoPE full-attn) | **30K → 64K → 120K** | **`39,309 → 39,265 → 39,340 MiB`** (`0 MiB` growth) | `191.9 → 411.2 → 772.7 MiB` | `24.1 → 46.3 → 83.4 s` | Memory dead-flat across `30K–120K`, **but** Glimmer's `13` full-attention layers are `NoPE` (`layer_rope_theta=0`), degrading `DC-Box` needle recall on repetitive filler (`ABSENT` passed, needles missed). Use standard `shardiokv run` (`SupportsHMA`, `3.54×`, `416/416` hits, exact recall above) for Glimmer 1.5. Receipt: [gb10-muse-glimmer-15-30b-sparse.json](../../bench/e2e_before_after/results/gb10-muse-glimmer-15-30b-sparse.json) |
 
 ### Standalone Hugging Face Benchmark Receipts (`ShardioSparseCache`)
 

@@ -55,6 +55,8 @@ except Exception:  # pragma: no cover - standalone test environments without vLL
 
     class AttentionType:  # type: ignore[no-redef]
         DECODER = "decoder"
+        ENCODER = "encoder"
+        ENCODER_ONLY = "encoder_only"
 
     class MultipleOf:  # type: ignore[no-redef]
         def __init__(self, base: int) -> None:
@@ -181,12 +183,24 @@ class ShardioSparseConfig:
 
 
 @dataclass
+class _SwaLayerBuf:
+    k: Optional[torch.Tensor] = None  # [1, H_kv, <= sliding_window, D]
+    v: Optional[torch.Tensor] = None
+    total_tokens: int = 0
+
+
+@dataclass
 class _SlotSession:
     slot_id: int
     generation: int
     salt_bytes: bytes
     cache: ShardioSparseCache
+    swa_layers: Dict[int, _SwaLayerBuf] = None  # type: ignore[assignment]
     flushed_after_prefill: bool = False
+
+    def __post_init__(self) -> None:
+        if self.swa_layers is None:
+            self.swa_layers = {}
 
 
 class ShardioSparseRuntime:
@@ -209,6 +223,8 @@ class ShardioSparseRuntime:
         self.config = config or ShardioSparseConfig.from_env()
         self._lock = threading.Lock()
         self._layer_map: Dict[str, int] = {}
+        self._first_layer_idx: Optional[int] = None
+        self._first_sparse_layer_idx: Optional[int] = None
         self._sessions: Dict[int, _SlotSession] = {}
         self._gen_counter = 0
         self._client: Optional[ShardioSparseOffloadClient] = sparse_client
@@ -224,10 +240,16 @@ class ShardioSparseRuntime:
             )
         return self._client
 
-    def register_layer(self, layer_name: str) -> int:
+    def register_layer(self, layer_name: str, *, is_sliding: bool = False) -> int:
         idx = _parse_layer_idx(layer_name, self._layer_map)
         if idx + 1 > self.num_layers:
             self.num_layers = idx + 1
+        if self._first_layer_idx is None or idx < self._first_layer_idx:
+            self._first_layer_idx = idx
+        if not is_sliding and (
+            self._first_sparse_layer_idx is None or idx < self._first_sparse_layer_idx
+        ):
+            self._first_sparse_layer_idx = idx
         return idx
 
     def _reset_slot(self, slot_id: int) -> _SlotSession:
@@ -272,10 +294,74 @@ class ShardioSparseRuntime:
         sess = self._sessions.get(slot_id)
         if sess is None:
             return self._reset_slot(slot_id)
-        if layer_idx == 0 and past_len == 0 and sess.cache.get_seq_length(0) > 0:
-            # vLLM's CircularBufferManager recycled this slot for a brand-new request.
-            return self._reset_slot(slot_id)
+        is_first = self._first_layer_idx is None or layer_idx == self._first_layer_idx
+        if is_first and past_len == 0:
+            existing_toks = sess.cache.get_seq_length(layer_idx)
+            if existing_toks == 0 and layer_idx in sess.swa_layers:
+                existing_toks = sess.swa_layers[layer_idx].total_tokens
+            if existing_toks > 0:
+                # vLLM's CircularBufferManager recycled this slot for a brand-new request.
+                return self._reset_slot(slot_id)
         return sess
+
+    def _forward_swa_layer(
+        self,
+        *,
+        sess: _SlotSession,
+        layer_idx: int,
+        q_bh: torch.Tensor,  # [1, H_q, q_len, D]
+        k_bh: torch.Tensor,  # [1, H_kv, q_len, D]
+        v_bh: torch.Tensor,  # [1, H_kv, q_len, D]
+        sliding_window: int,
+        scale: float,
+    ) -> torch.Tensor:
+        """Pure in-VRAM O(1) sliding-window attention (zero daemon RPC / NVMe traffic)."""
+        q_len = int(q_bh.shape[2])
+        buf = sess.swa_layers.get(layer_idx)
+        if buf is None:
+            buf = _SwaLayerBuf()
+            sess.swa_layers[layer_idx] = buf
+        if buf.k is None:
+            k_cat, v_cat = k_bh, v_bh
+        else:
+            k_cat = torch.cat([buf.k, k_bh], dim=2)
+            v_cat = torch.cat([buf.v, v_bh], dim=2)  # type: ignore[arg-type]
+        buf.total_tokens += q_len
+        # Keep enough trailing tokens so every query in this chunk sees its full sliding window.
+        keep_for_attn = max(sliding_window, q_len + sliding_window - 1)
+        if k_cat.shape[2] > keep_for_attn:
+            k_cat = k_cat[:, :, -keep_for_attn:, :].contiguous()
+            v_cat = v_cat[:, :, -keep_for_attn:, :].contiguous()
+        n_rep = int(q_bh.shape[1]) // int(k_cat.shape[1])
+        k_exp = _repeat_kv(k_cat, n_rep)
+        v_exp = _repeat_kv(v_cat, n_rep)
+        s_eff = int(k_cat.shape[2])
+        if q_len == 1:
+            out = F.scaled_dot_product_attention(
+                q_bh, k_exp, v_exp, attn_mask=None, dropout_p=0.0, is_causal=False, scale=scale
+            )
+        else:
+            eff_past = s_eff - q_len
+            q_pos = torch.arange(eff_past, s_eff, device=q_bh.device)[:, None]
+            k_pos = torch.arange(0, s_eff, device=q_bh.device)[None, :]
+            mask = (k_pos <= q_pos) & ((q_pos - k_pos) < sliding_window)
+            out = F.scaled_dot_product_attention(
+                q_bh,
+                k_exp,
+                v_exp,
+                attn_mask=mask.unsqueeze(0).unsqueeze(0),
+                dropout_p=0.0,
+                is_causal=False,
+                scale=scale,
+            )
+        # Retain at most `sliding_window` tokens in VRAM for future steps.
+        if k_cat.shape[2] > sliding_window:
+            buf.k = k_cat[:, :, -sliding_window:, :].contiguous()
+            buf.v = v_cat[:, :, -sliding_window:, :].contiguous()
+        else:
+            buf.k = k_cat
+            buf.v = v_cat
+        return out[0].transpose(0, 1).contiguous()
 
     def forward_request(
         self,
@@ -287,8 +373,9 @@ class ShardioSparseRuntime:
         value: torch.Tensor,  # [q_len, H_kv, D]
         seq_len: int,
         scale: float,
+        sliding_window: Optional[int] = None,
     ) -> torch.Tensor:
-        """Compute O(1)-VRAM sparse attention for a single request slice `[q_len, H_q, D]`."""
+        """Compute O(1)-VRAM sparse (or SWA) attention for a single request slice `[q_len, H_q, D]`."""
         q_len = int(query.shape[0])
         past_len = max(0, int(seq_len) - q_len)
 
@@ -310,22 +397,40 @@ class ShardioSparseRuntime:
             )
             return out[0].transpose(0, 1).contiguous()
 
+        if self._first_layer_idx is None:
+            self._first_layer_idx = layer_idx
         sess = self._get_or_create_session(slot_id, layer_idx, past_len)
         cache = sess.cache
-
-        # First decode step after a multi-token prefill chunk: trim any prefill overhang
-        # back to `recent_window` across all layers so active GPU KV immediately flattens to O(1).
-        if q_len == 1 and layer_idx == 0 and not sess.flushed_after_prefill:
-            cache.flush_excess_to_cold()
-            sess.flushed_after_prefill = True
-        elif q_len > 1 and layer_idx == 0:
-            sess.flushed_after_prefill = False
 
         # [q_len, H, D] -> [1, H, q_len, D]. Clone K/V because vLLM reuses its
         # activation scratch buffers across forward steps and chunked prefill passes.
         q_bh = query.transpose(0, 1).unsqueeze(0).contiguous()
         k_bh = key.transpose(0, 1).unsqueeze(0).contiguous().clone()
         v_bh = value.transpose(0, 1).unsqueeze(0).contiguous().clone()
+
+        # Interleaved sliding-window layers (e.g. Muse-Glimmer / Gemma 4) are already O(1)
+        # VRAM; keep them in a pure GPU rolling window with zero daemon/NVMe overhead.
+        if sliding_window is not None and sliding_window > 0:
+            return self._forward_swa_layer(
+                sess=sess,
+                layer_idx=layer_idx,
+                q_bh=q_bh,
+                k_bh=k_bh,
+                v_bh=v_bh,
+                sliding_window=int(sliding_window),
+                scale=scale,
+            )
+
+        if self._first_sparse_layer_idx is None:
+            self._first_sparse_layer_idx = layer_idx
+        is_first_sparse = layer_idx == self._first_sparse_layer_idx
+        # First decode step after a multi-token prefill chunk: trim any prefill overhang
+        # back to `recent_window` across all layers so active GPU KV immediately flattens to O(1).
+        if q_len == 1 and is_first_sparse and not sess.flushed_after_prefill:
+            cache.flush_excess_to_cold()
+            sess.flushed_after_prefill = True
+        elif q_len > 1 and is_first_sparse:
+            sess.flushed_after_prefill = False
 
         cache.update(k_bh, v_bh, layer_idx)
 
@@ -377,12 +482,25 @@ class ShardioSparseRuntime:
             return out[0].transpose(0, 1).contiguous()
 
         # Standard prefill (no evicted blocks yet) or live decode (q_len == 1, staggered async prefetch).
-        out_bt = cache.attend(layer_idx=layer_idx, query_states=q_bh, scaling=scale)
+        out_bt = cache.attend(
+            layer_idx=layer_idx,
+            query_states=q_bh,
+            scaling=scale,
+            is_first_layer=is_first_sparse,
+        )
         # out_bt: [1, q_len, H_q, D] -> [q_len, H_q, D]
         return out_bt[0]
 
     def total_active_gpu_kv_bytes(self) -> int:
-        return sum(s.cache.active_gpu_kv_bytes() for s in self._sessions.values())
+        total = 0
+        for s in self._sessions.values():
+            total += s.cache.active_gpu_kv_bytes()
+            for swa in s.swa_layers.values():
+                if swa.k is not None:
+                    total += swa.k.numel() * swa.k.element_size()
+                if swa.v is not None:
+                    total += swa.v.numel() * swa.v.element_size()
+        return total
 
     def close(self) -> None:
         for sess in list(self._sessions.values()):
@@ -399,7 +517,7 @@ class ShardioSparseRuntime:
 
 
 _RUNTIME_LOCK = threading.Lock()
-_GLOBAL_RUNTIME: Optional[ShardioSparseRuntime] = None
+_GLOBAL_RUNTIMES: Dict[Tuple[int, int], ShardioSparseRuntime] = {}
 
 
 def get_or_init_runtime(
@@ -409,24 +527,25 @@ def get_or_init_runtime(
     num_layers: int = 1,
     model_id: str = "vllm-sparse",
 ) -> ShardioSparseRuntime:
-    global _GLOBAL_RUNTIME
+    key = (int(n_kv_heads), int(head_dim))
     with _RUNTIME_LOCK:
-        if _GLOBAL_RUNTIME is None:
-            _GLOBAL_RUNTIME = ShardioSparseRuntime(
-                n_kv_heads=n_kv_heads,
-                head_dim=head_dim,
+        rt = _GLOBAL_RUNTIMES.get(key)
+        if rt is None:
+            rt = ShardioSparseRuntime(
+                n_kv_heads=key[0],
+                head_dim=key[1],
                 num_layers=num_layers,
                 model_id=model_id,
             )
-        return _GLOBAL_RUNTIME
+            _GLOBAL_RUNTIMES[key] = rt
+        return rt
 
 
 def reset_global_runtime() -> None:
-    global _GLOBAL_RUNTIME
     with _RUNTIME_LOCK:
-        if _GLOBAL_RUNTIME is not None:
-            _GLOBAL_RUNTIME.close()
-            _GLOBAL_RUNTIME = None
+        for rt in _GLOBAL_RUNTIMES.values():
+            rt.close()
+        _GLOBAL_RUNTIMES.clear()
 
 
 @dataclass
@@ -456,14 +575,12 @@ class ShardioSparseMetadataBuilder(AttentionMetadataBuilder):
             model_id = str(vllm_config.model_config.model)
         except Exception:
             pass
-        rt = get_or_init_runtime(
+        get_or_init_runtime(
             n_kv_heads=int(getattr(kv_cache_spec, "num_kv_heads", 8)),
             head_dim=int(getattr(kv_cache_spec, "head_size", 128)),
             num_layers=max(1, len(layer_names)),
             model_id=model_id,
         )
-        for name in layer_names:
-            rt.register_layer(name)
 
     def build(
         self,
@@ -523,6 +640,7 @@ class ShardioSparseAttentionImpl(AttentionImpl):
         self.head_size = int(head_size)
         self.scale = float(scale)
         self.num_kv_heads = int(num_kv_heads)
+        self.sliding_window = int(sliding_window) if sliding_window is not None else None
         self.kv_cache_dtype = kv_cache_dtype
         self.attn_type = attn_type
         self._layer_idx_cache: Optional[int] = None
@@ -547,18 +665,45 @@ class ShardioSparseAttentionImpl(AttentionImpl):
             # vLLM memory profiling / dummy warmup pass.
             return output.fill_(0)
 
+        num_actual = attn_metadata.num_actual_tokens
+        if num_actual == 0:
+            return output
+
+        # Multimodal vision encoders (e.g. Muse-Glimmer / Qwen-VL): bidirectional local SDPA
+        # with no KV cache state.
+        if self.attn_type in (AttentionType.ENCODER, AttentionType.ENCODER_ONLY):
+            q_starts = attn_metadata.query_start_loc_cpu
+            for r in range(attn_metadata.num_reqs):
+                s = q_starts[r]
+                e = q_starts[r + 1]
+                if e <= s:
+                    continue
+                q_bh = query[s:e].transpose(0, 1).unsqueeze(0)
+                k_bh = key[s:e].transpose(0, 1).unsqueeze(0)
+                v_bh = value[s:e].transpose(0, 1).unsqueeze(0)
+                n_rep = int(q_bh.shape[1]) // int(k_bh.shape[1])
+                out_r = F.scaled_dot_product_attention(
+                    q_bh,
+                    _repeat_kv(k_bh, n_rep),
+                    _repeat_kv(v_bh, n_rep),
+                    attn_mask=None,
+                    dropout_p=0.0,
+                    is_causal=False,
+                    scale=self.scale,
+                )
+                output[s:e].copy_(out_r[0].transpose(0, 1))
+            return output
+
         runtime = get_or_init_runtime(
             n_kv_heads=self.num_kv_heads,
             head_dim=self.head_size,
         )
         if self._layer_idx_cache is None:
             layer_name = str(getattr(layer, "layer_name", f"layer_{id(layer)}"))
-            self._layer_idx_cache = runtime.register_layer(layer_name)
+            self._layer_idx_cache = runtime.register_layer(
+                layer_name, is_sliding=(self.sliding_window is not None)
+            )
         layer_idx = self._layer_idx_cache
-
-        num_actual = attn_metadata.num_actual_tokens
-        if num_actual == 0:
-            return output
 
         q_starts = attn_metadata.query_start_loc_cpu
         seq_lens = attn_metadata.seq_lens_cpu
@@ -577,6 +722,7 @@ class ShardioSparseAttentionImpl(AttentionImpl):
                 value=value[s:e],
                 seq_len=seq_lens[r],
                 scale=self.scale,
+                sliding_window=self.sliding_window,
             )
             output[s:e].copy_(out_r)
 
@@ -594,6 +740,9 @@ class ShardioSparseAttentionBackend(AttentionBackend):
         "auto",
         "float16",
         "bfloat16",
+        "fp8",
+        "fp8_e4m3",
+        "fp8_e5m2",
     ]
     forward_includes_kv_cache_update: bool = True
 
@@ -625,8 +774,16 @@ class ShardioSparseAttentionBackend(AttentionBackend):
         return head_size >= 32
 
     @classmethod
+    def supports_sliding_window(cls) -> bool:
+        return True
+
+    @classmethod
     def supports_attn_type(cls, attn_type: str) -> bool:
-        return attn_type == AttentionType.DECODER
+        return attn_type in (
+            AttentionType.DECODER,
+            AttentionType.ENCODER,
+            AttentionType.ENCODER_ONLY,
+        )
 
     @classmethod
     def supports_kv_connector(cls) -> bool:

@@ -315,3 +315,130 @@ def test_sparse_async_prefetch_bank_isolation():
             proc.terminate()
             proc.wait(timeout=5)
 
+
+def test_vllm_sparse_hybrid_non_zero_first_layer_and_swa():
+    """Verify hybrid models (e.g. GDN layers 0..2 + sparse layer 3) and interleaved SWA layers."""
+    bin_path = _find_daemon_bin()
+    with tempfile.TemporaryDirectory(prefix="skv_hyb_swa_") as td:
+        tdir = Path(td)
+        sock = tdir / "s.sock"
+        tok_file = tdir / "launch.token"
+        l2_dir = tdir / "l2"
+        l2_dir.mkdir()
+        tok = "c" * 64
+        tok_file.write_text(tok + "\n", encoding="utf-8")
+
+        proc = subprocess.Popen(
+            [
+                str(bin_path),
+                "serve",
+                "--socket",
+                str(sock),
+                "--token-file",
+                str(tok_file),
+                "--codec",
+                "fp8",
+                "--l1-mib",
+                "64",
+                "--l2-dir",
+                str(l2_dir),
+                "--head-dim",
+                "64",
+                "--n-kv-heads",
+                "2",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            _wait_socket(sock)
+            client = ShardioSparseOffloadClient(
+                socket_path=sock,
+                launch_token_hex=tok,
+                model_id="hybrid-swa-model",
+                n_kv_heads=2,
+                head_dim=64,
+                tokens_per_block=16,
+                max_staging_blocks=32,
+                preferred_codec="Fp8E4m3",
+            )
+            cfg = ShardioSparseConfig(
+                sink_tokens=32,
+                recent_window=64,
+                block_size=16,
+                top_ub=4,
+                top_mid=2,
+                max_cold_blocks=8,
+                refresh_interval=4,
+                stagger_async_prefetch=True,
+            )
+            rt = ShardioSparseRuntime(
+                n_kv_heads=2,
+                head_dim=64,
+                num_layers=8,
+                model_id="hybrid-swa-model",
+                config=cfg,
+                sparse_client=client,
+            )
+            try:
+                scale = 64.0**-0.5
+                # Layer 2 = SWA (sliding_window=64), Layer 3 = Full-Attn (first sparse layer, non-zero!)
+                l_swa = rt.register_layer("model.layers.2.self_attn.attn", is_sliding=True)
+                l_full = rt.register_layer("model.layers.3.self_attn.attn", is_sliding=False)
+                assert l_swa == 2 and l_full == 3
+                assert rt._first_layer_idx == 2
+                assert rt._first_sparse_layer_idx == 3
+
+                for chunk in range(4):
+                    seq_len = (chunk + 1) * 64
+                    q = torch.randn((64, 4, 64), dtype=torch.bfloat16)
+                    k = torch.randn((64, 2, 64), dtype=torch.bfloat16)
+                    v = torch.randn((64, 2, 64), dtype=torch.bfloat16)
+                    o_swa = rt.forward_request(
+                        slot_id=1, layer_idx=l_swa, query=q, key=k, value=v,
+                        seq_len=seq_len, scale=scale, sliding_window=64,
+                    )
+                    o_full = rt.forward_request(
+                        slot_id=1, layer_idx=l_full, query=q, key=k, value=v,
+                        seq_len=seq_len, scale=scale, sliding_window=None,
+                    )
+                    assert o_swa.shape == (64, 4, 64) and torch.isfinite(o_swa).all()
+                    assert o_full.shape == (64, 4, 64) and torch.isfinite(o_full).all()
+
+                # SWA layer stays capped at sliding_window=64 with zero NVMe segments;
+                # only the full-attention layer (layer 3) writes a .sseg segment.
+                assert rt._sessions[1].swa_layers[l_swa].k.shape[2] == 64
+                assert len(list(l2_dir.rglob("*.sseg"))) == 1
+
+                # Decode 8 steps: decode_step must increment on non-zero first_sparse_layer_idx=3!
+                for step in range(8):
+                    q = torch.randn((1, 4, 64), dtype=torch.bfloat16)
+                    k = torch.randn((1, 2, 64), dtype=torch.bfloat16)
+                    v = torch.randn((1, 2, 64), dtype=torch.bfloat16)
+                    rt.forward_request(
+                        slot_id=1, layer_idx=l_swa, query=q, key=k, value=v,
+                        seq_len=256 + step + 1, scale=scale, sliding_window=64,
+                    )
+                    rt.forward_request(
+                        slot_id=1, layer_idx=l_full, query=q, key=k, value=v,
+                        seq_len=256 + step + 1, scale=scale, sliding_window=None,
+                    )
+                assert rt._sessions[1].cache._decode_step == 8
+                assert rt._sessions[1].cache.total_async_prefetches >= 1
+
+                # Slot recycle on first_layer_idx=2 (SWA) with past_len=0 must purge layer 3's .sseg!
+                q_new = torch.randn((16, 4, 64), dtype=torch.bfloat16)
+                k_new = torch.randn((16, 2, 64), dtype=torch.bfloat16)
+                v_new = torch.randn((16, 2, 64), dtype=torch.bfloat16)
+                rt.forward_request(
+                    slot_id=1, layer_idx=l_swa, query=q_new, key=k_new, value=v_new,
+                    seq_len=16, scale=scale, sliding_window=64,
+                )
+                assert list(l2_dir.rglob("*.sseg")) == []
+            finally:
+                rt.close()
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+

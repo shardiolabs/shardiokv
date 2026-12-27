@@ -95,7 +95,7 @@ pub(crate) fn run_usage() -> &'static str {
        --sparse-recent <N>           Recent sliding-window tokens kept on GPU in --sparse mode (default: 512)\n\
        --sparse-max-blocks <N>       Max retrieved cold blocks per layer in --sparse mode (default: 48)\n\
        --sparse-refresh <N>          Async NVMe refresh cadence in decode steps (default: 8)\n\
-       --kv-cache-mib <N>            vLLM --kv-cache-memory-bytes pool size in --sparse mode (default: 64)\n\
+       --kv-cache-mib <N>            vLLM --kv-cache-memory-bytes pool size in --sparse mode (default: 512)\n\
        --codec <name>                passthrough | fp8 | turboquant35 | turboquant25 | kvtc (default: turboquant35; fp8 with --sparse)\n\
        --l1-mib <N>                  L1 DRAM capacity in MiB (default: 1024)\n\
        --per-salt-mib <N>            Synchronous per-salt quota cap in MiB\n\
@@ -190,7 +190,7 @@ impl Default for SparseRunOpts {
             recent_window: 512,
             max_cold_blocks: 48,
             refresh_interval: 8,
-            kv_cache_mib: 64,
+            kv_cache_mib: 512,
         }
     }
 }
@@ -517,7 +517,7 @@ pub(crate) fn run_wrapper(args: &[String]) {
                     .get(i)
                     .and_then(|s| s.parse().ok())
                     .filter(|&v| v >= 16)
-                    .unwrap_or(64);
+                    .unwrap_or(512);
             }
             "--codec" => {
                 i += 1;
@@ -1035,7 +1035,7 @@ mod tests {
         assert!(
             sp.argv
                 .windows(2)
-                .any(|w| w == ["--kv-cache-memory-bytes", "67108864"])
+                .any(|w| w == ["--kv-cache-memory-bytes", "536870912"])
         );
         assert!(
             sp.extra_env

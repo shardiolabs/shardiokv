@@ -317,6 +317,7 @@ class ShardioSparseCache(_HfCache):
         layer_idx: int,
         query_states: torch.Tensor,
         scaling: float,
+        is_first_layer: Optional[bool] = None,
     ) -> torch.Tensor:
         """Compute O(1)-VRAM sparse attention over `[sink | cold_retrieved | recent]`."""
         lb = self._layer(layer_idx)
@@ -334,7 +335,8 @@ class ShardioSparseCache(_HfCache):
                     self._refresh_cold_sync(lb, layer_idx, q_probe, device, dtype)
             else:
                 # Live decode step (q_len == 1)
-                if layer_idx == 0:
+                step_leader = (layer_idx == 0) if is_first_layer is None else bool(is_first_layer)
+                if step_leader:
                     self._decode_step += 1
 
                 if self.stagger_async_prefetch:
