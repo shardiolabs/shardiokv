@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -24,6 +25,25 @@ FIXTURE_FILES = (
     "docs/guide/security-and-isolation.md",
     "docs/guide/benchmarks.md",
 )
+
+
+def _current_workspace_version() -> str:
+    raw = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    in_pkg = False
+    for line in raw.splitlines():
+        stripped = line.split("#", 1)[0].strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_pkg = stripped == "[workspace.package]"
+            continue
+        if in_pkg:
+            m = re.match(r'^version\s*=\s*"([^"]+)"\s*$', stripped)
+            if m:
+                return m.group(1)
+    raise AssertionError("could not find [workspace.package].version in Cargo.toml")
+
+
+CURRENT_VERSION = _current_workspace_version()
+STALE_VERSION = "0.0.1" if CURRENT_VERSION != "0.0.1" else "0.0.2"
 
 
 class CheckReleaseDocsTests(unittest.TestCase):
@@ -57,13 +77,13 @@ class CheckReleaseDocsTests(unittest.TestCase):
     def test_catches_stale_download_directory(self) -> None:
         tmp = self._make_copy()
         readme = tmp / "README.md"
-        readme.write_text(
-            readme.read_text(encoding="utf-8").replace(
-                "releases/download/v0.5.0/install.sh",
-                "releases/download/v0.4.0/install.sh",
-            ),
-            encoding="utf-8",
+        original = readme.read_text(encoding="utf-8")
+        mutated = original.replace(
+            f"releases/download/v{CURRENT_VERSION}/install.sh",
+            f"releases/download/v{STALE_VERSION}/install.sh",
         )
+        self.assertNotEqual(mutated, original)
+        readme.write_text(mutated, encoding="utf-8")
         res = self._run(tmp)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("install_url", res.stderr)
@@ -72,7 +92,8 @@ class CheckReleaseDocsTests(unittest.TestCase):
         tmp = self._make_copy()
         readme = tmp / "README.md"
         readme.write_text(
-            readme.read_text(encoding="utf-8") + "\n# stale example: --version v0.4.0\n",
+            readme.read_text(encoding="utf-8")
+            + f"\n# stale example: --version v{STALE_VERSION}\n",
             encoding="utf-8",
         )
         res = self._run(tmp)
@@ -82,15 +103,16 @@ class CheckReleaseDocsTests(unittest.TestCase):
     def test_catches_mismatched_docker_run_tag(self) -> None:
         tmp = self._make_copy()
         install = tmp / "docs" / "guide" / "install.md"
-        text = install.read_text(encoding="utf-8")
-        # Replace only the second occurrence (docker run) while leaving docker pull at v0.5.0
-        idx = text.rfind("ghcr.io/shardiolabs/shardiokv:v0.5.0")
+        original = install.read_text(encoding="utf-8")
+        needle = f"ghcr.io/shardiolabs/shardiokv:v{CURRENT_VERSION}"
+        idx = original.rfind(needle)
         self.assertGreater(idx, 0)
         mutated = (
-            text[:idx]
-            + "ghcr.io/shardiolabs/shardiokv:v0.4.0"
-            + text[idx + len("ghcr.io/shardiolabs/shardiokv:v0.5.0") :]
+            original[:idx]
+            + f"ghcr.io/shardiolabs/shardiokv:v{STALE_VERSION}"
+            + original[idx + len(needle) :]
         )
+        self.assertNotEqual(mutated, original)
         install.write_text(mutated, encoding="utf-8")
         res = self._run(tmp)
         self.assertNotEqual(res.returncode, 0)
@@ -99,10 +121,13 @@ class CheckReleaseDocsTests(unittest.TestCase):
     def test_catches_version_suffix_typo(self) -> None:
         tmp = self._make_copy()
         gs = tmp / "docs" / "guide" / "getting-started.md"
-        gs.write_text(
-            gs.read_text(encoding="utf-8").replace("--version v0.5.0", "--version v0.5.01"),
-            encoding="utf-8",
+        original = gs.read_text(encoding="utf-8")
+        mutated = original.replace(
+            f"--version v{CURRENT_VERSION}",
+            f"--version v{CURRENT_VERSION}1",
         )
+        self.assertNotEqual(mutated, original)
+        gs.write_text(mutated, encoding="utf-8")
         res = self._run(tmp)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("version_flag", res.stderr)
@@ -110,17 +135,36 @@ class CheckReleaseDocsTests(unittest.TestCase):
     def test_catches_commented_pyproject_version(self) -> None:
         tmp = self._make_copy()
         py = tmp / "pyproject.toml"
-        py.write_text(
-            py.read_text(encoding="utf-8").replace(
-                'version = "0.5.0"',
-                'version = "0.4.0"\n# version = "0.5.0"',
-                1,
-            ),
+        original = py.read_text(encoding="utf-8")
+        mutated = original.replace(
+            f'version = "{CURRENT_VERSION}"',
+            f'version = "{STALE_VERSION}"\n# version = "{CURRENT_VERSION}"',
+            1,
+        )
+        self.assertNotEqual(mutated, original)
+        py.write_text(mutated, encoding="utf-8")
+        res = self._run(tmp)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("pyproject.toml", res.stderr)
+
+    def test_catches_stale_pins_in_other_public_guides(self) -> None:
+        tmp = self._make_copy()
+        engines = tmp / "docs" / "guide" / "engines.md"
+        engines.write_text(
+            engines.read_text(encoding="utf-8")
+            + f"\n# stale wheel: releases/download/v{STALE_VERSION}/shardiokv-{STALE_VERSION}-py3-none-any.whl\n",
+            encoding="utf-8",
+        )
+        benchmarks = tmp / "docs" / "guide" / "benchmarks.md"
+        benchmarks.write_text(
+            benchmarks.read_text(encoding="utf-8")
+            + f"\n# stale installer: --version v{STALE_VERSION}\n",
             encoding="utf-8",
         )
         res = self._run(tmp)
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn("pyproject.toml", res.stderr)
+        self.assertIn("docs/guide/engines.md", res.stderr)
+        self.assertIn("docs/guide/benchmarks.md", res.stderr)
 
     def test_catches_missing_guide_and_phase_jargon(self) -> None:
         tmp = self._make_copy()

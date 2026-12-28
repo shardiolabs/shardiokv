@@ -116,10 +116,17 @@ def check_doc_pins(rel: str, required: tuple[str, ...]) -> None:
             fail(f"{rel}: missing required {req} pin for v{ver}")
 
 
-# 1. Exact version parity across user-facing docs and current release notes
+# 1. Exact version parity across user-facing docs, guides, and current release notes
 check_doc_pins("README.md", ("install_url", "version_flag", "wheel_url", "support_matrix"))
 check_doc_pins("docs/guide/install.md", ("install_url", "version_flag", "wheel_url", "ghcr_tag"))
 check_doc_pins("docs/guide/getting-started.md", ("install_url", "version_flag", "wheel_url"))
+for extra_guide in (
+    "docs/guide/engines.md",
+    "docs/guide/codecs-and-tuning.md",
+    "docs/guide/security-and-isolation.md",
+    "docs/guide/benchmarks.md",
+):
+    check_doc_pins(extra_guide, ())
 
 notes_rel = f"docs/operations/release-notes-{ver}.md"
 notes_path = root / notes_rel
