@@ -30,7 +30,7 @@ os.environ["PYTHONPATH"] = f"{REPO_ROOT / 'python'}:{os.environ.get('PYTHONPATH'
 from shardiokv_vllm.client import ShardioKvClient
 from shardiokv_vllm.connector import AttnGroupSpec, ShardioKVConnector
 
-DAEMON_BIN = REPO_ROOT / "target" / "release" / "shardiokv-daemon"
+DAEMON_BIN = next((p for p in (REPO_ROOT / "target" / "release" / "shardiokv", REPO_ROOT / "target" / "debug" / "shardiokv", REPO_ROOT / "target" / "release" / "shardiokv-daemon") if p.exists()), REPO_ROOT / "target" / "release" / "shardiokv")
 
 
 def start_daemon(launch_dir: Path, codec: str = "turboquant35", l1_mib: int = 2048):

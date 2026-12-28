@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT / "python"))
 
 from shardiokv_vllm.hisparse_adapter import ShardioSparseOffloadClient  # noqa: E402
 
-DAEMON_BIN = ROOT / "target" / "release" / "shardiokv-daemon"
+DAEMON_BIN = next((p for p in (ROOT / "target" / "release" / "shardiokv", ROOT / "target" / "debug" / "shardiokv", ROOT / "target" / "release" / "shardiokv-daemon") if p.exists()), ROOT / "target" / "release" / "shardiokv")
 
 
 def percentile(vals: list[float], p: float) -> float:

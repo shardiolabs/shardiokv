@@ -884,6 +884,11 @@ impl TurboQuant25RustCodec {
         let d = u16::from_le_bytes(p[12..14].try_into().unwrap()) as usize;
         let n_groups = u16::from_le_bytes(p[14..16].try_into().unwrap()) as usize;
         let has_qjl = u16::from_le_bytes(p[16..18].try_into().unwrap()) != 0;
+        if d != self.head_dim || n_groups == 0 || !n_vecs.is_multiple_of(n_groups) {
+            return Err(CodecError::Backend(format!(
+                "invalid TQ25 geometry: dim={d}, n_vecs={n_vecs}, n_groups={n_groups}"
+            )));
+        }
         let vec_bytes = d * 2;
         if n_vecs.saturating_mul(vec_bytes) != raw_bytes || out.len() != raw_bytes {
             return Err(CodecError::LengthMismatch {

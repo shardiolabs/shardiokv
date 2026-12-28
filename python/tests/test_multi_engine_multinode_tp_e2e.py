@@ -1496,6 +1496,134 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
         finally:
             pool.close()
 
+    def test_failed_sync_load_skips_delta_save_and_unregistered_io_falls_back(self) -> None:
+        """Failed sync load must not save poisoned delta chunks; io_registered=False must stay on main client."""
+        from types import SimpleNamespace
+        from shardiokv_vllm.connector import ShardioKVConnectorMetadata, VllmReqTransfer
+
+        try:
+            import torch
+        except Exception:
+            self.skipTest("torch required")
+
+        token = secrets.token_hex(32)
+        _, sock, tok = self._spawn_daemon("poison_guard", token_hex=token)
+        vcfg = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(
+                kv_connector_extra_config={
+                    "socket_path": str(sock),
+                    "token_file": str(tok),
+                    "codec": "Passthrough",
+                    "chunk_blocks": 2,
+                }
+            ),
+            cache_config=SimpleNamespace(block_size=16, cache_dtype="auto"),
+            model_config=SimpleNamespace(
+                model="Qwen/Qwen3-0.6B",
+                dtype="bfloat16",
+                hf_text_config=SimpleNamespace(
+                    num_hidden_layers=2,
+                    num_key_value_heads=2,
+                    head_dim=64,
+                    hidden_size=128,
+                    num_attention_heads=2,
+                ),
+            ),
+            parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+        )
+        attn_spec = SimpleNamespace(
+            block_size=16, sliding_window=None, head_size=64, num_kv_heads=2, dtype=torch.bfloat16
+        )
+        kcfg = SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(
+                    kv_cache_spec=attn_spec,
+                    layer_names=["layers.0.self_attn", "layers.1.self_attn"],
+                )
+            ]
+        )
+        conn = ShardioKVConnector(vcfg, role=KVConnectorRole.WORKER, kv_cache_config=kcfg)
+        try:
+            kv0 = torch.randn((2, 16, 16, 2, 64), dtype=torch.bfloat16)
+            kv1 = torch.randn((2, 16, 16, 2, 64), dtype=torch.bfloat16)
+            conn.register_kv_caches({"layers.0.self_attn": kv0, "layers.1.self_attn": kv1})
+            self.assertFalse(conn._attn_groups[0].io_registered)
+
+            tokens = list(range(500, 628))  # 4 chunks of 32 tokens
+            salt = b"tenant-poison-check"
+            # Request claims chunks 0..2 should load (will fail with cache_miss!) and 2..4 should save.
+            meta = ShardioKVConnectorMetadata(
+                requests=[
+                    VllmReqTransfer(
+                        req_id="req-fail-sync-load",
+                        token_ids=tokens,
+                        group_block_ids=[[1, 2, 3, 4, 5, 6, 7, 8]],
+                        cache_salt=salt,
+                        load_start_chunk=0,
+                        load_chunks=2,
+                        store_start_chunk=2,
+                        total_chunks=4,
+                        is_async_load=False,
+                    )
+                ]
+            )
+            conn._connector_metadata = meta
+            conn.start_load_kv(forward_context=None)
+            self.assertEqual(conn.get_block_ids_with_load_errors(), {1, 2, 3, 4})
+            conn.save_kv_layer("layers.0.self_attn", kv0)
+            conn.save_kv_layer("layers.1.self_attn", kv1)
+            conn.wait_for_save()
+
+            # None of chunks 0..4 may have been persisted (delta chunks 2..3 must NOT poison cache).
+            keys_l0 = conn._chunk_keys_for_request(tokens, salt, layer_group_id=0, max_chunks=4, grp=conn._attn_groups[0])
+            self.assertEqual(conn.client.batch_exists(keys_l0), [False, False, False, False])
+
+            # Now save a healthy request cleanly and verify multi-layer load works with io_registered=False.
+            conn._connector_metadata = ShardioKVConnectorMetadata(
+                requests=[
+                    VllmReqTransfer(
+                        req_id="req-clean-save",
+                        token_ids=tokens,
+                        group_block_ids=[[1, 2, 3, 4, 5, 6, 7, 8]],
+                        cache_salt=salt,
+                        load_start_chunk=0,
+                        load_chunks=0,
+                        store_start_chunk=0,
+                        total_chunks=4,
+                        is_async_load=False,
+                    )
+                ]
+            )
+            conn.save_kv_layer("layers.0.self_attn", kv0)
+            conn.save_kv_layer("layers.1.self_attn", kv1)
+            conn.wait_for_save()
+            self.assertEqual(conn.client.batch_exists(keys_l0), [True, True, True, True])
+
+            dst0 = torch.zeros_like(kv0)
+            dst1 = torch.zeros_like(kv1)
+            conn._registered_kv_caches = {"layers.0.self_attn": dst0, "layers.1.self_attn": dst1}
+            conn._connector_metadata = ShardioKVConnectorMetadata(
+                requests=[
+                    VllmReqTransfer(
+                        req_id="req-clean-load",
+                        token_ids=tokens,
+                        group_block_ids=[[1, 2, 3, 4, 5, 6, 7, 8]],
+                        cache_salt=salt,
+                        load_start_chunk=0,
+                        load_chunks=4,
+                        store_start_chunk=4,
+                        total_chunks=4,
+                        is_async_load=False,
+                    )
+                ]
+            )
+            conn.start_load_kv(forward_context=None)
+            self.assertEqual(conn.get_block_ids_with_load_errors(), set())
+            self.assertTrue(torch.equal(dst0[:, 1:9], kv0[:, 1:9]))
+            self.assertTrue(torch.equal(dst1[:, 1:9], kv1[:, 1:9]))
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

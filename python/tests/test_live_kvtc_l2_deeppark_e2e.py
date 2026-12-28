@@ -33,7 +33,7 @@ os.environ["PYTHONPATH"] = f"{REPO_ROOT / 'python'}:{os.environ.get('PYTHONPATH'
 
 from shardiokv_vllm.client import ShardioKvClient
 
-DAEMON_BIN = REPO_ROOT / "target" / "release" / "shardiokv-daemon"
+DAEMON_BIN = next((p for p in (REPO_ROOT / "target" / "release" / "shardiokv", REPO_ROOT / "target" / "debug" / "shardiokv", REPO_ROOT / "target" / "release" / "shardiokv-daemon") if p.exists()), REPO_ROOT / "target" / "release" / "shardiokv")
 CALIB_FILE = REPO_ROOT / "bench" / "e2e_before_after" / "qwen3-1.7b-kvtc16x.skvcalib"
 
 

@@ -38,7 +38,7 @@ def _wait_for_socket(sock: Path, timeout_s: float = 5.0) -> None:
 def main() -> None:
     from sglang.srt.mem_cache.hicache_storage import HiCacheStorage, HiCacheStorageConfig
 
-    daemon_bin = REPO_ROOT / "target" / "release" / "shardiokv-daemon"
+    daemon_bin = next((p for p in (REPO_ROOT / "target" / "release" / "shardiokv", REPO_ROOT / "target" / "debug" / "shardiokv", REPO_ROOT / "target" / "release" / "shardiokv-daemon") if p.exists()), REPO_ROOT / "target" / "release" / "shardiokv")
     assert daemon_bin.exists(), f"Build release daemon first: {daemon_bin}"
 
     head_dim = 128

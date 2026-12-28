@@ -36,7 +36,7 @@ from shardiokv_vllm.hisparse_adapter import (
     build_hisparse_multiconnector_config,
 )
 
-DAEMON_BIN = REPO_ROOT / "target" / "release" / "shardiokv-daemon"
+DAEMON_BIN = next((p for p in (REPO_ROOT / "target" / "release" / "shardiokv", REPO_ROOT / "target" / "debug" / "shardiokv", REPO_ROOT / "target" / "release" / "shardiokv-daemon") if p.exists()), REPO_ROOT / "target" / "release" / "shardiokv")
 
 
 def start_daemon(launch_dir: Path, l2_dir: Path | None = None, slot_bytes: int | None = None, head_dim: int = 128, n_kv_heads: int = 2):

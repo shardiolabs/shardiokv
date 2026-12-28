@@ -33,7 +33,8 @@ pub struct MappedPool {
     _fd: OwnedFd,
 }
 
-// SAFETY: Access is serialized by the daemon's pool map lock and explicit RPC barriers.
+// SAFETY: Concurrent access is synchronized by the daemon's pool map lock, explicit
+// RPC barriers (`wait_all_prefetches`), and pairwise-disjoint slot range verification.
 unsafe impl Send for MappedPool {}
 unsafe impl Sync for MappedPool {}
 
@@ -130,7 +131,7 @@ impl MappedPool {
                     pool_len: self.len,
                 });
             }
-            if contiguous && slot_id != first.wrapping_add(i as u32) {
+            if contiguous && first.checked_add(i as u32) != Some(slot_id) {
                 contiguous = false;
             }
         }
@@ -166,15 +167,15 @@ impl MappedPool {
     }
 
     /// Reads concatenated slot payloads into a contiguous buffer (bounds-checked).
+    /// Slices strictly per slot (never aliasing unrelated slots in the mapping).
     pub fn gather_slots(&self, slot_ids: &[u32], slot_bytes: usize) -> Result<Vec<u8>, ShmError> {
         if let Some((start, end)) = self.contiguous_slot_range(slot_ids, slot_bytes)? {
-            // SAFETY: `self.ptr` is valid for `self.len` bytes and `end <= self.len`.
-            let slab = unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) };
-            return Ok(slab[start..end].to_vec());
+            // SAFETY: `[start, end)` is within `self.len` and no concurrent write aliases these slots.
+            let region =
+                unsafe { slice::from_raw_parts(self.ptr.as_ptr().add(start), end - start) };
+            return Ok(region.to_vec());
         }
         let mut out = Vec::with_capacity(slot_ids.len().saturating_mul(slot_bytes));
-        // SAFETY: `self.ptr` is valid for `self.len` bytes for the lifetime of `self`.
-        let slab = unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) };
         for &slot_id in slot_ids {
             let start =
                 (slot_id as usize)
@@ -198,14 +199,20 @@ impl MappedPool {
                     pool_len: self.len,
                 });
             }
-            out.extend_from_slice(&slab[start..end]);
+            // SAFETY: `[start, end)` is within `self.len` and only the requested slot is read.
+            let slot_slice =
+                unsafe { slice::from_raw_parts(self.ptr.as_ptr().add(start), slot_bytes) };
+            out.extend_from_slice(slot_slice);
         }
         Ok(out)
     }
 
-    /// Scatters a contiguous decoded buffer back into the requested `slot_ids` while the caller
-    /// holds the daemon state lock synchronizing pool writes.
-    pub fn scatter_slots_locked(
+    /// Scatters a contiguous decoded buffer back into the requested `slot_ids`.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive write synchronization over the targeted slots in this mapping
+    /// (for example, the daemon state lock with no concurrent direct-memfd readers/writers).
+    pub unsafe fn scatter_slots_locked(
         &self,
         slot_ids: &[u32],
         slot_bytes: usize,

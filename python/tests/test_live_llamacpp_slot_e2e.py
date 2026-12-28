@@ -26,7 +26,7 @@ import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DAEMON_BIN = REPO_ROOT / "target" / "release" / "shardiokv-daemon"
+DAEMON_BIN = next((p for p in (REPO_ROOT / "target" / "release" / "shardiokv", REPO_ROOT / "target" / "debug" / "shardiokv", REPO_ROOT / "target" / "release" / "shardiokv-daemon") if p.exists()), REPO_ROOT / "target" / "release" / "shardiokv")
 SLOT_CLI = REPO_ROOT / "target" / "release" / "shardiokv-llamacpp-slot"
 LLAMA_SERVER = Path.home() / "llamacpp-v1.2.0" / "bin" / "llama-server"
 GGUF_MODEL = Path.home() / "models" / "lfm25-24b-a2b" / "LFM2.5-24B-A2B-QAD-Q4_0.gguf"

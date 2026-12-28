@@ -95,7 +95,9 @@ impl PoolBackend {
         src: &[u8],
     ) -> Result<(), ShmError> {
         match self {
-            Self::Memfd(p) => p.scatter_slots_locked(slot_ids, slot_bytes, src),
+            // SAFETY: Caller holds `&mut self` under the daemon state lock with no concurrent
+            // direct-memfd writers on this connection's pool.
+            Self::Memfd(p) => unsafe { p.scatter_slots_locked(slot_ids, slot_bytes, src) },
             Self::CudaIpc(p) => p.scatter_slots(slot_ids, slot_bytes, src),
         }
     }
@@ -1385,6 +1387,9 @@ fn dispatch(
                 };
 
             if can_direct_memfd {
+                // Drain any in-flight async sparse prefetches before lock-free direct Memfd writes
+                // so a background sparse scatter cannot alias these slots.
+                shared.wait_all_prefetches();
                 // 2a. Zero-allocation parallel Rayon decode directly into disjoint Memfd slices!
                 let decode_times_res: Result<Vec<u64>, String> = fetched
                     .into_par_iter()

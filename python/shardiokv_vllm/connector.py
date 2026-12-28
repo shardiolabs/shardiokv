@@ -137,6 +137,7 @@ class AttnGroupSpec:
     bank_slot_stride: int = 0
     bank_futures: List[Optional[Future]] = field(default_factory=list)
     bank_cursor: int = 0
+    io_registered: bool = False
 
 
 def _pool_write_prefix(pool: Any, data: bytes) -> None:
@@ -608,6 +609,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._inflight_prefill_reqs: Dict[str, _InflightPrefillReq] = {}
         self._max_tracked_reqs: int = 65536
         self._load_error_block_ids: set[int] = set()
+        self._failed_load_req_ids: set[str] = set()
         self._finished_recving: set[str] = set()
         self._failed_recving: set[str] = set()
 
@@ -755,9 +757,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     if has_cuda_kv:
                         grp.pool.pin_cuda()
                     self.client.register_memfd_pool(grp.pool_id, grp.pool)
+                    grp.io_registered = False
                     if io_ready and self._io_client is not None:
                         try:
                             self._io_client.register_memfd_pool(grp.pool_id, grp.pool)
+                            grp.io_registered = True
                         except Exception as exc:
                             self._warn_fail_open("io_client.register_memfd_pool", exc)
                             io_ready = False
@@ -802,9 +806,19 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         if self._pool is None:
             self._pool = MemfdPool(self._pool_slots, self.slot_bytes)
             self.client.register_memfd_pool(self._pool_id, self._pool)
+            io_cli = getattr(self, "_io_client", None)
+            fallback_io_reg = False
+            if io_cli is not None and not self._standalone:
+                try:
+                    io_cli.register_memfd_pool(self._pool_id, self._pool)
+                    fallback_io_reg = True
+                except Exception as exc:
+                    self._warn_fail_open("io_client.register_memfd_pool(fallback)", exc)
             if self._primary_attn_group is not None and self._primary_attn_group.pool is None:
                 self._primary_attn_group.pool = self._pool
                 self._primary_attn_group.pool_id = self._pool_id
+                self._primary_attn_group.io_registered = fallback_io_reg
+                self._configure_group_banks(self._primary_attn_group)
 
         if os.environ.get("SHARDIOKV_DEBUG") and kv_caches:
             grp_dbg = [
@@ -843,6 +857,8 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
     def unregister_kv_caches(self) -> None:
         self._drain_async_saves()
         self._gpu_load_staging = None
+        if hasattr(self, "_failed_load_req_ids"):
+            self._failed_load_req_ids.clear()
         closed_pool_ids: set[int] = set()
         for grp in self._attn_groups:
             if grp.pool is not None:
@@ -852,6 +868,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     closed_pool_ids.add(grp.pool_id)
                 grp.pool = None
                 grp.bank_futures = []
+                grp.io_registered = False
                 grp.pool_id = self._next_attn_pool_id
                 self._next_attn_pool_id += 1
         if self._pool is not None:
@@ -1891,6 +1908,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 pool=self._pool,
                 chunk_blocks=self._chunk_blocks,
                 use_compressed=(self.dtype == "bf16"),
+                io_registered=False,
             )
             self._configure_group_banks(fallback_grp)
             for ln, t in fallback_layers:
@@ -2008,7 +2026,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                     kv_cache_layer[:, blk_idx_t] = kv_gpu
                                 else:
                                     kv_cache_layer[blk_idx_t] = kv_gpu
-                                return None
+                                ev = torch.cuda.Event()
+                                ev.record(torch.cuda.current_stream(kv_cache_layer.device))
+                                return ev
                             if is_cuda_layer:
                                 # Direct pinned-memfd -> GPU DMA + GPU-side permute & scatter!
                                 gpu_u8 = self._get_gpu_load_staging(total_bytes, kv_cache_layer.device)
@@ -2049,6 +2069,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     can_pipeline = (
                         is_cuda_layer
                         and num_banks >= 2
+                        and grp.io_registered
                         and isinstance(grp.pool, MemfdPool)
                         and io_exec is not None
                         and io_cli is not None
@@ -2102,7 +2123,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         for kv_cache_layer, lid, batch_cis, blk_idx_t, all_keys in work_items:
                             transfers = _make_load_transfers(lid, batch_cis, all_keys, 0)
                             self.client.start_load(request_id=req.req_id, transfers=transfers)
-                            _scatter_from_bank(kv_cache_layer, len(batch_cis), blk_idx_t, 0)
+                            ev = _scatter_from_bank(kv_cache_layer, len(batch_cis), blk_idx_t, 0)
+                            if ev is not None:
+                                # Synchronize before the next iteration overwrites bank 0 slots.
+                                with gpu_sync_allowed():
+                                    ev.synchronize()
 
                 # 2. Load ALL hybrid Mamba/GDN/PLE recurrent state groups 100% LOSSLESS (O(1) boundary checkpoint!).
                 if self._mamba_groups and self._mamba_pool is not None:
@@ -2208,6 +2233,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             raw_blocks = [self._aux_pool.read_slot(bi) for bi in range(len(transfers))]
                             self._unpack_recurrent_blocks(layer_cache, dst_b, raw_blocks)
             except Exception as exc:
+                failed_set = getattr(self, "_failed_load_req_ids", None)
+                if failed_set is not None:
+                    failed_set.add(req.req_id)
                 if req.is_async_load or self._is_multi_group or len(req.group_block_ids) > 1:
                     # Multi-group models MUST report request-level failures via
                     # `KVConnectorTransferResults.failed_recving` (vLLM 0.36.0 raises RuntimeError
@@ -2300,6 +2328,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         copy_stream = getattr(self, "_copy_stream", None)
         use_async_dma = (
             grp is not None
+            and grp.io_registered
             and is_cuda_layer
             and isinstance(pool, MemfdPool)
             and io_exec is not None
@@ -2307,8 +2336,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             and copy_stream is not None
         )
         md_list = list(self.model_digest)
+        failed_loads = getattr(self, "_failed_load_req_ids", ())
 
         for req in metadata.requests:
+            if req.req_id in failed_loads:
+                continue
             if req.total_chunks <= req.store_start_chunk or gid >= len(req.group_block_ids):
                 continue
             grp_blocks = req.group_block_ids[gid]
@@ -2496,8 +2528,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         if not isinstance(metadata, ShardioKVConnectorMetadata) or not metadata.requests:
             return
 
+        failed_loads = getattr(self, "_failed_load_req_ids", ())
         if self._mamba_groups and self._mamba_pool is not None:
             for req in metadata.requests:
+                if req.req_id in failed_loads:
+                    continue
                 if req.total_chunks <= req.store_start_chunk or req.total_chunks <= 0:
                     continue
                 last_ci = req.total_chunks - 1
@@ -2562,6 +2597,8 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             cb = self._chunk_blocks
             aux_cap = max(1, self._aux_pool.num_slots)
             for req in metadata.requests:
+                if req.req_id in failed_loads:
+                    continue
                 if req.total_chunks <= req.store_start_chunk or req.total_chunks <= 0:
                     continue
                 idx_blocks = req.group_block_ids[self._indexer_group_id]
@@ -2635,6 +2672,8 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         # KV blocks before the daemon has copied raw bytes out of memfd; Rayon compression
         # continues asynchronously in the daemon while vLLM decodes/streams.
         self._drain_async_saves()
+        if hasattr(self, "_failed_load_req_ids"):
+            self._failed_load_req_ids.clear()
         total_raw = 0
         total_comp = 0
         if self._standalone:

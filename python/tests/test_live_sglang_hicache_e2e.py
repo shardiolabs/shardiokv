@@ -28,7 +28,7 @@ sys.path.insert(0, str(REPO_ROOT / "python"))
 
 from shardiokv_vllm.client import ShardioKvClient
 
-DAEMON_BIN = REPO_ROOT / "target" / "release" / "shardiokv-daemon"
+DAEMON_BIN = next((p for p in (REPO_ROOT / "target" / "release" / "shardiokv", REPO_ROOT / "target" / "debug" / "shardiokv", REPO_ROOT / "target" / "release" / "shardiokv-daemon") if p.exists()), REPO_ROOT / "target" / "release" / "shardiokv")
 
 
 def free_port() -> int:
