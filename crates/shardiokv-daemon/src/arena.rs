@@ -3,7 +3,7 @@
 //! and `StartLoad`, atomic temp-file + `rename` L2 spills, optional durable L2 snapshot +
 //! append-only WAL persistence (`--l2-durable`), and `retention: zero` enforcement.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -133,10 +133,178 @@ struct StoredEntry {
     channel: ChannelKind,
     raw_bytes: usize,
     compressed_bytes: u64,
-    payload_blake3: [u8; 32],
+    /// Lazily computed on L2 spill (always `Some` when resident in L2); avoids serial
+    /// BLAKE3 hashing under the arena mutex for L1-only chunks.
+    payload_blake3: Option<[u8; 32]>,
     /// `Some(Arc<Vec<u8>>)` when resident in L1 DRAM (O(1) zero-copy read sharing); `None` when spilled to L2 NVMe.
     l1_payload: Option<Arc<Vec<u8>>>,
     l2_path: Option<PathBuf>,
+}
+
+/// O(1) intrusive doubly-linked LRU queue indexed by [`ChunkKey`] (front = oldest, back = newest).
+#[derive(Debug, Default)]
+struct LruQueue {
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    index: HashMap<ChunkKey, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LruNode {
+    key: ChunkKey,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+impl LruQueue {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[inline]
+    fn front(&self) -> Option<&ChunkKey> {
+        self.head
+            .and_then(|i| self.nodes[i].as_ref().map(|n| &n.key))
+    }
+
+    fn push_back(&mut self, key: ChunkKey) {
+        if self.index.contains_key(&key) {
+            self.touch(&key);
+            return;
+        }
+        let prev = self.tail;
+        let node = LruNode {
+            key,
+            prev,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        if let Some(t) = prev {
+            if let Some(tn) = self.nodes[t].as_mut() {
+                tn.next = Some(idx);
+            }
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+        self.index.insert(key, idx);
+    }
+
+    fn remove(&mut self, key: &ChunkKey) -> bool {
+        let Some(idx) = self.index.remove(key) else {
+            return false;
+        };
+        let Some(node) = self.nodes[idx].take() else {
+            return false;
+        };
+        match node.prev {
+            Some(p) => {
+                if let Some(pn) = self.nodes[p].as_mut() {
+                    pn.next = node.next;
+                }
+            }
+            None => self.head = node.next,
+        }
+        match node.next {
+            Some(n) => {
+                if let Some(nn) = self.nodes[n].as_mut() {
+                    nn.prev = node.prev;
+                }
+            }
+            None => self.tail = node.prev,
+        }
+        self.free.push(idx);
+        true
+    }
+
+    fn touch(&mut self, key: &ChunkKey) {
+        let Some(&idx) = self.index.get(key) else {
+            return;
+        };
+        if self.tail == Some(idx) {
+            return;
+        }
+        let Some(node) = self.nodes[idx] else {
+            return;
+        };
+        match node.prev {
+            Some(p) => {
+                if let Some(pn) = self.nodes[p].as_mut() {
+                    pn.next = node.next;
+                }
+            }
+            None => self.head = node.next,
+        }
+        if let Some(n) = node.next
+            && let Some(nn) = self.nodes[n].as_mut()
+        {
+            nn.prev = node.prev;
+        }
+        let old_tail = self.tail;
+        if let Some(t) = old_tail
+            && let Some(tn) = self.nodes[t].as_mut()
+        {
+            tn.next = Some(idx);
+        } else {
+            self.head = Some(idx);
+        }
+        if let Some(cur) = self.nodes[idx].as_mut() {
+            cur.prev = old_tail;
+            cur.next = None;
+        }
+        self.tail = Some(idx);
+    }
+
+    fn pop_front(&mut self) -> Option<ChunkKey> {
+        let key = *self.front()?;
+        self.remove(&key);
+        Some(key)
+    }
+
+    fn pop_back(&mut self) -> Option<ChunkKey> {
+        let key = self
+            .tail
+            .and_then(|i| self.nodes[i].as_ref().map(|n| n.key))?;
+        self.remove(&key);
+        Some(key)
+    }
+
+    fn iter(&self) -> LruIter<'_> {
+        LruIter {
+            queue: self,
+            cur: self.head,
+        }
+    }
+}
+
+struct LruIter<'a> {
+    queue: &'a LruQueue,
+    cur: Option<usize>,
+}
+
+impl<'a> Iterator for LruIter<'a> {
+    type Item = &'a ChunkKey;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let idx = self.cur?;
+        let node = self.queue.nodes[idx].as_ref()?;
+        self.cur = node.next;
+        Some(&node.key)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -157,9 +325,9 @@ pub struct KvArena {
     max_l2_entries: usize,
     entries: HashMap<ChunkKey, StoredEntry>,
     /// True LRU order of L1-resident keys (front = oldest, back = most recently used).
-    l1_lru: VecDeque<ChunkKey>,
+    l1_lru: LruQueue,
     /// FIFO/LRU order of L2-resident keys for bounded `--l2-max-mib` & entry-cap eviction.
-    l2_lru: VecDeque<ChunkKey>,
+    l2_lru: LruQueue,
     /// Short read-lease deadlines protecting recently probed chunks from eviction races.
     pinned_until: HashMap<ChunkKey, Instant>,
     /// Number of WAL records appended since last snapshot compaction.
@@ -235,8 +403,8 @@ impl KvArena {
             cfg,
             max_l2_entries: max_l2_entries.max(1),
             entries: HashMap::new(),
-            l1_lru: VecDeque::new(),
-            l2_lru: VecDeque::new(),
+            l1_lru: LruQueue::new(),
+            l2_lru: LruQueue::new(),
             pinned_until: HashMap::new(),
             wal_ops_since_compact: 0,
             wal_unsynced_puts: 0,
@@ -393,7 +561,7 @@ impl KvArena {
                     channel: rec.channel,
                     raw_bytes: rec.raw_bytes,
                     compressed_bytes: rec.compressed_bytes,
-                    payload_blake3: rec.payload_blake3,
+                    payload_blake3: Some(rec.payload_blake3),
                     l1_payload: None,
                     l2_path: Some(skv_path),
                 },
@@ -443,15 +611,16 @@ impl KvArena {
             return Ok(());
         };
         let mut recs = Vec::with_capacity(self.l2_lru.len());
-        for key in &self.l2_lru {
+        for key in self.l2_lru.iter() {
             if let Some(e) = self.entries.get(key)
                 && e.l2_path.is_some()
+                && let Some(payload_blake3) = e.payload_blake3
             {
                 recs.push(DiskEntryRecord {
                     key: *key,
                     salt_hash: e.salt_hash,
                     model_digest: e.model_digest,
-                    payload_blake3: e.payload_blake3,
+                    payload_blake3,
                     raw_bytes: e.raw_bytes,
                     compressed_bytes: e.compressed_bytes,
                     codec: e.codec,
@@ -595,8 +764,9 @@ impl KvArena {
         if newest_first.len() <= 1 {
             return;
         }
-        let flushed_set: HashSet<ChunkKey> = newest_first.iter().copied().collect();
-        self.l2_lru.retain(|k| !flushed_set.contains(k));
+        for key in newest_first {
+            self.l2_lru.remove(key);
+        }
         for key in newest_first.iter().rev() {
             if self.entries.get(key).is_some_and(|e| e.l2_path.is_some()) {
                 self.l2_lru.push_back(*key);
@@ -662,7 +832,6 @@ impl KvArena {
             });
         }
         let salt_hash = *blake3::hash(salt).as_bytes();
-        let payload_blake3 = *blake3::hash(&chunk.payload).as_bytes();
 
         if let Some(quota) = self.cfg.per_salt_quota_bytes {
             if comp_bytes > quota {
@@ -729,7 +898,7 @@ impl KvArena {
                 channel: chunk.channel,
                 raw_bytes: chunk.raw_bytes,
                 compressed_bytes: comp_bytes,
-                payload_blake3,
+                payload_blake3: None,
                 l1_payload: Some(Arc::new(chunk.payload)),
                 l2_path: None,
             },
@@ -793,16 +962,18 @@ impl KvArena {
                 meta,
             })
         } else {
-            l2_path.map(|path| ReadPlan::L2 {
-                key: *key,
-                path,
-                codec,
-                channel,
-                raw_bytes,
-                compressed_bytes,
-                payload_blake3,
-                meta,
-            })
+            l2_path
+                .zip(payload_blake3)
+                .map(|(path, payload_blake3)| ReadPlan::L2 {
+                    key: *key,
+                    path,
+                    codec,
+                    channel,
+                    raw_bytes,
+                    compressed_bytes,
+                    payload_blake3,
+                    meta,
+                })
         }
     }
 
@@ -823,10 +994,9 @@ impl KvArena {
         } else {
             self.lookup_misses += 1;
             if evict_corrupt
-                && self
-                    .entries
-                    .get(key)
-                    .is_some_and(|e| e.l2_path.is_some() && e.payload_blake3 == expected_blake3)
+                && self.entries.get(key).is_some_and(|e| {
+                    e.l2_path.is_some() && e.payload_blake3 == Some(expected_blake3)
+                })
             {
                 let _ = self.remove_entry_inner(key, true);
             }
@@ -998,10 +1168,7 @@ impl KvArena {
     }
 
     fn touch_l1(&mut self, key: &ChunkKey) {
-        if let Some(pos) = self.l1_lru.iter().position(|k| k == key) {
-            self.l1_lru.remove(pos);
-            self.l1_lru.push_back(*key);
-        }
+        self.l1_lru.touch(key);
     }
 
     /// Pops the oldest unpinned L1 key (falling back to oldest overall if every entry is pinned).
@@ -1030,14 +1197,14 @@ impl KvArena {
 
     fn find_oldest_for_salt(&self, salt_hash: [u8; 32]) -> Option<ChunkKey> {
         // Evict cold L2 entries for this salt before hot L1 entries (L2 was spilled earlier).
-        for k in &self.l2_lru {
+        for k in self.l2_lru.iter() {
             if let Some(e) = self.entries.get(k)
                 && e.salt_hash == salt_hash
             {
                 return Some(*k);
             }
         }
-        for k in &self.l1_lru {
+        for k in self.l1_lru.iter() {
             if let Some(e) = self.entries.get(k)
                 && e.salt_hash == salt_hash
             {
@@ -1064,7 +1231,7 @@ impl KvArena {
             payload,
             salt_hash,
             model_digest,
-            payload_blake3,
+            cached_blake3,
             raw_bytes,
             codec,
             channel,
@@ -1085,6 +1252,7 @@ impl KvArena {
         else {
             return Ok(());
         };
+        let payload_blake3 = cached_blake3.unwrap_or_else(|| *blake3::hash(&payload).as_bytes());
 
         // Enforce optional L2 byte cap before writing the new file.
         // Peek front before removal so a failed unlink keeps the victim tracked in `l2_lru`.
@@ -1151,6 +1319,7 @@ impl KvArena {
         let prev_payload = self.entries.get_mut(key).and_then(|e| e.l1_payload.take());
         if let Some(entry) = self.entries.get_mut(key) {
             entry.l2_path = Some(final_path.clone());
+            entry.payload_blake3 = Some(payload_blake3);
         }
         self.l1_used_bytes = self.l1_used_bytes.saturating_sub(comp_bytes);
         self.l2_used_bytes += comp_bytes;
@@ -1171,7 +1340,7 @@ impl KvArena {
             if let Err(e) = self.append_wal_op(&WalOp::Put(rec)) {
                 // Roll back L2 state cleanly on WAL/compaction error.
                 let _ = fs::remove_file(&final_path);
-                self.l2_lru.retain(|k| k != key);
+                self.l2_lru.remove(key);
                 self.l2_used_bytes = self.l2_used_bytes.saturating_sub(comp_bytes);
                 self.l2_spills_total = self.l2_spills_total.saturating_sub(1);
                 self.l1_used_bytes += comp_bytes;
@@ -1205,8 +1374,8 @@ impl KvArena {
         let Some(entry) = self.entries.remove(key) else {
             return Ok(None);
         };
-        self.l1_lru.retain(|k| k != key);
-        self.l2_lru.retain(|k| k != key);
+        self.l1_lru.remove(key);
+        self.l2_lru.remove(key);
         self.pinned_until.remove(key);
         if entry.l1_payload.is_some() {
             self.l1_used_bytes = self.l1_used_bytes.saturating_sub(entry.compressed_bytes);
@@ -2087,6 +2256,57 @@ mod tests {
             Err(ArenaError::CorruptManifest(_))
         ));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lru_queue_operations_and_lazy_blake3_on_spill() {
+        let mut q = LruQueue::new();
+        let k1 = ChunkKey([1u8; 32]);
+        let k2 = ChunkKey([2u8; 32]);
+        let k3 = ChunkKey([3u8; 32]);
+        let k4 = ChunkKey([4u8; 32]);
+        q.push_back(k1);
+        q.push_back(k2);
+        q.push_back(k3);
+        // Touch head -> moves to tail
+        q.touch(&k1);
+        assert_eq!(q.iter().copied().collect::<Vec<_>>(), vec![k2, k3, k1]);
+        // Remove middle -> preserves order & reuses freed slot
+        assert!(q.remove(&k3));
+        assert!(!q.remove(&k3));
+        q.push_back(k4);
+        assert_eq!(q.iter().copied().collect::<Vec<_>>(), vec![k2, k1, k4]);
+        assert_eq!(q.pop_front(), Some(k2));
+        assert_eq!(q.pop_back(), Some(k4));
+        assert_eq!(q.pop_front(), Some(k1));
+        assert_eq!(q.pop_front(), None);
+        assert_eq!(q.len(), 0);
+
+        // Verify L1 insert defers BLAKE3 until L2 spill, then populates exact digest.
+        let dir = temp_l2_dir("lazy_blake3");
+        let mut arena = KvArena::new(ArenaConfig {
+            l1_capacity_bytes: 1024,
+            per_salt_quota_bytes: None,
+            l2_dir: Some(dir.clone()),
+            l2_max_bytes: None,
+            l2_durable: false,
+            retention: RetentionMode::Standard,
+        })
+        .unwrap();
+        let c1 = make_chunk(0x41, 1024);
+        let expected_h = *blake3::hash(&c1.payload).as_bytes();
+        arena.insert(k1, b"s", [0u8; 32], c1).unwrap();
+        assert_eq!(arena.entries.get(&k1).unwrap().payload_blake3, None);
+        // Inserting k2 spills k1 to L2 and computes k1's BLAKE3 digest.
+        arena
+            .insert(k2, b"s", [0u8; 32], make_chunk(0x42, 1024))
+            .unwrap();
+        assert_eq!(
+            arena.entries.get(&k1).unwrap().payload_blake3,
+            Some(expected_h)
+        );
+        assert_eq!(arena.get(&k1).unwrap().unwrap().payload, vec![0x41; 1024]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

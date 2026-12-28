@@ -1624,6 +1624,171 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_hex_key_batch_parity_legacy_fallback_and_bank_event_guards(self) -> None:
+        """Hex batched keys match legacy byte-array keys, legacy daemons fall back cleanly,
+        and wait_for_save / unregister synchronize copy & load events without racing memfd."""
+        from shardiokv_vllm.client import (
+            compute_prefix_token_digests,
+            derive_chunk_key_from_prefix_digest,
+            derive_chunk_key_hex_from_prefix_digest,
+            derive_chunk_keys_hex_batch,
+        )
+
+        tokens = list(range(100, 100 + 256))
+        digests = compute_prefix_token_digests(tokens, 64, max_chunks=4)
+        md = b"\x33" * 32
+        ld = b"\x44" * 32
+        salt = b"tenant-hex-parity"
+        hex_keys = derive_chunk_keys_hex_batch(
+            model_digest=md,
+            layout_digest=ld,
+            layer_group_id=7,
+            prefix_digests=digests,
+            chunk_tokens=64,
+            cache_salt=salt,
+            channel_for_index=lambda i: "SinkTailVerbatim" if i == 0 else "AttentionKv",
+            preferred_codec="Fp8E4m3",
+        )
+        for ci, hk in enumerate(hex_keys):
+            ch = "SinkTailVerbatim" if ci == 0 else "AttentionKv"
+            codec = "Passthrough" if ch != "AttentionKv" else "Fp8E4m3"
+            ref = derive_chunk_key_from_prefix_digest(
+                model_digest=md,
+                layout_digest=ld,
+                channel_kind=ch,
+                codec_id=codec,
+                layer_group_id=7,
+                prefix_digest=digests[ci],
+                prefix_token_len=(ci + 1) * 64,
+                cache_salt=salt,
+                chunk_token_offset=ci * 64,
+            )
+            self.assertEqual(list(bytes.fromhex(hk)), ref)
+            self.assertEqual(
+                derive_chunk_key_hex_from_prefix_digest(
+                    model_digest=md,
+                    layout_digest=ld,
+                    channel_kind=ch,
+                    codec_id=codec,
+                    layer_group_id=7,
+                    prefix_digest=digests[ci],
+                    prefix_token_len=(ci + 1) * 64,
+                    cache_salt=salt,
+                    chunk_token_offset=ci * 64,
+                ),
+                hk,
+            )
+
+        # Verify HelloAck advertises hex_keys=True, and forcing supports_hex_keys=False falls back
+        # to legacy [u8; 32] wire arrays cleanly against the live daemon.
+        import torch
+        from shardiokv_vllm.connector import (
+            AttnGroupSpec,
+            ShardioKVConnectorMetadata,
+            VllmReqTransfer,
+        )
+
+        token = secrets.token_hex(32)
+        _proc, sock, _tok = self._spawn_daemon("hex-fallback", token_hex=token)
+        conn = ShardioKVConnector(
+            socket_path=sock,
+            launch_token_hex=token,
+            model_id="test/hex-fallback",
+            n_layers=2,
+            n_kv_heads=2,
+            head_dim=8,
+            dtype="uint8",
+            chunk_tokens=32,
+            slot_bytes=2 * 16 * 2 * 8,
+            pool_slots=32,
+            preferred_codec="Passthrough",
+        )
+        try:
+            self.assertTrue(conn.client.supports_hex_keys)
+            conn._standalone = False
+            conn._chunk_blocks = 2
+            conn._attn_block_size = 16
+            conn._attn_groups = [
+                AttnGroupSpec(
+                    group_id=0,
+                    block_size=16,
+                    layer_names=["layers.0.self_attn"],
+                    kv_dtype="uint8",
+                    n_kv_heads=2,
+                    head_dim=8,
+                    slot_bytes=2 * 16 * 2 * 8,
+                    pool_id=1,
+                    chunk_blocks=2,
+                    use_compressed=False,
+                )
+            ]
+            conn._primary_attn_group = conn._attn_groups[0]
+            conn._layer_to_group = {"layers.0.self_attn": conn._attn_groups[0]}
+            kv0 = torch.randint(0, 250, (2, 10, 16, 2, 8), dtype=torch.uint8)
+            conn.register_kv_caches({"layers.0.self_attn": kv0})
+
+            # Simulate an older v0.6.0 daemon by disabling hex_keys negotiation.
+            conn.client.supports_hex_keys = False
+            conn._connector_metadata = ShardioKVConnectorMetadata(
+                requests=[
+                    VllmReqTransfer(
+                        req_id="req-legacy-save",
+                        token_ids=tokens[:128],
+                        group_block_ids=[[1, 2, 3, 4, 5, 6, 7, 8]],
+                        cache_salt=salt,
+                        load_start_chunk=0,
+                        load_chunks=0,
+                        store_start_chunk=0,
+                        total_chunks=4,
+                        is_async_load=False,
+                    )
+                ]
+            )
+            conn.save_kv_layer("layers.0.self_attn", kv0)
+            conn.wait_for_save()
+
+            # Re-enable hex keys and load the exact same chunks saved via legacy arrays!
+            conn.client.supports_hex_keys = True
+            dst0 = torch.zeros_like(kv0)
+            conn._registered_kv_caches = {"layers.0.self_attn": dst0}
+            conn._connector_metadata = ShardioKVConnectorMetadata(
+                requests=[
+                    VllmReqTransfer(
+                        req_id="req-hex-load",
+                        token_ids=tokens[:128],
+                        group_block_ids=[[1, 2, 3, 4, 5, 6, 7, 8]],
+                        cache_salt=salt,
+                        load_start_chunk=0,
+                        load_chunks=4,
+                        store_start_chunk=4,
+                        total_chunks=4,
+                        is_async_load=False,
+                    )
+                ]
+            )
+            conn.start_load_kv(forward_context=None)
+            self.assertTrue(torch.equal(dst0[:, 1:9], kv0[:, 1:9]))
+
+            # Verify unregister_kv_caches drains pending bank_load_events before closing pools.
+            synced: List[str] = []
+
+            class _FakeEvent:
+                def __init__(self, name: str) -> None:
+                    self.name = name
+
+                def synchronize(self) -> None:
+                    synced.append(self.name)
+
+            grp = conn._attn_groups[0]
+            grp.bank_load_events = [_FakeEvent("load-b0")]
+            grp.bank_copy_events = [_FakeEvent("copy-b0")]
+            conn._drain_bank_copy_events()
+            self.assertEqual(synced, ["copy-b0"])
+            conn.unregister_kv_caches()
+            self.assertEqual(synced, ["copy-b0", "load-b0"])
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

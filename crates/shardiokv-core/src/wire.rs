@@ -38,7 +38,7 @@ pub struct TransferSpec {
     #[serde(default)]
     pub cache_salt: Vec<u8>,
     /// Optional model digest for synchronous `PurgeScope::Model`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::key::deserialize_digest32_compat")]
     pub model_digest: Digest32,
 }
 
@@ -218,6 +218,9 @@ pub enum WireResponse {
         l2_durable: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         calib_digest: Option<Digest32>,
+        /// True when this daemon accepts 64-char hex strings for `ChunkKey` and `model_digest`.
+        #[serde(default)]
+        hex_keys: bool,
     },
     Ok,
     ExistsResult {
@@ -266,5 +269,38 @@ mod tests {
         let s = serde_json::to_string(&req).unwrap();
         let back: WireRequest = serde_json::from_str(&s).unwrap();
         assert_eq!(back, req);
+    }
+
+    #[test]
+    fn chunk_key_and_model_digest_accept_hex_and_array_forms() {
+        let key = ChunkKey([0xAB; 32]);
+        let md = [0xCD; 32];
+        let hex_json = format!(
+            r#"{{"op":"start_save","op_id":1,"transfers":[{{"key":"{}","channel":"AttentionKv","pool_id":1,"slot_ids":[0],"layer_group_id":0,"rope_offset":0,"model_digest":"{}"}}]}}"#,
+            "ab".repeat(32),
+            "cd".repeat(32),
+        );
+        let parsed_hex: WireRequest = serde_json::from_str(&hex_json).unwrap();
+        let arr_req = WireRequest::StartSave {
+            op_id: 1,
+            transfers: vec![TransferSpec {
+                key,
+                channel: ChannelKind::AttentionKv,
+                pool_id: 1,
+                slot_ids: vec![0],
+                layer_group_id: 0,
+                rope_offset: 0,
+                cache_salt: Vec::new(),
+                model_digest: md,
+            }],
+        };
+        let arr_json = serde_json::to_string(&arr_req).unwrap();
+        let parsed_arr: WireRequest = serde_json::from_str(&arr_json).unwrap();
+        assert_eq!(parsed_hex, arr_req);
+        assert_eq!(parsed_arr, arr_req);
+
+        // Invalid hex length must be rejected.
+        let bad_hex = r#"{"op":"batch_exists","keys":["abcd"]}"#;
+        assert!(serde_json::from_str::<WireRequest>(bad_hex).is_err());
     }
 }

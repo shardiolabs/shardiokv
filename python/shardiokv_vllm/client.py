@@ -140,6 +140,83 @@ def derive_chunk_key_from_prefix_digest(
     return list(h.digest())
 
 
+_PACK_HIQ = struct.Struct("<HIQ").pack
+_PACK_Q = struct.Struct("<Q").pack
+
+
+def derive_chunk_key_hex_from_prefix_digest(
+    *,
+    model_digest: bytes,
+    layout_digest: bytes,
+    channel_kind: str,
+    codec_id: str,
+    layer_group_id: int,
+    prefix_digest: bytes,
+    prefix_token_len: int,
+    cache_salt: bytes,
+    calib_digest: bytes = b"\x00" * 32,
+    chunk_token_offset: int = 0,
+) -> str:
+    """O(1) deterministic 64-char hex chunk key identical to `derive_chunk_key_from_prefix_digest`."""
+    h = hashlib.sha256()
+    h.update(b"shardiokv:pykey:v2")
+    h.update(model_digest)
+    h.update(layout_digest)
+    h.update(channel_kind.encode("utf-8"))
+    h.update(codec_id.encode("utf-8"))
+    h.update(calib_digest)
+    h.update(_PACK_HIQ(layer_group_id, chunk_token_offset, prefix_token_len))
+    h.update(prefix_digest)
+    h.update(_PACK_Q(len(cache_salt)))
+    h.update(cache_salt)
+    return h.hexdigest()
+
+
+def derive_chunk_keys_hex_batch(
+    *,
+    model_digest: bytes,
+    layout_digest: bytes,
+    layer_group_id: int,
+    prefix_digests: Sequence[bytes],
+    chunk_tokens: int,
+    cache_salt: bytes,
+    channel_for_index: Any,
+    preferred_codec: str,
+    calib_digest: bytes = b"\x00" * 32,
+) -> List[str]:
+    """Batched O(1)-per-chunk 64-char hex key derivation reusing pre-hashed SHA-256 base states."""
+    n_full = len(prefix_digests)
+    if n_full <= 0:
+        return []
+    zero_calib = b"\x00" * 32
+    salt_tail = _PACK_Q(len(cache_salt)) + cache_salt
+    base_cache: Dict[Tuple[str, str, bytes], Any] = {}
+    out: List[str] = []
+    pack_hiq = _PACK_HIQ
+    for idx in range(n_full):
+        ch = channel_for_index(idx)
+        codec = "Passthrough" if ch != "AttentionKv" else preferred_codec
+        cd = calib_digest if (ch == "AttentionKv" and codec == "KvtcPerLayer") else zero_calib
+        ckey = (ch, codec, cd)
+        base = base_cache.get(ckey)
+        if base is None:
+            base = hashlib.sha256(
+                b"shardiokv:pykey:v2"
+                + model_digest
+                + layout_digest
+                + ch.encode("utf-8")
+                + codec.encode("utf-8")
+                + cd
+            )
+            base_cache[ckey] = base
+        h = base.copy()
+        h.update(pack_hiq(layer_group_id, idx * chunk_tokens, (idx + 1) * chunk_tokens))
+        h.update(prefix_digests[idx])
+        h.update(salt_tail)
+        out.append(h.hexdigest())
+    return out
+
+
 class MemfdPool:
     """Zero-copy Linux `memfd` shared memory slab mapped into both Python and `shardiokv-daemon`.
 
@@ -292,6 +369,7 @@ class ShardioKvClient:
         self.sock.settimeout(timeout_s)
         self.sock.connect(self.socket_path)
         self._op_counter = 0
+        self.supports_hex_keys = False
 
     def _next_op_id(self) -> int:
         self._op_counter += 1
@@ -335,7 +413,7 @@ class ShardioKvClient:
         preferred_codec: str = "TurboQuant35",
         calib_digest: Optional[List[int]] = None,
     ) -> Dict[str, Any]:
-        return self._rpc(
+        resp = self._rpc(
             {
                 "op": "hello",
                 "protocol_version": PROTOCOL_VERSION,
@@ -346,6 +424,8 @@ class ShardioKvClient:
                 "calib_digest": calib_digest if calib_digest is not None else [0] * 32,
             }
         )
+        self.supports_hex_keys = bool(resp.get("hex_keys", False))
+        return resp
 
     def register_memfd_pool(self, pool_id: int, pool: MemfdPool) -> None:
         self._rpc(
@@ -407,13 +487,13 @@ class ShardioKvClient:
     def unregister_pool(self, pool_id: int) -> None:
         self._rpc({"op": "unregister_pool", "pool_id": int(pool_id)})
 
-    def batch_exists(self, keys: List[List[int]]) -> List[bool]:
-        resp = self._rpc({"op": "batch_exists", "keys": keys})
+    def batch_exists(self, keys: Sequence[str | List[int]]) -> List[bool]:
+        resp = self._rpc({"op": "batch_exists", "keys": list(keys)})
         return list(resp["present"])
 
-    def locate(self, keys: List[List[int]]) -> List[Dict[str, Any]]:
+    def locate(self, keys: Sequence[str | List[int]]) -> List[Dict[str, Any]]:
         """Query KV prefix locality across the local daemon and all configured peer daemons."""
-        resp = self._rpc({"op": "locate", "keys": keys})
+        resp = self._rpc({"op": "locate", "keys": list(keys)})
         return list(resp["nodes"])
 
     def start_save(self, transfers: List[Dict[str, Any]]) -> int:
