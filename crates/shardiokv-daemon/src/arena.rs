@@ -614,8 +614,13 @@ impl KvArena {
         for key in self.l2_lru.iter() {
             if let Some(e) = self.entries.get(key)
                 && e.l2_path.is_some()
-                && let Some(payload_blake3) = e.payload_blake3
             {
+                let Some(payload_blake3) = e.payload_blake3 else {
+                    return Err(ArenaError::CorruptManifest(format!(
+                        "L2 entry {} missing payload_blake3 invariant",
+                        key.to_hex()
+                    )));
+                };
                 recs.push(DiskEntryRecord {
                     key: *key,
                     salt_hash: e.salt_hash,

@@ -138,7 +138,6 @@ class AttnGroupSpec:
     bank_chunks: int = 1
     bank_slot_stride: int = 0
     bank_futures: List[Optional[Future]] = field(default_factory=list)
-    bank_copy_events: List[Optional[Any]] = field(default_factory=list)
     bank_load_events: List[Optional[Any]] = field(default_factory=list)
     bank_cursor: int = 0
     io_registered: bool = False
@@ -681,7 +680,6 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             grp.bank_chunks = max(1, total_chunks_cap)
         grp.bank_slot_stride = grp.bank_chunks * cb
         grp.bank_futures = [None] * grp.num_banks
-        grp.bank_copy_events = [None] * grp.num_banks
         grp.bank_load_events = [None] * grp.num_banks
         grp.bank_cursor = 0
 
@@ -699,20 +697,17 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 if fut is not None:
                     grp.bank_futures[i] = None
                     self._collect_save_future(fut, f"async_save(g{grp.group_id}:b{i})")
-            for i in range(len(grp.bank_copy_events)):
-                grp.bank_copy_events[i] = None
 
-    def _drain_bank_copy_events(self) -> None:
-        """Wait for GPU->pinned-memfd DMA completion so vLLM can safely reuse GPU KV blocks."""
-        for grp in getattr(self, "_attn_groups", ()):
-            for i, ev in enumerate(grp.bank_copy_events):
-                if ev is not None:
-                    grp.bank_copy_events[i] = None
-                    with gpu_sync_allowed():
-                        ev.synchronize()
+    def _use_hex_wire_keys(self) -> bool:
+        if not bool(getattr(self.client, "supports_hex_keys", False)):
+            return False
+        io_cli = getattr(self, "_io_client", None)
+        if io_cli is not None and not bool(getattr(io_cli, "supports_hex_keys", False)):
+            return False
+        return True
 
     def _drain_bank_load_events(self, target_grp: Optional[AttnGroupSpec] = None) -> None:
-        """Wait for pinned-memfd/CUDA-IPC -> GPU scatter completion before reusing/closing banks."""
+        """Wait for pinned-memfd/CUDA-IPC -> GPU H2D DMA completion before reusing/closing banks."""
         groups = (target_grp,) if target_grp is not None else getattr(self, "_attn_groups", ())
         for grp in groups:
             for i, ev in enumerate(grp.bank_load_events):
@@ -908,7 +903,6 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     closed_pool_ids.add(grp.pool_id)
                 grp.pool = None
                 grp.bank_futures = []
-                grp.bank_copy_events = []
                 grp.bank_load_events = []
                 grp.io_registered = False
                 grp.pool_id = self._next_attn_pool_id
@@ -1969,7 +1963,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, ShardioKVConnectorMetadata)
-        if not metadata.requests:
+        if not metadata.requests or not any(
+            req.load_chunks > req.load_start_chunk for req in metadata.requests
+        ):
             return
         self._drain_async_saves()
 
@@ -1999,7 +1995,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         io_exec = getattr(self, "_io_executor", None)
         io_cli = getattr(self, "_io_client", None)
 
-        use_hex = bool(getattr(self.client, "supports_hex_keys", False))
+        use_hex = self._use_hex_wire_keys()
         for req in metadata.requests:
             if req.load_chunks <= req.load_start_chunk:
                 continue
@@ -2393,7 +2389,8 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
             # All attention/recurrent GPU scatters execute on `current_stream`, which hardware-orders
             # strictly before subsequent model forward kernels; per-bank `grp.bank_load_events`
-            # guard memfd reuse and unregistration without a full-device CPU stall here.
+            # guard memfd H2D DMA completion before bank reuse or unregistration without a
+            # full-device CPU stall here.
 
     def get_transfer_results(
         self, finished_req_ids: set[str]
@@ -2468,7 +2465,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             and io_cli is not None
             and copy_stream is not None
         )
-        use_hex = bool(getattr(self.client, "supports_hex_keys", False))
+        use_hex = self._use_hex_wire_keys()
         md_wire: Any = self.model_digest.hex() if use_hex else list(self.model_digest)
         failed_loads = getattr(self, "_failed_load_req_ids", ())
         ct = self.chunk_tokens
@@ -2539,7 +2536,6 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     prev_fut = grp.bank_futures[bank]
                     if prev_fut is not None:
                         grp.bank_futures[bank] = None
-                        grp.bank_copy_events[bank] = None
                         self._collect_save_future(prev_fut, f"save_attention({layer_name})")
                     prev_load_ev = grp.bank_load_events[bank]
                     if prev_load_ev is not None:
@@ -2583,8 +2579,6 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             pool_u8[byte_off : byte_off + nbytes].copy_(packed_u8, non_blocking=True)
                             copy_ev = torch.cuda.Event()
                             copy_ev.record(copy_stream)
-
-                    grp.bank_copy_events[bank] = copy_ev
 
                     def _submit_save(
                         ev: Any = copy_ev, trs: List[Dict[str, Any]] = transfers, keep: Any = packed_u8
@@ -2837,18 +2831,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             if self._standalone:
                 raise
             self._warn_fail_open("save_aux_layers", exc)
-        # Wait only for GPU->pinned-memfd DMA completion so vLLM can immediately decode and
-        # safely free/reuse GPU KV blocks without blocking TTFT on the final 1-4 layers' UDS
-        # `StartSave` RPCs (which finish asynchronously on `io_exec` while token 1 streams, and
-        # are drained before any bank reuse, `start_load_kv`, `unregister_kv_caches`, or `close`).
-        # Tiny models with <= num_banks layers still drain fully so layer 0 is immediately visible.
-        if self._standalone or any(
-            len(g.layer_names) <= max(1, g.num_banks) and any(f is not None for f in g.bank_futures)
-            for g in getattr(self, "_attn_groups", ())
-        ):
-            self._drain_async_saves()
-        else:
-            self._drain_bank_copy_events()
+        # Drain all async GPU->pinned-memfd DMA + UDS `StartSave` submissions before returning so
+        # every saved chunk is registered in the daemon ahead of any subsequent synchronous
+        # `Purge`, `BatchExists`, or `StartLoad` (Rayon compression + arena insert still overlap
+        # asynchronously in the daemon while vLLM decodes/streams).
+        self._drain_async_saves()
         if hasattr(self, "_failed_load_req_ids"):
             self._failed_load_req_ids.clear()
         total_raw = 0
@@ -2862,6 +2849,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             return total_raw, total_comp
         self._active_save_ops.clear()
         return None
+
+    def shutdown(self) -> None:
+        """vLLM V1 worker teardown hook: drain pending saves/events and close daemon sockets."""
+        self.close()
 
     def close(self) -> None:
         self.unregister_kv_caches()

@@ -619,12 +619,10 @@ impl KvCodec for Fp8E4m3RustCodec {
 
         let mut row = vec![0.0f32; d];
         let body = &mut payload[10..];
-        for (v, (raw_vec, dst_vec)) in raw
+        for (raw_vec, dst_vec) in raw
             .chunks_exact(vec_bytes)
             .zip(body.chunks_exact_mut(stride))
-            .enumerate()
         {
-            let _ = v;
             let mut amax = 0.0f32;
             for (slot, bf) in row.iter_mut().zip(raw_vec.as_chunks::<2>().0) {
                 let val = bf16_to_f32(u16::from_le_bytes(*bf));

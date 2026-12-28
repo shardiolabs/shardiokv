@@ -378,17 +378,23 @@ class ShardioKvClient:
     def _rpc(self, req: Dict[str, Any], fd: Optional[int] = None) -> Dict[str, Any]:
         payload = json.dumps(req, separators=(",", ":"), allow_nan=False).encode("utf-8")
         framed = struct.pack("<I", len(payload)) + payload
-        if fd is not None:
-            ancdata = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))]
-            sent = self.sock.sendmsg([framed], ancdata)
-            if sent < len(framed):
-                self.sock.sendall(framed[sent:])
-        else:
-            self.sock.sendall(framed)
+        try:
+            if fd is not None:
+                ancdata = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))]
+                sent = self.sock.sendmsg([framed], ancdata)
+                if sent < len(framed):
+                    self.sock.sendall(framed[sent:])
+            else:
+                self.sock.sendall(framed)
 
-        hdr = self._recv_exact(4)
-        (resp_len,) = struct.unpack("<I", hdr)
-        body = self._recv_exact(resp_len)
+            hdr = self._recv_exact(4)
+            (resp_len,) = struct.unpack("<I", hdr)
+            body = self._recv_exact(resp_len)
+        except Exception:
+            # Close the stream on any framing/timeout error so a late daemon reply can never
+            # be read as the response to a subsequent RPC on this connection.
+            self.close()
+            raise
         resp = json.loads(body.decode("utf-8"))
         if resp.get("status") == "error":
             raise RuntimeError(f"shardiokv error [{resp.get('code')}]: {resp.get('message')}")

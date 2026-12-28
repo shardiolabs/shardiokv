@@ -1679,17 +1679,82 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
                 hk,
             )
 
-        # Verify HelloAck advertises hex_keys=True, and forcing supports_hex_keys=False falls back
-        # to legacy [u8; 32] wire arrays cleanly against the live daemon.
-        import torch
-        from shardiokv_vllm.connector import (
-            AttnGroupSpec,
-            ShardioKVConnectorMetadata,
-            VllmReqTransfer,
-        )
+        # Verify HelloAck advertises hex_keys=True, legacy [u8; 32] and hex wire saves/exists
+        # interoperate cleanly (even without torch installed), and wait_for_save drains pending
+        # async submissions before a synchronous purge so revoked entries cannot be resurrected.
+        import importlib.util
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        from shardiokv_vllm.client import MemfdPool, ShardioKvClient
 
         token = secrets.token_hex(32)
         _proc, sock, _tok = self._spawn_daemon("hex-fallback", token_hex=token)
+        raw_cli = ShardioKvClient(sock, token)
+        pool = MemfdPool(4, 16384)
+        try:
+            ack = raw_cli.hello(
+                engine_id="hex-wire-test",
+                layout={
+                    "engine_kind": "vllm",
+                    "dtype": "bf16",
+                    "layout_tag": "NHD",
+                    "tp_size": 1,
+                    "kv_rank": 0,
+                    "head_dim": 128,
+                    "n_kv_heads": 8,
+                },
+                preferred_codec="Passthrough",
+            )
+            self.assertTrue(ack.get("hex_keys"))
+            self.assertTrue(raw_cli.supports_hex_keys)
+            raw_cli.register_memfd_pool(1, pool)
+            pool.write_slot(0, b"\x5a" * 16384)
+            # Save chunk 0 via legacy [u8; 32] array and chunk 1 via 64-char hex string.
+            op0 = raw_cli.start_save(
+                [
+                    {
+                        "key": list(bytes.fromhex(hex_keys[0])),
+                        "channel": "SinkTailVerbatim",
+                        "pool_id": 1,
+                        "slot_ids": [0],
+                        "layer_group_id": 7,
+                        "rope_offset": 0,
+                        "cache_salt": list(salt),
+                        "model_digest": list(md),
+                    }
+                ]
+            )
+            op1 = raw_cli.start_save(
+                [
+                    {
+                        "key": hex_keys[1],
+                        "channel": "AttentionKv",
+                        "pool_id": 1,
+                        "slot_ids": [0],
+                        "layer_group_id": 7,
+                        "rope_offset": 64,
+                        "cache_salt": list(salt),
+                        "model_digest": md.hex(),
+                    }
+                ]
+            )
+            raw_cli.wait_save(op0)
+            raw_cli.wait_save(op1)
+            self.assertEqual(
+                raw_cli.batch_exists([hex_keys[0], list(bytes.fromhex(hex_keys[1]))]),
+                [True, True],
+            )
+            raw_cli.purge_salt(salt)
+            self.assertEqual(raw_cli.batch_exists([hex_keys[0], hex_keys[1]]), [False, False])
+        finally:
+            try:
+                raw_cli.unregister_pool(1)
+            except Exception:
+                pass
+            pool.close()
+            raw_cli.close()
+
         conn = ShardioKVConnector(
             socket_path=sock,
             launch_token_hex=token,
@@ -1705,6 +1770,12 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
         )
         try:
             self.assertTrue(conn.client.supports_hex_keys)
+            from shardiokv_vllm.connector import (
+                AttnGroupSpec,
+                ShardioKVConnectorMetadata,
+                VllmReqTransfer,
+            )
+
             conn._standalone = False
             conn._chunk_blocks = 2
             conn._attn_block_size = 16
@@ -1712,7 +1783,7 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
                 AttnGroupSpec(
                     group_id=0,
                     block_size=16,
-                    layer_names=["layers.0.self_attn"],
+                    layer_names=[f"layers.{i}.self_attn" for i in range(6)],
                     kv_dtype="uint8",
                     n_kv_heads=2,
                     head_dim=8,
@@ -1723,51 +1794,56 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
                 )
             ]
             conn._primary_attn_group = conn._attn_groups[0]
-            conn._layer_to_group = {"layers.0.self_attn": conn._attn_groups[0]}
-            kv0 = torch.randint(0, 250, (2, 10, 16, 2, 8), dtype=torch.uint8)
-            conn.register_kv_caches({"layers.0.self_attn": kv0})
+            conn._layer_to_group = {
+                ln: conn._attn_groups[0] for ln in conn._attn_groups[0].layer_names
+            }
 
-            # Simulate an older v0.6.0 daemon by disabling hex_keys negotiation.
-            conn.client.supports_hex_keys = False
-            conn._connector_metadata = ShardioKVConnectorMetadata(
-                requests=[
-                    VllmReqTransfer(
-                        req_id="req-legacy-save",
-                        token_ids=tokens[:128],
-                        group_block_ids=[[1, 2, 3, 4, 5, 6, 7, 8]],
-                        cache_salt=salt,
-                        load_start_chunk=0,
-                        load_chunks=0,
-                        store_start_chunk=0,
-                        total_chunks=4,
-                        is_async_load=False,
-                    )
-                ]
-            )
-            conn.save_kv_layer("layers.0.self_attn", kv0)
-            conn.wait_for_save()
+            # Regression test for purge-resurrection safety: block a pending async StartSave on
+            # a 6-layer (> num_banks) group, verify wait_for_save() drains it before returning so
+            # a subsequent purge_salt permanently deletes the chunk.
+            conn.register_kv_caches(None)
+            grp = conn._attn_groups[0]
+            assert grp.pool is not None
+            grp.pool.write_slot(0, b"\x7c" * grp.pool.slot_bytes)
+            gate = threading.Event()
+            bg_exec = ThreadPoolExecutor(max_workers=1)
+            purge_key = hex_keys[2]
 
-            # Re-enable hex keys and load the exact same chunks saved via legacy arrays!
-            conn.client.supports_hex_keys = True
-            dst0 = torch.zeros_like(kv0)
-            conn._registered_kv_caches = {"layers.0.self_attn": dst0}
-            conn._connector_metadata = ShardioKVConnectorMetadata(
-                requests=[
-                    VllmReqTransfer(
-                        req_id="req-hex-load",
-                        token_ids=tokens[:128],
-                        group_block_ids=[[1, 2, 3, 4, 5, 6, 7, 8]],
-                        cache_salt=salt,
-                        load_start_chunk=0,
-                        load_chunks=4,
-                        store_start_chunk=4,
-                        total_chunks=4,
-                        is_async_load=False,
-                    )
-                ]
-            )
-            conn.start_load_kv(forward_context=None)
-            self.assertTrue(torch.equal(dst0[:, 1:9], kv0[:, 1:9]))
+            def _delayed_save() -> int:
+                gate.wait(timeout=5.0)
+                return conn.client.start_save(
+                    [
+                        {
+                            "key": purge_key,
+                            "channel": "AttentionKv",
+                            "pool_id": grp.pool_id,
+                            "slot_ids": [0],
+                            "layer_group_id": 0,
+                            "rope_offset": 0,
+                            "cache_salt": list(salt),
+                            "model_digest": md.hex(),
+                        }
+                    ]
+                )
+
+            grp.bank_futures = [bg_exec.submit(_delayed_save)]
+            wait_done = threading.Event()
+
+            def _run_wait() -> None:
+                conn.wait_for_save()
+                wait_done.set()
+
+            waiter = threading.Thread(target=_run_wait)
+            waiter.start()
+            # wait_for_save() MUST still be blocked while _delayed_save hasn't submitted yet.
+            self.assertFalse(wait_done.wait(timeout=0.1))
+            gate.set()
+            waiter.join(timeout=5.0)
+            self.assertTrue(wait_done.is_set())
+            bg_exec.shutdown(wait=True)
+            self.assertEqual(conn.client.batch_exists([purge_key]), [True])
+            conn.client.purge_salt(salt)
+            self.assertEqual(conn.client.batch_exists([purge_key]), [False])
 
             # Verify unregister_kv_caches drains pending bank_load_events before closing pools.
             synced: List[str] = []
@@ -1779,15 +1855,61 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
                 def synchronize(self) -> None:
                     synced.append(self.name)
 
-            grp = conn._attn_groups[0]
             grp.bank_load_events = [_FakeEvent("load-b0")]
-            grp.bank_copy_events = [_FakeEvent("copy-b0")]
-            conn._drain_bank_copy_events()
-            self.assertEqual(synced, ["copy-b0"])
             conn.unregister_kv_caches()
-            self.assertEqual(synced, ["copy-b0", "load-b0"])
+            self.assertEqual(synced, ["load-b0"])
+
+            if importlib.util.find_spec("torch") is not None:
+                import torch
+
+                conn._attn_groups[0].layer_names = ["layers.0.self_attn"]
+                conn._layer_to_group = {"layers.0.self_attn": conn._attn_groups[0]}
+                kv0 = torch.randint(0, 250, (2, 10, 16, 2, 8), dtype=torch.uint8)
+                conn.register_kv_caches({"layers.0.self_attn": kv0})
+
+                # Simulate an older v0.6.0 daemon by disabling hex_keys negotiation.
+                conn.client.supports_hex_keys = False
+                conn._connector_metadata = ShardioKVConnectorMetadata(
+                    requests=[
+                        VllmReqTransfer(
+                            req_id="req-legacy-save",
+                            token_ids=tokens[:128],
+                            group_block_ids=[[1, 2, 3, 4, 5, 6, 7, 8]],
+                            cache_salt=salt,
+                            load_start_chunk=0,
+                            load_chunks=0,
+                            store_start_chunk=0,
+                            total_chunks=4,
+                            is_async_load=False,
+                        )
+                    ]
+                )
+                conn.save_kv_layer("layers.0.self_attn", kv0)
+                conn.wait_for_save()
+
+                # Re-enable hex keys and load the exact same chunks saved via legacy arrays!
+                conn.client.supports_hex_keys = True
+                dst0 = torch.zeros_like(kv0)
+                conn._registered_kv_caches = {"layers.0.self_attn": dst0}
+                conn._connector_metadata = ShardioKVConnectorMetadata(
+                    requests=[
+                        VllmReqTransfer(
+                            req_id="req-hex-load",
+                            token_ids=tokens[:128],
+                            group_block_ids=[[1, 2, 3, 4, 5, 6, 7, 8]],
+                            cache_salt=salt,
+                            load_start_chunk=0,
+                            load_chunks=4,
+                            store_start_chunk=4,
+                            total_chunks=4,
+                            is_async_load=False,
+                        )
+                    ]
+                )
+                conn.start_load_kv(forward_context=None)
+                self.assertTrue(torch.equal(dst0[:, 1:9], kv0[:, 1:9]))
         finally:
-            conn.close()
+            conn.shutdown()
 
 
 if __name__ == "__main__":
