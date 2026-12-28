@@ -585,7 +585,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._requests_skip_store: set[str] = set()
         self._req_salts: Dict[str, bytes] = {}
         self._inflight_prefill_reqs: Dict[str, _InflightPrefillReq] = {}
-        self._max_tracked_reqs: int = 4096
+        self._max_tracked_reqs: int = 65536
         self._load_error_block_ids: set[int] = set()
         self._finished_recving: set[str] = set()
         self._failed_recving: set[str] = set()
@@ -1299,11 +1299,20 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         if scheduler_output is None:
             return meta
 
-        # Reclaim per-request tracking for finished or preempted requests before scheduling.
+        # Reclaim per-request tracking for finished requests, and drop stale in-flight
+        # prefill state for preempted requests. If a preempted request resumes in the same
+        # scheduling step (`req_id` in both `preempted_req_ids` and `scheduled_new_reqs`),
+        # preserve its freshly populated admission state (`_requests_need_load`, `_req_salts`,
+        # `_async_loaded_chunks`) from this step's `get_num_new_matched_tokens`/`update_state_after_alloc`.
+        new_req_ids = {str(nr.req_id) for nr in scheduler_output.scheduled_new_reqs}
         for done_id in getattr(scheduler_output, "finished_req_ids", None) or ():
             self._clear_req_state(str(done_id))
         for preempt_id in getattr(scheduler_output, "preempted_req_ids", None) or ():
-            self._clear_req_state(str(preempt_id))
+            pid = str(preempt_id)
+            if pid in new_req_ids:
+                self._inflight_prefill_reqs.pop(pid, None)
+            else:
+                self._clear_req_state(pid)
 
         num_sched_map = getattr(scheduler_output, "num_scheduled_tokens", None)
 
@@ -1407,7 +1416,16 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 else:
                     self._inflight_prefill_reqs.pop(req_id, None)
             else:
-                salt = self._req_salts.pop(req_id, self._extract_salt(new_req))
+                if req_id in self._req_salts:
+                    salt = self._req_salts.pop(req_id)
+                elif hasattr(new_req, "cache_salt"):
+                    salt = self._extract_salt(new_req)
+                else:
+                    # Fail closed on tenant isolation: vLLM's NewRequestData omits cache_salt,
+                    # so never store under a default b"" salt when request salt is unknown.
+                    self._requests_skip_store.discard(req_id)
+                    self._inflight_prefill_reqs.pop(req_id, None)
+                    continue
                 if req_id in self._requests_skip_store:
                     self._requests_skip_store.discard(req_id)
                     self._inflight_prefill_reqs.pop(req_id, None)
@@ -1452,29 +1470,18 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             cached_ids = getattr(cached_reqs, "req_ids", None) or ()
             new_blocks_list = getattr(cached_reqs, "new_block_ids", None) or ()
             num_comp_list = getattr(cached_reqs, "num_computed_tokens", None) or ()
-            resumed_flags = getattr(cached_reqs, "resumed_from_preemption", None)
-            resumed_set = getattr(cached_reqs, "resumed_req_ids", None)
             for idx, req_id in enumerate(cached_ids):
                 st = self._inflight_prefill_reqs.get(req_id)
                 if st is None:
                     continue
-                is_resumed = False
-                if isinstance(resumed_set, (set, frozenset)) and req_id in resumed_set:
-                    is_resumed = True
-                elif isinstance(resumed_flags, (list, tuple)) and idx < len(resumed_flags):
-                    is_resumed = bool(resumed_flags[idx])
                 comp_before = int(num_comp_list[idx]) if idx < len(num_comp_list) else 0
                 if idx < len(new_blocks_list) and new_blocks_list[idx] is not None:
                     incoming = new_blocks_list[idx]
-                    if is_resumed:
-                        st.group_block_ids = [list(g) for g in incoming]
-                        st.saved_end_chunk = min(st.saved_end_chunk, comp_before // self.chunk_tokens)
-                    else:
-                        while len(st.group_block_ids) < len(incoming):
-                            st.group_block_ids.append([])
-                        for gid, added in enumerate(incoming):
-                            if added:
-                                st.group_block_ids[gid].extend(added)
+                    while len(st.group_block_ids) < len(incoming):
+                        st.group_block_ids.append([])
+                    for gid, added in enumerate(incoming):
+                        if added:
+                            st.group_block_ids[gid].extend(added)
                 step_sched = (
                     int(num_sched_map.get(req_id, 0))
                     if isinstance(num_sched_map, dict)

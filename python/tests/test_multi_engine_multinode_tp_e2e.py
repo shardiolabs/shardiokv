@@ -1333,6 +1333,75 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
                 )
             )
             self.assertNotIn("req-preempt", conn._inflight_prefill_reqs)
+
+            # Step 5 (same-step resume): req_id present in BOTH preempted_req_ids AND scheduled_new_reqs
+            # MUST preserve its newly planned load [0, 2) and tenant salt (never drop load or revert to b"")!
+            blob = bytes([(i * 19 + 3) & 0xFF for i in range(16384)])
+            for end_tok in (64, 128):
+                conn.save_kv_layer(
+                    layer_group_id=0,
+                    tensor_bytes=blob,
+                    token_ids=tokens[:end_tok],
+                    cache_salt=b"tenantA",
+                    slot_id=0,
+                    channel="AttentionKv",
+                )
+            conn.wait_for_save()
+
+            req_resume = SimpleNamespace(
+                request_id="req-same-step-resume",
+                prompt_token_ids=tokens,
+                cache_salt=b"tenantA",
+            )
+            self.assertEqual(conn.get_num_new_matched_tokens(req_resume, 0), (128, False))
+            conn.update_state_after_alloc(req_resume, blocks=[list(range(1, 17))], num_external_tokens=128)
+            meta_resume = conn.build_connector_meta(
+                SimpleNamespace(
+                    scheduled_new_reqs=[
+                        SimpleNamespace(
+                            req_id="req-same-step-resume",
+                            prompt_token_ids=tokens,
+                            block_ids=[list(range(1, 17))],
+                            num_computed_tokens=128,
+                        )
+                    ],
+                    scheduled_cached_reqs=SimpleNamespace(
+                        req_ids=[], new_block_ids=[], num_computed_tokens=[]
+                    ),
+                    num_scheduled_tokens={"req-same-step-resume": 132},
+                    finished_req_ids=set(),
+                    preempted_req_ids={"req-same-step-resume"},
+                )
+            )
+            self.assertEqual(len(meta_resume.requests), 1)
+            tr_res = meta_resume.requests[0]
+            self.assertEqual(tr_res.load_start_chunk, 0)
+            self.assertEqual(tr_res.load_chunks, 2)
+            self.assertEqual(tr_res.store_start_chunk, 2)
+            self.assertEqual(tr_res.total_chunks, 4)
+            self.assertEqual(tr_res.cache_salt, b"tenantA")
+
+            # Step 6 (fail-closed unknown salt): NewRequestData without cache_salt attribute and
+            # missing from _req_salts MUST NOT store under default b"" salt.
+            meta_unknown = conn.build_connector_meta(
+                SimpleNamespace(
+                    scheduled_new_reqs=[
+                        SimpleNamespace(
+                            req_id="req-unknown-salt",
+                            prompt_token_ids=tokens,
+                            block_ids=[list(range(1, 17))],
+                            num_computed_tokens=0,
+                        )
+                    ],
+                    scheduled_cached_reqs=SimpleNamespace(
+                        req_ids=[], new_block_ids=[], num_computed_tokens=[]
+                    ),
+                    num_scheduled_tokens={"req-unknown-salt": 260},
+                    finished_req_ids=set(),
+                    preempted_req_ids=set(),
+                )
+            )
+            self.assertEqual(len(meta_unknown.requests), 0)
         finally:
             conn.close()
 

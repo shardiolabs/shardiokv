@@ -37,6 +37,9 @@ pub const DEFAULT_MAX_DURABLE_L2_ENTRIES: usize = 250_000;
 const MAX_DURABLE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Batch size for directory fsync + manifest checkpointing during graceful shutdown flush.
 const SHUTDOWN_CHECKPOINT_BATCH: usize = 256;
+/// Group-sync steady-state WAL `Put` records every 64 spills (bounding unsynced tail while
+/// avoiding per-chunk WAL fsync stalls); `Del` records always sync immediately.
+const WAL_PUT_SYNC_INTERVAL: usize = 64;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Configuration for [`KvArena`].
@@ -140,6 +143,9 @@ pub struct KvArena {
     pinned_until: HashMap<ChunkKey, Instant>,
     /// Number of WAL records appended since last snapshot compaction.
     wal_ops_since_compact: usize,
+    /// Number of unsynced steady-state `WalOp::Put` records since last WAL `sync_data()`.
+    wal_unsynced_puts: usize,
+    last_pin_prune: Instant,
     l1_used_bytes: u64,
     l2_used_bytes: u64,
     raw_bytes_stored: u64,
@@ -212,6 +218,8 @@ impl KvArena {
             l2_lru: VecDeque::new(),
             pinned_until: HashMap::new(),
             wal_ops_since_compact: 0,
+            wal_unsynced_puts: 0,
+            last_pin_prune: Instant::now(),
             l1_used_bytes: 0,
             l2_used_bytes: 0,
             raw_bytes_stored: 0,
@@ -460,6 +468,7 @@ impl KvArena {
             return Err(ArenaError::Io(e));
         }
         self.wal_ops_since_compact = 0;
+        self.wal_unsynced_puts = 0;
         Ok(())
     }
 
@@ -481,18 +490,25 @@ impl KvArena {
             .open(&wal_path)?;
         let prev_len = f.metadata()?.len();
         let encoded = encode_wal_op(op);
-        let write_ok = if matches!(op, WalOp::Del(_)) {
-            // Revocations/evictions must hit disk immediately before returning success.
+        let should_sync = match op {
+            WalOp::Del(_) => true,
+            WalOp::Put(_) => self.wal_unsynced_puts + 1 >= WAL_PUT_SYNC_INTERVAL,
+        };
+        let write_ok = if should_sync {
+            // Revocations (`Del`) always sync immediately; steady-state `Put` records group-sync
+            // every WAL_PUT_SYNC_INTERVAL spills, and also sync on snapshot compaction & shutdown.
             f.write_all(&encoded).and_then(|()| f.sync_data())
         } else {
-            // Steady-state L1->L2 Put records flush cleanly on WAL compaction & shutdown;
-            // avoiding per-chunk WAL fsync eliminates NVMe journal stalls while `.skv`
-            // files remain data-synced and recovery verifies every entry's size + BLAKE3.
             f.write_all(&encoded)
         };
         if let Err(e) = write_ok {
             let _ = f.set_len(prev_len);
             return Err(ArenaError::Io(e));
+        }
+        if should_sync {
+            self.wal_unsynced_puts = 0;
+        } else {
+            self.wal_unsynced_puts += 1;
         }
         drop(f);
         self.wal_ops_since_compact += 1;
@@ -597,8 +613,10 @@ impl KvArena {
             self.touch_l1(key);
         }
         let now = Instant::now();
-        if self.pinned_until.len() > 1024 {
+        if self.pinned_until.len() > 1024 && self.last_pin_prune.elapsed() >= Duration::from_secs(1)
+        {
             self.pinned_until.retain(|_, until| *until > now);
+            self.last_pin_prune = now;
         }
         self.pinned_until.insert(*key, now + EXISTS_PIN_LEASE);
         true
@@ -662,8 +680,8 @@ impl KvArena {
             };
             if self.cfg.l2_dir.is_some() {
                 // Skip per-chunk dir fsync on steady-state spills (`fsync_dir_now = false`):
-                // `compact_snapshot` and `flush_l1_to_l2` sync the directory, and recovery
-                // validates every `.skv` file's existence, size, and BLAKE3 digest.
+                // `compact_snapshot` and `flush_l1_to_l2` sync the directory; startup recovery
+                // checks `.skv` file type and length, and `execute_l2_read` verifies BLAKE3 on read.
                 if self.spill_to_l2_inner(&oldest, true, false).is_err() {
                     // On disk full (`ENOSPC`) or L2 I/O failure, fall back to clean L1 eviction
                     // so we never leave a ghost entry or fail the incoming L1 store.
@@ -1090,7 +1108,8 @@ impl KvArena {
                 fadvise_dontneed(file.as_raw_fd());
             } else {
                 // Ephemeral L2 overflow (deleted on restart): start non-blocking async NVMe
-                // writeback and advise DONTNEED without stalling on per-chunk fdatasync.
+                // writeback without stalling on per-chunk fdatasync, and advise DONTNEED so
+                // pages can be reclaimed once writeback finishes.
                 kick_async_writeback(file.as_raw_fd());
                 fadvise_dontneed(file.as_raw_fd());
             }
@@ -1370,6 +1389,12 @@ fn parse_wal(raw: &[u8]) -> Result<Vec<WalOp>, ArenaError> {
     let mut off = 0usize;
     while off < raw.len() {
         let rem = raw.len() - off;
+        // Zero-filled tail at EOF from unsynced Put records whose file length persisted across
+        // power loss without data blocks: stop replay cleanly at the valid synced prefix.
+        // Any non-zero byte later in the file (which could be a synced Del) fails closed below.
+        if raw[off..].iter().all(|&b| b == 0) {
+            break;
+        }
         if rem < 5 {
             // Partial trailing record at EOF from a mid-write crash: stop cleanly.
             break;
@@ -1397,8 +1422,9 @@ fn parse_wal(raw: &[u8]) -> Result<Vec<WalOp>, ArenaError> {
         let body_end = off + 4 + 1 + payload_len;
         let expected_hash = blake3::hash(&raw[off..body_end]);
         if expected_hash.as_bytes() != &raw[body_end..off + rec_len] {
-            if off + rec_len == raw.len() {
-                // Corrupt final record from torn write at EOF: ignore torn tail.
+            // Tolerate a torn final written record at EOF (or followed solely by a zero-filled
+            // unsynced tail). Fail closed if any non-zero bytes follow (never skip a synced Del).
+            if raw[off + rec_len..].iter().all(|&b| b == 0) {
                 break;
             }
             return Err(ArenaError::CorruptManifest(format!(
@@ -1964,8 +1990,10 @@ mod tests {
         assert_eq!(m2.l2_reads_total, 3);
         assert_eq!(m2.lookup_hits, 3);
 
-        // Verify expired pinned_until leases are pruned once map exceeds 1024 entries.
+        // Verify expired pinned_until leases are pruned once map exceeds 1024 entries
+        // and the throttle window has elapsed.
         let past = Instant::now() - Duration::from_secs(60);
+        arena.last_pin_prune = past;
         for i in 0u32..1100 {
             let mut raw = [0u8; 32];
             raw[..4].copy_from_slice(&i.to_le_bytes());
@@ -1974,6 +2002,69 @@ mod tests {
         assert!(arena.pinned_until.len() > 1024);
         assert!(arena.contains_and_pin(&keys[3]));
         assert_eq!(arena.pinned_until.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_recovers_valid_prefix_before_zero_tail_but_rejects_mid_wal_corruption() {
+        let dir = temp_l2_dir("wal_zero_tail");
+        let md = [9u8; 32];
+        let keys: Vec<ChunkKey> = (0u8..5).map(|i| ChunkKey([0x70 + i; 32])).collect();
+        {
+            let mut arena = KvArena::new(ArenaConfig {
+                l1_capacity_bytes: 1024,
+                per_salt_quota_bytes: None,
+                l2_dir: Some(dir.clone()),
+                l2_max_bytes: None,
+                l2_durable: true,
+                retention: RetentionMode::Standard,
+            })
+            .unwrap();
+            // 5 inserts with 1 KiB L1 -> 4 WAL Put records written on disk (keys[0..4]).
+            for (i, &k) in keys.iter().enumerate() {
+                arena
+                    .insert(k, b"tenant-wal", md, make_chunk(0x10 + i as u8, 1024))
+                    .unwrap();
+            }
+            // Drop without flush_l1_to_l2 to simulate sudden crash with WAL present.
+        }
+
+        let wal_path = dir.join(WAL_FILENAME);
+        let orig_wal = fs::read(&wal_path).unwrap();
+        let put_rec_len = 4 + 1 + ENTRY_BIN_LEN + 32;
+        assert_eq!(orig_wal.len(), 4 * put_rec_len);
+
+        // 1. Simulate power loss zero-filling the last 2 unsynced Put records -> recovers prefix (keys[0..2]).
+        let mut zeroed_tail = orig_wal.clone();
+        for b in &mut zeroed_tail[2 * put_rec_len..] {
+            *b = 0;
+        }
+        fs::write(&wal_path, &zeroed_tail).unwrap();
+        let rec = KvArena::new(ArenaConfig {
+            l1_capacity_bytes: 1024,
+            per_salt_quota_bytes: None,
+            l2_dir: Some(dir.clone()),
+            l2_max_bytes: None,
+            l2_durable: true,
+            retention: RetentionMode::Standard,
+        })
+        .unwrap();
+        assert!(rec.contains(&keys[0]));
+        assert!(rec.contains(&keys[1]));
+        assert!(!rec.contains(&keys[2]));
+        assert!(!rec.contains(&keys[3]));
+
+        // 2. Simulate corruption in record 1 BEFORE a trailing valid record (e.g. a synced Del) ->
+        // MUST fail closed with CorruptManifest, never silently skipping past a Del!
+        let mut mid_corrupt = orig_wal.clone();
+        let del_bytes = encode_wal_op(&WalOp::Del(keys[0]));
+        mid_corrupt.extend_from_slice(&del_bytes);
+        mid_corrupt[put_rec_len + 10] ^= 0xFF;
+        assert!(matches!(
+            parse_wal(&mid_corrupt),
+            Err(ArenaError::CorruptManifest(_))
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
