@@ -3,9 +3,10 @@
 //! Disabled by default (single-host daemons open zero network sockets). When enabled via
 //! `--peer-listen <ip:port>` and/or `--peer <host:port>`, daemons form a flat peer mesh
 //! that transfers already-compressed [`EncodedChunk`] payloads over TCP without decompressing,
-//! answers cross-node `BatchExists` / `StartLoad` lookups with strict absolute deadlines and
-//! fail-open behavior, propagates `Purge` requests with explicit partial-failure reporting,
-//! and exposes non-pinning per-node prefix affinity via `Locate`.
+//! answers cross-node `BatchExists` / `StartLoad` lookups with strict absolute deadlines,
+//! per-peer failure cooldowns, fallback owners, and fail-open behavior, propagates `Purge`
+//! requests with explicit partial-failure reporting, and exposes non-pinning per-node prefix
+//! affinity via `Locate`.
 //!
 //! Security note: peer TCP is plaintext TCP protected by constant-time shared-token auth.
 //! Run peer links only over loopback, a private cluster VLAN, WireGuard/Tailscale, or a TLS tunnel.
@@ -13,8 +14,8 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,8 @@ const MAX_PEER_CONNECTIONS: usize = 64;
 pub const MIN_PEER_TOKEN_LEN: usize = 32;
 /// Maximum number of peers queried concurrently per RPC (bounds OS threads spawned per call).
 const MAX_PEER_FANOUT_THREADS: usize = 16;
+/// Inbound peer request total deadline (prevents Slowloris trickle attacks holding slots).
+const INBOUND_REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Verified chunk + identity metadata returned over the peer TCP wire.
 #[derive(Debug, Clone)]
@@ -153,13 +156,17 @@ pub struct PeerMetricsSnapshot {
 
 /// Outbound fail-open multi-node peer pool client.
 ///
-/// Uses dedicated bounded scoped OS threads (never Rayon's CPU compression pool) and
-/// enforces an absolute per-RPC wall-clock deadline across resolution, connect, write, and read.
+/// Uses dedicated bounded scoped OS threads (never Rayon's CPU compression pool), enforces
+/// absolute per-RPC wall-clock deadlines across resolution/connect/write/read, splits `Exists`
+/// vs `Get` budgets so one black-holed peer cannot starve healthy peers, applies per-peer
+/// failure cooldowns, and falls back to secondary owning peers if a primary `Get` fails.
 pub struct PeerPool {
     peers: Vec<String>,
     token_hex: String,
     timeout: Duration,
+    cooldown_duration: Duration,
     promote_to_local: bool,
+    cooldowns: Mutex<HashMap<String, Instant>>,
     peer_hits: AtomicU64,
     peer_misses: AtomicU64,
     peer_bytes_received: AtomicU64,
@@ -174,11 +181,15 @@ impl PeerPool {
         timeout_ms: u64,
         promote_to_local: bool,
     ) -> Self {
+        let timeout = Duration::from_millis(timeout_ms.max(50));
+        let cooldown_duration = (timeout * 2).max(Duration::from_secs(2));
         Self {
             peers,
             token_hex,
-            timeout: Duration::from_millis(timeout_ms.max(50)),
+            timeout,
+            cooldown_duration,
             promote_to_local,
+            cooldowns: Mutex::new(HashMap::new()),
             peer_hits: AtomicU64::new(0),
             peer_misses: AtomicU64::new(0),
             peer_bytes_received: AtomicU64::new(0),
@@ -217,11 +228,46 @@ impl PeerPool {
         }
     }
 
-    /// Probes all configured peers in parallel for `keys` (with pinning) and returns element-wise OR.
-    /// Unreachable or timed-out peers fail open as misses.
+    fn is_in_cooldown(&self, addr: &str) -> bool {
+        let now = Instant::now();
+        let mut map = self.cooldowns.lock().unwrap();
+        match map.get(addr).copied() {
+            Some(until) if now < until => true,
+            Some(_) => {
+                map.remove(addr);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn record_peer_failure(&self, addr: &str) {
+        self.peer_errors.fetch_add(1, Ordering::Relaxed);
+        let until = Instant::now() + self.cooldown_duration;
+        self.cooldowns
+            .lock()
+            .unwrap()
+            .insert(addr.to_owned(), until);
+    }
+
+    fn record_peer_success(&self, addr: &str) {
+        self.cooldowns.lock().unwrap().remove(addr);
+    }
+
+    /// Probes active (non-cooldown) peers in parallel for `keys` (with pinning) and returns OR.
+    /// Unreachable or timed-out peers fail open as misses and enter a short cooldown.
     pub fn batch_exists_any(&self, keys: &[ChunkKey]) -> Vec<bool> {
         let mut combined = vec![false; keys.len()];
         if self.peers.is_empty() || keys.is_empty() {
+            return combined;
+        }
+        let active_peers: Vec<String> = self
+            .peers
+            .iter()
+            .filter(|a| !self.is_in_cooldown(a))
+            .cloned()
+            .collect();
+        if active_peers.is_empty() {
             return combined;
         }
         let deadline = Instant::now() + self.timeout;
@@ -230,7 +276,7 @@ impl PeerPool {
             .enumerate()
             .map(|(i, s)| (i * MAX_PEER_KEYS_PER_REQ, s))
         {
-            let per_peer = fanout_bounded(&self.peers, |addr| {
+            let per_peer = fanout_bounded(&active_peers, |addr| {
                 self.rpc_exists(addr, key_slice, true, deadline)
             });
             for res in per_peer.into_iter().flatten() {
@@ -251,6 +297,9 @@ impl PeerPool {
         }
         let deadline = Instant::now() + self.timeout;
         let remote = fanout_bounded(&self.peers, |addr| {
+            if self.is_in_cooldown(addr) {
+                return summarize_node(addr.clone(), None);
+            }
             let mut combined: Option<Vec<bool>> = Some(Vec::with_capacity(keys.len()));
             for key_slice in keys.chunks(MAX_PEER_KEYS_PER_REQ) {
                 match self.rpc_exists(addr, key_slice, false, deadline) {
@@ -274,22 +323,38 @@ impl PeerPool {
     /// Fetches compressed `VerifiedPeerChunk`s for `missing_keys` from peers without decompressing.
     ///
     /// - Single peer: 1-RTT direct `PeerOp::Get`.
-    /// - Multiple peers: parallel `PeerOp::Exists` to assign each key to an owning peer, followed
-    ///   by parallel `PeerOp::Get` only to owning peers (zero duplicate payload transfers).
+    /// - Multiple peers: bounded-fraction `Exists` fan-out (so a black-holed peer cannot exhaust
+    ///   the `Get` budget for healthy peers), followed by parallel `Get` to primary owners with
+    ///   automatic fallback to secondary owners if a primary `Get` fails.
     pub fn fetch_missing(&self, missing_keys: &[ChunkKey]) -> Vec<Option<VerifiedPeerChunk>> {
         let mut out: Vec<Option<VerifiedPeerChunk>> = vec![None; missing_keys.len()];
         if self.peers.is_empty() || missing_keys.is_empty() {
             return out;
         }
-        let deadline = Instant::now() + self.timeout;
+        let active_indices: Vec<usize> = self
+            .peers
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| !self.is_in_cooldown(a))
+            .map(|(i, _)| i)
+            .collect();
+        if active_indices.is_empty() {
+            self.peer_misses
+                .fetch_add(missing_keys.len() as u64, Ordering::Relaxed);
+            return out;
+        }
 
-        if self.peers.len() == 1 {
+        let now = Instant::now();
+        let deadline = now + self.timeout;
+
+        if active_indices.len() == 1 {
+            let addr = &self.peers[active_indices[0]];
             for (chunk_start, key_slice) in missing_keys
                 .chunks(MAX_PEER_KEYS_PER_REQ)
                 .enumerate()
                 .map(|(i, s)| (i * MAX_PEER_KEYS_PER_REQ, s))
             {
-                if let Some(fetched) = self.rpc_get(&self.peers[0], key_slice, deadline) {
+                if let Some(fetched) = self.rpc_get(addr, key_slice, deadline) {
                     for (offset, item) in fetched.into_iter().enumerate() {
                         if let Some(vchunk) = item {
                             self.peer_hits.fetch_add(1, Ordering::Relaxed);
@@ -308,55 +373,85 @@ impl PeerPool {
             return out;
         }
 
-        // Multi-peer: parallel exists fan-out, then route each key to its first owning peer.
-        let exists_results = fanout_bounded(&self.peers, |addr| {
+        // Multi-peer: cap `Exists` fan-out to <= 1/3 of total timeout (at most 500ms, at least 50ms)
+        // so one black-holed peer can NEVER starve `Get` transfers from healthy peers!
+        let exists_budget = (self.timeout / 3)
+            .min(Duration::from_millis(500))
+            .max(Duration::from_millis(50))
+            .min(self.timeout);
+        let exists_deadline = now + exists_budget;
+
+        let exists_results = fanout_bounded(&active_indices, |&pidx| {
+            let addr = &self.peers[pidx];
             let mut bits = Vec::with_capacity(missing_keys.len());
             for key_slice in missing_keys.chunks(MAX_PEER_KEYS_PER_REQ) {
-                let part = self.rpc_exists(addr, key_slice, true, deadline)?;
+                let part = self.rpc_exists(addr, key_slice, true, exists_deadline)?;
                 bits.extend(part);
             }
-            Some(bits)
+            Some((pidx, bits))
         });
 
-        let mut per_peer_assignments: HashMap<usize, Vec<(usize, ChunkKey)>> = HashMap::new();
-        let mut assigned = vec![false; missing_keys.len()];
-        for (pidx, maybe_present) in exists_results.into_iter().enumerate() {
-            let Some(present) = maybe_present else {
+        // Record ALL candidate owning peers per key (for automatic fallback if primary Get fails).
+        let mut owners_per_key: Vec<Vec<usize>> = vec![Vec::new(); missing_keys.len()];
+        for maybe in exists_results {
+            let Some((pidx, present)) = maybe else {
                 continue;
             };
             for (kidx, &hit) in present.iter().enumerate() {
-                if hit && !assigned[kidx] {
-                    assigned[kidx] = true;
+                if hit {
+                    owners_per_key[kidx].push(pidx);
+                }
+            }
+        }
+
+        // Round-robin fallback over candidate owner rank (attempt 0 = primary owner, attempt 1+ = fallbacks).
+        let max_attempts = owners_per_key.iter().map(Vec::len).max().unwrap_or(0);
+        for attempt in 0..max_attempts {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let mut per_peer_assignments: HashMap<usize, Vec<(usize, ChunkKey)>> = HashMap::new();
+            for (kidx, owners) in owners_per_key.iter().enumerate() {
+                if out[kidx].is_some() {
+                    continue;
+                }
+                if let Some(&pidx) = owners.get(attempt)
+                    && !self.is_in_cooldown(&self.peers[pidx])
+                {
                     per_peer_assignments
                         .entry(pidx)
                         .or_default()
                         .push((kidx, missing_keys[kidx]));
                 }
             }
-        }
-
-        let work: Vec<(usize, Vec<(usize, ChunkKey)>)> = per_peer_assignments.into_iter().collect();
-        let fetches = fanout_bounded(&work, |(pidx, items)| {
-            let mut results: Vec<(usize, Option<VerifiedPeerChunk>)> =
-                Vec::with_capacity(items.len());
-            for slice in items.chunks(MAX_PEER_KEYS_PER_REQ) {
-                let keys: Vec<ChunkKey> = slice.iter().map(|(_, k)| *k).collect();
-                if let Some(resp) = self.rpc_get(&self.peers[*pidx], &keys, deadline) {
-                    for ((orig_idx, _), item) in slice.iter().zip(resp) {
-                        results.push((*orig_idx, item));
+            if per_peer_assignments.is_empty() {
+                continue;
+            }
+            let work: Vec<(usize, Vec<(usize, ChunkKey)>)> =
+                per_peer_assignments.into_iter().collect();
+            let fetches = fanout_bounded(&work, |(pidx, items)| {
+                let mut results: Vec<(usize, Option<VerifiedPeerChunk>)> =
+                    Vec::with_capacity(items.len());
+                for slice in items.chunks(MAX_PEER_KEYS_PER_REQ) {
+                    let keys: Vec<ChunkKey> = slice.iter().map(|(_, k)| *k).collect();
+                    if let Some(resp) = self.rpc_get(&self.peers[*pidx], &keys, deadline) {
+                        for ((orig_idx, _), item) in slice.iter().zip(resp) {
+                            results.push((*orig_idx, item));
+                        }
                     }
                 }
-            }
-            results
-        });
-
-        for peer_items in fetches {
-            for (orig_idx, item) in peer_items {
-                if let Some(vchunk) = item {
-                    self.peer_hits.fetch_add(1, Ordering::Relaxed);
-                    self.peer_bytes_received
-                        .fetch_add(vchunk.chunk.payload.len() as u64, Ordering::Relaxed);
-                    out[orig_idx] = Some(vchunk);
+                results
+            });
+            for peer_items in fetches {
+                for (orig_idx, item) in peer_items {
+                    if out[orig_idx].is_none()
+                        && let Some(vchunk) = item
+                    {
+                        self.peer_hits.fetch_add(1, Ordering::Relaxed);
+                        self.peer_bytes_received
+                            .fetch_add(vchunk.chunk.payload.len() as u64, Ordering::Relaxed);
+                        out[orig_idx] = Some(vchunk);
+                    }
                 }
             }
         }
@@ -368,8 +463,8 @@ impl PeerPool {
         out
     }
 
-    /// Fans out `PeerOp::Purge` in parallel across all peers (with a promotion-suppression
-    /// `fence_ms` window) and returns `(chunks_removed, bytes_freed, failed_peers)`.
+    /// Fans out `PeerOp::Purge` in parallel across ALL configured peers (ignoring cooldown so
+    /// revocations never skip a recovering peer) and returns `(chunks_removed, bytes_freed, failed_peers)`.
     pub fn propagate_purge(&self, scope: &PurgeScope, fence_ms: u64) -> (u64, u64, Vec<String>) {
         if self.peers.is_empty() {
             return (0, 0, Vec::new());
@@ -438,9 +533,12 @@ impl PeerPool {
             }
         })();
         match res {
-            Ok(v) => Some(v),
+            Ok(v) => {
+                self.record_peer_success(addr);
+                Some(v)
+            }
             Err(_) => {
-                self.peer_errors.fetch_add(1, Ordering::Relaxed);
+                self.record_peer_failure(addr);
                 None
             }
         }
@@ -525,9 +623,12 @@ impl PeerPool {
             Ok(out)
         })();
         match res {
-            Ok(v) => Some(v),
+            Ok(v) => {
+                self.record_peer_success(addr);
+                Some(v)
+            }
             Err(_) => {
-                self.peer_errors.fetch_add(1, Ordering::Relaxed);
+                self.record_peer_failure(addr);
                 None
             }
         }
@@ -568,9 +669,12 @@ impl PeerPool {
             }
         })();
         match res {
-            Ok(v) => Some(v),
+            Ok(v) => {
+                self.record_peer_success(addr);
+                Some(v)
+            }
             Err(_) => {
-                self.peer_errors.fetch_add(1, Ordering::Relaxed);
+                self.record_peer_failure(addr);
                 None
             }
         }
@@ -602,6 +706,7 @@ impl PeerServer {
         let token_arc = Arc::new(token_hex);
 
         let handle = thread::spawn(move || {
+            let mut accept_err_count: u64 = 0;
             while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _peer)) => {
@@ -609,12 +714,13 @@ impl PeerServer {
                         if prev >= MAX_PEER_CONNECTIONS {
                             active_conns.fetch_sub(1, Ordering::AcqRel);
                             let mut s = stream;
-                            let _ = write_json_frame(
+                            let _ = write_json_frame_deadline(
                                 &mut s,
                                 &PeerResponse::Error {
                                     code: "too_many_connections".into(),
                                     message: "peer connection limit reached".into(),
                                 },
+                                Instant::now() + Duration::from_secs(2),
                             );
                             continue;
                         }
@@ -629,7 +735,14 @@ impl PeerServer {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        // Never exit on transient EMFILE / ECONNABORTED: back off and keep serving.
+                        accept_err_count += 1;
+                        if accept_err_count <= 5 || accept_err_count.is_multiple_of(100) {
+                            eprintln!("shardiokv peer accept error (#{accept_err_count}): {e}");
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
                 }
             }
         });
@@ -677,26 +790,28 @@ fn handle_peer_connection(
 ) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     let _ = stream.set_nodelay(true);
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let read_deadline = Instant::now() + INBOUND_REQUEST_DEADLINE;
+    let write_deadline = Instant::now() + Duration::from_secs(30);
 
-    let req: PeerRequest = match read_json_frame(&mut stream) {
+    // Enforce absolute request-read deadline (defends against Slowloris trickle connections).
+    let req: PeerRequest = match read_json_frame_deadline(&mut stream, read_deadline) {
         Ok(r) => r,
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
         Err(e) => {
-            let _ = write_json_frame(
+            let _ = write_json_frame_deadline(
                 &mut stream,
                 &PeerResponse::Error {
                     code: "bad_request".into(),
                     message: e.to_string(),
                 },
+                Instant::now() + Duration::from_secs(2),
             );
             return Ok(());
         }
     };
 
     if req.protocol_version != PROTOCOL_VERSION {
-        let _ = write_json_frame(
+        let _ = write_json_frame_deadline(
             &mut stream,
             &PeerResponse::Error {
                 code: "version_mismatch".into(),
@@ -705,17 +820,19 @@ fn handle_peer_connection(
                     req.protocol_version
                 ),
             },
+            write_deadline,
         );
         return Ok(());
     }
 
     if !constant_time_eq(req.token_hex.as_bytes(), expected_token_hex.as_bytes()) {
-        let _ = write_json_frame(
+        let _ = write_json_frame_deadline(
             &mut stream,
             &PeerResponse::Error {
                 code: "unauthorized".into(),
                 message: "invalid peer token".into(),
             },
+            write_deadline,
         );
         return Ok(());
     }
@@ -723,7 +840,7 @@ fn handle_peer_connection(
     match req.op {
         PeerOp::Exists { keys, pin } => {
             if keys.len() > MAX_PEER_KEYS_PER_REQ {
-                let _ = write_json_frame(
+                let _ = write_json_frame_deadline(
                     &mut stream,
                     &PeerResponse::Error {
                         code: "too_many_keys".into(),
@@ -732,15 +849,20 @@ fn handle_peer_connection(
                             keys.len()
                         ),
                     },
+                    write_deadline,
                 );
                 return Ok(());
             }
             let present = handler.handle_exists(&keys, pin);
-            write_json_frame(&mut stream, &PeerResponse::Exists { present })?;
+            write_json_frame_deadline(
+                &mut stream,
+                &PeerResponse::Exists { present },
+                write_deadline,
+            )?;
         }
         PeerOp::Get { keys } => {
             if keys.len() > MAX_PEER_KEYS_PER_REQ {
-                let _ = write_json_frame(
+                let _ = write_json_frame_deadline(
                     &mut stream,
                     &PeerResponse::Error {
                         code: "too_many_keys".into(),
@@ -749,6 +871,7 @@ fn handle_peer_connection(
                             keys.len()
                         ),
                     },
+                    write_deadline,
                 );
                 return Ok(());
             }
@@ -771,29 +894,36 @@ fn handle_peer_connection(
                     metas.push(None);
                 }
             }
-            write_json_frame(&mut stream, &PeerResponse::Chunks { chunks: metas })?;
+            write_json_frame_deadline(
+                &mut stream,
+                &PeerResponse::Chunks { chunks: metas },
+                write_deadline,
+            )?;
             for payload in payloads {
-                stream.write_all(&payload)?;
+                write_all_deadline(&mut stream, &payload, write_deadline)?;
             }
+            apply_deadline(&stream, write_deadline)?;
             stream.flush()?;
         }
         PeerOp::Purge { scope, fence_ms } => match handler.handle_purge(&scope, fence_ms) {
             Ok((chunks_removed, bytes_freed)) => {
-                write_json_frame(
+                write_json_frame_deadline(
                     &mut stream,
                     &PeerResponse::Purged {
                         chunks_removed,
                         bytes_freed,
                     },
+                    write_deadline,
                 )?;
             }
             Err(msg) => {
-                write_json_frame(
+                write_json_frame_deadline(
                     &mut stream,
                     &PeerResponse::Error {
-                        code: "shutting_down".into(),
+                        code: "purge_failed".into(),
                         message: msg,
                     },
+                    write_deadline,
                 )?;
             }
         },
@@ -964,35 +1094,6 @@ fn read_json_frame_deadline<T: for<'de> Deserialize<'de>>(
     }
     let mut buf = vec![0u8; len];
     read_exact_deadline(stream, &mut buf, deadline)?;
-    serde_json::from_slice(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
-fn write_json_frame<T: Serialize>(stream: &mut TcpStream, msg: &T) -> io::Result<()> {
-    let body = serde_json::to_vec(msg).map_err(io::Error::other)?;
-    if body.len() > MAX_PEER_HEADER_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "peer frame exceeds MAX_PEER_HEADER_BYTES",
-        ));
-    }
-    let len = u32::try_from(body.len()).map_err(io::Error::other)?;
-    stream.write_all(&len.to_le_bytes())?;
-    stream.write_all(&body)?;
-    stream.flush()
-}
-
-fn read_json_frame<T: for<'de> Deserialize<'de>>(stream: &mut TcpStream) -> io::Result<T> {
-    let mut hdr = [0u8; 4];
-    stream.read_exact(&mut hdr)?;
-    let len = u32::from_le_bytes(hdr) as usize;
-    if len == 0 || len > MAX_PEER_HEADER_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid peer frame size: {len}"),
-        ));
-    }
-    let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf)?;
     serde_json::from_slice(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 

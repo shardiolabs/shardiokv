@@ -177,8 +177,11 @@ ChunkKey = BLAKE3(
 | `WAIT_LAYER(op_id, layer_group, timeout_ms) → status` | Engine → Daemon | Signals when `layer_group`'s CUDA event / memfd barrier is ready for attention execution. |
 | `START_SAVE(op_id, transfers[{key, pool_id, slot_ids[], layer_group, rope_offset, is_sink_or_tail}])` | Engine → Daemon | Launches async D2H/IPC gather + GPU codec encode into L1/L2 arena. |
 | `WAIT_SAVE(op_id) → stats` | Engine → Daemon | Drains async saves before slots are recycled; returns compressed bytes & ratio. |
-| `PURGE(scope: Salt \| Model \| All)` | Keystone → Daemon | Synchronous purge on inference-key revocation or deployment stop. |
-| `METRICS() → ShardioKvMetrics` | Keystone → Daemon | Content-free telemetry: L1/L2 bytes, compression ratio, hit/miss by salt, codec encode/decode p50/p99 ms, eviction counts. |
+| `PURGE(scope: Salt \| Model \| All, propagate?: bool)` | Keystone → Daemon | Synchronous local purge (and optional full-mesh peer propagation returning `failed_peers` on partial failure) on inference-key revocation or deployment stop. |
+| `LOCATE(keys[]) → NodePrefixMatch[]` | Router / Keystone → Daemon | Non-pinning prefix-affinity probe across `"local"` and configured peer daemons for KV-aware routing. |
+| `METRICS() → ShardioKvMetrics` | Keystone → Daemon | Content-free telemetry: L1/L2 bytes, compression ratio, hit/miss by salt, codec encode/decode p50/p99 ms, eviction counts, durable L2 recovery count, and peer pool counters. |
+
+When `--peer-listen <ip:port>` and/or `--peer <host:port>` are configured, daemons also speak a compact length-prefixed JSON + raw binary payload peer protocol over authenticated TCP (`Exists { keys, pin }`, `Get { keys }`, `Purge { scope, fence_ms }`) with constant-time shared-token auth, absolute deadlines, per-peer failure cooldowns, and fallback owners. Single-host daemons open zero network sockets by default.
 
 ---
 

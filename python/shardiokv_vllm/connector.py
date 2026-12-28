@@ -549,6 +549,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._requests_need_load: Dict[str, Tuple[int, bytes]] = {}
         self._requests_skip_store: set[str] = set()
         self._req_salts: Dict[str, bytes] = {}
+        self._load_error_block_ids: set[int] = set()
 
         if not self._standalone and role == KVConnectorRole.WORKER:
             self.register_kv_caches()
@@ -696,12 +697,18 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 flush=True,
             )
 
+    def _safe_unregister_pool(self, pool_id: int) -> None:
+        try:
+            self.client.unregister_pool(pool_id)
+        except Exception:
+            pass
+
     def unregister_kv_caches(self) -> None:
         closed_pool_ids: set[int] = set()
         for grp in self._attn_groups:
             if grp.pool is not None:
                 if grp.pool_id not in closed_pool_ids:
-                    self.client.unregister_pool(grp.pool_id)
+                    self._safe_unregister_pool(grp.pool_id)
                     grp.pool.close()
                     closed_pool_ids.add(grp.pool_id)
                 grp.pool = None
@@ -709,19 +716,19 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 self._next_attn_pool_id += 1
         if self._pool is not None:
             if self._pool_id not in closed_pool_ids:
-                self.client.unregister_pool(self._pool_id)
+                self._safe_unregister_pool(self._pool_id)
                 self._pool.close()
                 closed_pool_ids.add(self._pool_id)
             self._pool = None
             self._pool_id = self._next_attn_pool_id
             self._next_attn_pool_id += 1
         if self._mamba_pool is not None:
-            self.client.unregister_pool(self._mamba_pool_id)
+            self._safe_unregister_pool(self._mamba_pool_id)
             self._mamba_pool.close()
             self._mamba_pool = None
             self._mamba_pool_id += 1
         if self._aux_pool is not None:
-            self.client.unregister_pool(self._aux_pool_id)
+            self._safe_unregister_pool(self._aux_pool_id)
             self._aux_pool.close()
             self._aux_pool = None
             self._aux_pool_id += 1
@@ -872,11 +879,37 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         return keys
 
     def _pp_stage_range(self, pp_rank: int) -> Tuple[int, int]:
-        """Standard balanced pipeline stage layer slice [start, end) matching vLLM's get_pp_indices."""
-        base, rem = divmod(self.n_layers, self.pp_size)
-        start = pp_rank * base + min(pp_rank, rem)
-        end = start + base + (1 if pp_rank < rem else 0)
-        return start, end
+        """Return [start, end) layer range matching vLLM's `vllm.distributed.utils.get_pp_indices`."""
+        if self.pp_size <= 1:
+            return 0, self.n_layers
+        if _HAS_VLLM:
+            try:
+                from vllm.distributed.utils import get_pp_indices
+
+                start, end = get_pp_indices(self.n_layers, pp_rank, self.pp_size)
+                return int(start), int(end)
+            except Exception:
+                pass
+        # Exact standalone mirror of vLLM's get_pp_indices / get_default_pp_partition.
+        partition_env = os.environ.get("VLLM_PP_LAYER_PARTITION")
+        if partition_env is not None and partition_env.strip():
+            partitions = [int(p.strip()) for p in partition_env.split(",")]
+            if len(partitions) != self.pp_size:
+                raise ValueError(
+                    f"VLLM_PP_LAYER_PARTITION length {len(partitions)} != pp_size={self.pp_size}"
+                )
+            if sum(partitions) != self.n_layers:
+                raise ValueError(
+                    f"VLLM_PP_LAYER_PARTITION sum {sum(partitions)} != n_layers={self.n_layers}"
+                )
+            if any(p < 0 for p in partitions):
+                raise ValueError(f"Negative layer count in VLLM_PP_LAYER_PARTITION={partition_env!r}")
+        else:
+            partitions = [self.n_layers // self.pp_size] * self.pp_size
+            for i in range(2, (self.n_layers % self.pp_size) + 2):
+                partitions[-i] += 1
+        start = sum(partitions[:pp_rank])
+        return start, start + partitions[pp_rank]
 
     def _stage_layer_ids_for_group(
         self,
@@ -886,20 +919,21 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> Dict[int, List[int]]:
         """Partition layer_ids by PP stage ownership so stage `p` only probes layers owned by stage `p`.
 
-        When explicit `self._attn_groups` exist (live vLLM), stages with zero layers in this group
-        (e.g., recurrent-only stages) receive an empty list rather than inventing a synthetic layer.
+        When explicit `pp_stage_probe_layers` is configured on the primary group, it overrides the
+        per-stage primary probe layer. Otherwise, when explicit `self._attn_groups` exist, stages
+        with zero layers in this group receive an empty list rather than inventing a synthetic layer.
         """
         if self.pp_size <= 1:
             return {0: list(layer_ids)}
         out: Dict[int, List[int]] = {}
         for p in range(self.pp_size):
+            if is_primary and self._pp_stage_probe_layers is not None:
+                out[p] = [self._pp_stage_probe_layers[p]]
+                continue
             start, end = self._pp_stage_range(p)
             owned = [lid for lid in layer_ids if start <= (lid % 10000) < end]
-            if not owned and is_primary and not self._attn_groups:
-                if self._pp_stage_probe_layers is not None:
-                    owned = [self._pp_stage_probe_layers[p]]
-                elif start < end:
-                    owned = [start]
+            if not owned and is_primary and not self._attn_groups and start < end:
+                owned = [start]
             out[p] = owned
         return out
 
@@ -1566,12 +1600,28 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             raw_blocks = [self._aux_pool.read_slot(bi) for bi in range(len(transfers))]
                             self._unpack_recurrent_blocks(layer_cache, dst_b, raw_blocks)
             except Exception as exc:
+                # Record EVERY non-zero destination block across all KV groups so vLLM V1 knows
+                # these blocks were NOT loaded (prevents computing on uninitialized KV memory).
+                for grp_blocks in req.group_block_ids:
+                    for b in grp_blocks:
+                        if b != 0:
+                            self._load_error_block_ids.add(int(b))
                 self._warn_fail_open(f"start_load_kv({req.req_id})", exc)
                 continue
 
             if torch is not None and torch.cuda.is_available():
                 with gpu_sync_allowed():
                     torch.cuda.synchronize()
+
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        """Return and clear GPU block IDs whose external KV load failed in `start_load_kv`.
+
+        Required by vLLM V1 (`KVConnectorBase_V1`): with `kv_load_failure_policy="recompute"`,
+        vLLM safely recomputes these blocks instead of running attention over unloaded KV memory.
+        """
+        failed = set(self._load_error_block_ids)
+        self._load_error_block_ids.clear()
+        return failed
 
     def wait_for_layer_load(
         self,

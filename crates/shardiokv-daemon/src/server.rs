@@ -237,22 +237,16 @@ impl SharedDaemon {
         }
     }
 
-    fn execute_local_purge(&self, scope: &PurgeScope, fence_ms: u64) -> (u64, u64) {
+    fn execute_local_purge(&self, scope: &PurgeScope, fence_ms: u64) -> Result<(u64, u64), String> {
         self.wait_all_saves();
         self.wait_all_prefetches();
         let mut st = self.state.lock().unwrap();
-        let (mut chunks_removed, bytes_freed) = st.arena.purge(scope);
-        match scope {
-            PurgeScope::Salt(salt) => {
-                chunks_removed += st.sparse.purge_salt(salt);
-            }
-            PurgeScope::Model(md) => {
-                chunks_removed += st.sparse.purge_model(*md);
-            }
-            PurgeScope::All => {
-                chunks_removed += st.sparse.purge_all();
-            }
-        }
+        let purge_res = st.arena.purge(scope);
+        let sparse_removed = match scope {
+            PurgeScope::Salt(salt) => st.sparse.purge_salt(salt),
+            PurgeScope::Model(md) => st.sparse.purge_model(*md),
+            PurgeScope::All => st.sparse.purge_all(),
+        };
         // Advance purge generation and extend the remote-promotion suppression fence while
         // holding state lock so no in-flight cross-peer load can resurrect revoked chunks.
         self.purge_gen.fetch_add(1, Ordering::AcqRel);
@@ -263,7 +257,8 @@ impl SharedDaemon {
                 _ => until,
             });
         }
-        (chunks_removed, bytes_freed)
+        let (chunks_removed, bytes_freed) = purge_res.map_err(|e| e.to_string())?;
+        Ok((chunks_removed + sparse_removed, bytes_freed))
     }
 }
 
@@ -291,27 +286,27 @@ impl PeerHandler for SharedDaemon {
         };
         self.wait_all_saves();
 
-        // Phase 1: hold state mutex briefly to plan reads and enforce aggregate byte budget.
+        // Phase 1: hold state mutex briefly to check aggregate byte budget BEFORE cloning L1
+        // payloads, then plan reads.
         let mut planned: Vec<Option<ReadPlan>> = Vec::with_capacity(keys.len());
         let mut budgeted_bytes: usize = 0;
         {
             let mut st = self.state.lock().unwrap();
             for key in keys {
+                let Some(chunk_len) = st.arena.compressed_len(key) else {
+                    st.arena.record_miss();
+                    planned.push(None);
+                    continue;
+                };
+                if budgeted_bytes
+                    .checked_add(chunk_len)
+                    .is_none_or(|tot| tot > max_total_bytes)
+                {
+                    planned.push(None);
+                    continue;
+                }
                 match st.arena.plan_read(key) {
                     Some(plan) => {
-                        let chunk_len = match &plan {
-                            ReadPlan::L1 { chunk, .. } => chunk.payload.len(),
-                            ReadPlan::L2 {
-                                compressed_bytes, ..
-                            } => *compressed_bytes as usize,
-                        };
-                        if budgeted_bytes
-                            .checked_add(chunk_len)
-                            .is_none_or(|tot| tot > max_total_bytes)
-                        {
-                            planned.push(None);
-                            continue;
-                        }
                         budgeted_bytes += chunk_len;
                         planned.push(Some(plan));
                     }
@@ -325,7 +320,7 @@ impl PeerHandler for SharedDaemon {
 
         // Phase 2: perform any L2 disk reads + BLAKE3 checks OUTSIDE the state mutex.
         let mut out: Vec<Option<VerifiedPeerChunk>> = Vec::with_capacity(keys.len());
-        let mut l2_outcomes: Vec<(ChunkKey, bool, bool)> = Vec::new();
+        let mut l2_outcomes: Vec<(ChunkKey, Digest32, bool, bool)> = Vec::new();
         for (key, maybe_plan) in keys.iter().zip(planned) {
             match maybe_plan {
                 Some(ReadPlan::L1 { chunk, meta }) => {
@@ -354,7 +349,7 @@ impl PeerHandler for SharedDaemon {
                     payload_blake3,
                 ) {
                     Ok(Some(chunk)) => {
-                        l2_outcomes.push((l2_key, true, false));
+                        l2_outcomes.push((l2_key, payload_blake3, true, false));
                         out.push(Some(VerifiedPeerChunk {
                             key: l2_key,
                             salt_hash: meta.salt_hash,
@@ -363,11 +358,11 @@ impl PeerHandler for SharedDaemon {
                         }));
                     }
                     Ok(None) => {
-                        l2_outcomes.push((l2_key, false, true));
+                        l2_outcomes.push((l2_key, payload_blake3, false, true));
                         out.push(None);
                     }
                     Err(_) => {
-                        l2_outcomes.push((l2_key, false, false));
+                        l2_outcomes.push((l2_key, payload_blake3, false, false));
                         out.push(None);
                     }
                 },
@@ -377,8 +372,8 @@ impl PeerHandler for SharedDaemon {
 
         if !l2_outcomes.is_empty() {
             let mut st = self.state.lock().unwrap();
-            for (k, ok, evict) in l2_outcomes {
-                st.arena.complete_l2_read(&k, ok, evict);
+            for (k, expected_b3, ok, evict) in l2_outcomes {
+                st.arena.complete_l2_read(&k, expected_b3, ok, evict);
             }
         }
         out
@@ -389,7 +384,7 @@ impl PeerHandler for SharedDaemon {
             return Err("peer daemon is shutting down".into());
         };
         let eff_fence = fence_ms.max(self.peer_pool.timeout_ms().saturating_mul(2));
-        Ok(self.execute_local_purge(scope, eff_fence))
+        self.execute_local_purge(scope, eff_fence)
     }
 }
 
@@ -635,7 +630,8 @@ impl ShardioKvServer {
         self.shared.wait_all_prefetches();
         if self.shared.cfg.l2_durable {
             let mut st = self.shared.state.lock().unwrap();
-            if let Err(e) = st.arena.flush_l1_to_l2() {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            if let Err(e) = st.arena.flush_l1_to_l2_with_deadline(deadline) {
                 eprintln!("shardiokv: failed to flush durable L2 on shutdown: {e}");
             }
         }
@@ -1284,7 +1280,15 @@ fn dispatch(
                 0
             };
             let (mut chunks_removed, mut bytes_freed) =
-                shared.execute_local_purge(&scope, fence_ms);
+                match shared.execute_local_purge(&scope, fence_ms) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return WireResponse::Error {
+                            code: "purge_failed".into(),
+                            message: msg,
+                        };
+                    }
+                };
             let mut failed_peers = Vec::new();
             if propagate && !shared.peer_pool.is_empty() {
                 // Round 1: purge every peer and install the promotion-suppression fence (>= 2x
@@ -1309,9 +1313,18 @@ fn dispatch(
                     }
                 }
                 // Final local sweep after all peers have purged and fenced promotions.
-                let (rc2, rb2) = shared.execute_local_purge(&scope, fence_ms);
-                chunks_removed += rc2;
-                bytes_freed += rb2;
+                match shared.execute_local_purge(&scope, fence_ms) {
+                    Ok((rc2, rb2)) => {
+                        chunks_removed += rc2;
+                        bytes_freed += rb2;
+                    }
+                    Err(msg) => {
+                        return WireResponse::Error {
+                            code: "purge_failed".into(),
+                            message: msg,
+                        };
+                    }
+                }
             }
             WireResponse::Purged {
                 chunks_removed,
@@ -2986,6 +2999,227 @@ mod tests {
         );
 
         node_bad.stop();
+        node_b.stop();
+        node_a.stop();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn blackholed_peer_does_not_starve_healthy_peer_and_enters_cooldown() {
+        let tmp = std::env::temp_dir().join(format!(
+            "shardiokv_blackhole_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sock_a = tmp.join("healthy.sock");
+        let sock_b = tmp.join("client.sock");
+        let token = "blackholetoken0123456789abcdef0123456789abcdef0123456789abcdef01".to_string();
+        let peer_secret =
+            "clustersecret0123456789abcdef0123456789abcdef0123456789abcdef012".to_string();
+        let head_dim = 128usize;
+        let slot_bytes = 64 * head_dim * 2;
+
+        // Black-hole TCP listener: accepts connections and NEVER sends a single byte.
+        let bh_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bh_addr = bh_listener.local_addr().unwrap().to_string();
+        bh_listener.set_nonblocking(true).unwrap();
+        let bh_stop = Arc::new(AtomicBool::new(false));
+        let bh_stop_bg = Arc::clone(&bh_stop);
+        let bh_handle = thread::spawn(move || {
+            let mut held = Vec::new();
+            while !bh_stop_bg.load(Ordering::Acquire) {
+                match bh_listener.accept() {
+                    Ok((s, _)) => held.push(s),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut cfg_a = base_cfg(sock_a.clone(), token.clone(), None, slot_bytes);
+        cfg_a.peer_listen = Some("127.0.0.1:0".into());
+        cfg_a.peer_token_hex = Some(peer_secret.clone());
+        let mut node_a = ShardioKvServer::start(cfg_a).unwrap();
+        let peer_a_addr = node_a.peer_addr().unwrap().to_string();
+
+        // Node B lists the black-holed peer FIRST, then healthy Node A!
+        let mut cfg_b = base_cfg(sock_b.clone(), token.clone(), None, slot_bytes);
+        cfg_b.peers = vec![bh_addr, peer_a_addr];
+        cfg_b.peer_token_hex = Some(peer_secret);
+        cfg_b.peer_timeout_ms = 600;
+        cfg_b.peer_promote = false;
+        let mut node_b = ShardioKvServer::start(cfg_b).unwrap();
+
+        let layout = KvLayoutFingerprint {
+            engine_kind: "vllm".into(),
+            dtype: "bf16".into(),
+            layout_tag: "K_THEN_V_NHD".into(),
+            tp_size: 1,
+            kv_rank: 0,
+            head_dim: head_dim as u16,
+            n_kv_heads: 8,
+        };
+        let key = ChunkKey::derive(
+            &ChunkKeyInput {
+                model_digest: [0x33; 32],
+                layout_digest: layout.digest(),
+                channel_kind: ChannelKind::RecurrentState,
+                codec_id: CodecId::Passthrough,
+                calib_digest: [0u8; 32],
+                layer_group_id: 0,
+                prefix_token_hash: chain_prefix_hash(None, &[1, 2, 3, 4]),
+                cache_salt: b"tenant-bh",
+                chunk_token_offset: 0,
+            },
+            RetentionMode::Standard,
+        )
+        .unwrap();
+        let raw: Vec<u8> = (0..slot_bytes)
+            .map(|i| ((i * 5 + 9) & 0xff) as u8)
+            .collect();
+
+        // Save chunk on healthy Node A.
+        let stream_a = UnixStream::connect(&sock_a).unwrap();
+        let _ = rpc(
+            &stream_a,
+            &WireRequest::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                launch_token_hex: token.clone(),
+                engine_id: "node-a".into(),
+                layout: layout.clone(),
+                preferred_codec: CodecId::TurboQuant35,
+                calib_digest: [0u8; 32],
+            },
+            None,
+        );
+        let memfd_a = create_memfd(slot_bytes);
+        let mut map_a = MappedPool::from_fd(memfd_a.try_clone().unwrap(), slot_bytes).unwrap();
+        map_a.scatter_slots(&[0], slot_bytes, &raw).unwrap();
+        assert_eq!(
+            rpc(
+                &stream_a,
+                &WireRequest::RegisterPool {
+                    pool_id: 1,
+                    kind: PoolKind::Memfd,
+                    byte_len: slot_bytes as u64,
+                    ipc_handle: vec![],
+                    slot_bytes: Some(slot_bytes as u32),
+                },
+                Some(memfd_a.as_raw_fd()),
+            ),
+            WireResponse::Ok
+        );
+        assert_eq!(
+            rpc(
+                &stream_a,
+                &WireRequest::StartSave {
+                    op_id: 1,
+                    transfers: vec![TransferSpec {
+                        key,
+                        channel: ChannelKind::RecurrentState,
+                        pool_id: 1,
+                        slot_ids: vec![0],
+                        layer_group_id: 0,
+                        rope_offset: 0,
+                        cache_salt: b"tenant-bh".to_vec(),
+                        model_digest: [0x33; 32],
+                    }],
+                },
+                None,
+            ),
+            WireResponse::Ok
+        );
+        assert!(matches!(
+            rpc(
+                &stream_a,
+                &WireRequest::WaitSave {
+                    op_id: 1,
+                    timeout_ms: 5000,
+                },
+                None,
+            ),
+            WireResponse::SaveComplete { .. }
+        ));
+
+        // Node B issues StartLoad WITHOUT prior BatchExists (so blackhole has NOT entered cooldown yet).
+        // Split Exists budget (200ms) MUST leave >= 400ms for Get from healthy Node A to succeed!
+        let stream_b = UnixStream::connect(&sock_b).unwrap();
+        let _ = rpc(
+            &stream_b,
+            &WireRequest::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                launch_token_hex: token,
+                engine_id: "node-b".into(),
+                layout,
+                preferred_codec: CodecId::TurboQuant35,
+                calib_digest: [0u8; 32],
+            },
+            None,
+        );
+        let memfd_b = create_memfd(slot_bytes);
+        let map_b = MappedPool::from_fd(memfd_b.try_clone().unwrap(), slot_bytes).unwrap();
+        assert_eq!(
+            rpc(
+                &stream_b,
+                &WireRequest::RegisterPool {
+                    pool_id: 1,
+                    kind: PoolKind::Memfd,
+                    byte_len: slot_bytes as u64,
+                    ipc_handle: vec![],
+                    slot_bytes: Some(slot_bytes as u32),
+                },
+                Some(memfd_b.as_raw_fd()),
+            ),
+            WireResponse::Ok
+        );
+        assert_eq!(
+            rpc(
+                &stream_b,
+                &WireRequest::StartLoad {
+                    op_id: 1,
+                    request_id: "bh-resilient".into(),
+                    transfers: vec![TransferSpec {
+                        key,
+                        channel: ChannelKind::RecurrentState,
+                        pool_id: 1,
+                        slot_ids: vec![0],
+                        layer_group_id: 0,
+                        rope_offset: 0,
+                        cache_salt: b"tenant-bh".to_vec(),
+                        model_digest: [0x33; 32],
+                    }],
+                },
+                None,
+            ),
+            WireResponse::Ok
+        );
+        assert_eq!(map_b.gather_slots(&[0], slot_bytes).unwrap(), raw);
+
+        // Second probe MUST skip the cooled-down black-holed peer and finish fast (< 150ms)!
+        let t0 = Instant::now();
+        assert_eq!(
+            rpc(
+                &stream_b,
+                &WireRequest::BatchExists { keys: vec![key] },
+                None,
+            ),
+            WireResponse::ExistsResult {
+                present: vec![true],
+            }
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(150),
+            "cooldown should avoid stalling on black-holed peer (took {:?})",
+            t0.elapsed()
+        );
+
+        bh_stop.store(true, Ordering::Release);
+        let _ = bh_handle.join();
         node_b.stop();
         node_a.stop();
         let _ = fs::remove_dir_all(&tmp);

@@ -456,6 +456,159 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
                 tp_size=2,
             )
 
+    def test_vllm_pp_uneven_splits_and_env_override_match_vllm(self) -> None:
+        token = secrets.token_hex(32)
+        _, sock, _ = self._spawn_daemon("pp_splits", token_hex=token)
+
+        def _ranges(n_layers: int, pp_size: int) -> List[Tuple[int, int]]:
+            c = ShardioKVConnector(
+                socket_path=sock,
+                launch_token_hex=token,
+                model_id="m",
+                n_layers=n_layers,
+                n_kv_heads=4,
+                head_dim=128,
+                pp_size=pp_size,
+                pp_rank=0,
+            )
+            try:
+                return [c._pp_stage_range(r) for r in range(pp_size)]
+            finally:
+                c.close()
+
+        # Exact vLLM 0.36.0 `get_default_pp_partition` outputs (middle stages get extra layers, never last):
+        # 28 / 3 -> [9, 10, 9]
+        self.assertEqual(_ranges(28, 3), [(0, 9), (9, 19), (19, 28)])
+        # 61 / 4 -> [15, 15, 16, 15]
+        self.assertEqual(_ranges(61, 4), [(0, 15), (15, 30), (30, 46), (46, 61)])
+        # 62 / 4 -> [15, 16, 16, 15]
+        self.assertEqual(_ranges(62, 4), [(0, 15), (15, 31), (31, 47), (47, 62)])
+
+        # VLLM_PP_LAYER_PARTITION env override:
+        prev = os.environ.get("VLLM_PP_LAYER_PARTITION")
+        try:
+            os.environ["VLLM_PP_LAYER_PARTITION"] = "4,12,12"
+            self.assertEqual(_ranges(28, 3), [(0, 4), (4, 16), (16, 28)])
+        finally:
+            if prev is None:
+                os.environ.pop("VLLM_PP_LAYER_PARTITION", None)
+            else:
+                os.environ["VLLM_PP_LAYER_PARTITION"] = prev
+
+    def test_vllm_load_error_reports_failed_blocks_when_peer_dies_after_exists(self) -> None:
+        from shardiokv_vllm.connector import (
+            AttnGroupSpec,
+            ShardioKVConnectorMetadata,
+            VllmReqTransfer,
+        )
+
+        token = secrets.token_hex(32)
+        peer_tok = self.tmp / "load_err_peer.token"
+        peer_tok.write_text(secrets.token_hex(32) + "\n", encoding="utf-8")
+        os.chmod(peer_tok, 0o600)
+        port_a = _free_tcp_port()
+
+        proc_a, sock_a, _ = self._spawn_daemon(
+            "le_a",
+            token_hex=token,
+            extra_args=["--peer-listen", f"127.0.0.1:{port_a}", "--peer-token-file", str(peer_tok)],
+        )
+        _, sock_b, _ = self._spawn_daemon(
+            "le_b",
+            token_hex=token,
+            extra_args=[
+                "--peer",
+                f"127.0.0.1:{port_a}",
+                "--peer-token-file",
+                str(peer_tok),
+                "--peer-timeout-ms",
+                "300",
+            ],
+        )
+
+        writer = ShardioKVConnector(
+            socket_path=sock_a,
+            launch_token_hex=token,
+            model_id="Qwen/Qwen3-8B",
+            n_layers=1,
+            n_kv_heads=4,
+            head_dim=128,
+            chunk_tokens=16,
+            slot_bytes=16384,
+            preferred_codec="TurboQuant35",
+        )
+        reader = ShardioKVConnector(
+            socket_path=sock_b,
+            launch_token_hex=token,
+            model_id="Qwen/Qwen3-8B",
+            n_layers=1,
+            n_kv_heads=4,
+            head_dim=128,
+            chunk_tokens=16,
+            slot_bytes=16384,
+            preferred_codec="TurboQuant35",
+        )
+        try:
+            tokens = list(range(700, 716))
+            salt = b"load-err-tenant"
+            blob = bytes([(i * 11 + 3) & 0xFF for i in range(16384)])
+            writer.register_kv_caches()
+            writer.save_kv_layer(
+                layer_group_id=0,
+                tensor_bytes=blob,
+                token_ids=tokens,
+                cache_salt=salt,
+                slot_id=0,
+                channel="AttentionKv",
+            )
+            writer.wait_for_save()
+
+            # 1. BatchExists on Node B succeeds via remote Peer A.
+            matched, _ = reader.get_num_new_matched_tokens(tokens, 0, cache_salt=salt)
+            self.assertEqual(matched, 16)
+
+            # 2. Peer A dies BEFORE start_load_kv runs on Node B!
+            _stop_daemon(proc_a)
+
+            # 3. Exercise live-mode start_load_kv path: must record every failed destination block!
+            reader.register_kv_caches()
+            reader._standalone = False
+            grp = AttnGroupSpec(
+                group_id=0,
+                block_size=16,
+                layer_names=["model.layers.0.self_attn.attn"],
+                n_kv_heads=4,
+                head_dim=128,
+                slot_bytes=16384,
+                pool_id=reader._pool_id,
+                pool=reader._pool,
+                chunk_blocks=1,
+                use_compressed=True,
+            )
+            reader._attn_groups = [grp]
+            reader._registered_kv_caches = {"model.layers.0.self_attn.attn": object()}
+            reader._connector_metadata = ShardioKVConnectorMetadata(
+                requests=[
+                    VllmReqTransfer(
+                        req_id="req-peer-died",
+                        token_ids=tokens,
+                        group_block_ids=[[11, 12], [25]],
+                        cache_salt=salt,
+                        load_chunks=1,
+                        store_start_chunk=1,
+                        total_chunks=1,
+                    )
+                ]
+            )
+            reader.start_load_kv(forward_context=None)
+            failed = reader.get_block_ids_with_load_errors()
+            self.assertEqual(failed, {11, 12, 25})
+            # Second call returns empty set (cleared after reporting).
+            self.assertEqual(reader.get_block_ids_with_load_errors(), set())
+        finally:
+            writer.close()
+            reader.close()
+
     def test_vllm_tp2_multinode_peer_pool_locate_and_propagated_purge(self) -> None:
         token = secrets.token_hex(32)
         peer_tok_file = self.tmp / "cluster.token"
@@ -753,9 +906,9 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
         finally:
             conn1.close()
 
-        # Graceful SIGTERM flushes L1 -> durable L2 + manifest.v1.json.
+        # Graceful SIGTERM flushes L1 -> durable L2 + manifest.v2.bin.
         _stop_daemon(proc1)
-        self.assertTrue((l2_dir / "manifest.v1.json").is_file())
+        self.assertTrue((l2_dir / "manifest.v2.bin").is_file())
 
         # Restart a brand-new daemon pointing at the same durable L2 dir.
         _, sock2, tok2 = self._spawn_daemon(

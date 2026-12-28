@@ -27,8 +27,8 @@ Every stored chunk is keyed by a canonical 32-byte BLAKE3 digest committing to:
 Because `cache_salt` is bound into both the key hash and the daemon's quota/eviction index:
 - Two tenants sending identical prompts **never** share KV cache entries.
 - Setting `--per-salt-mib` enforces a synchronous hard memory cap per salt.
-- Revoking a user or API key calls `PurgeScope::Salt(salt)` (`shardiokv purge --salt <salt>`) to synchronously delete every local L1 and L2 entry belonging to that salt and advance the daemon's purge generation fence (blocking in-flight remote promotions from repopulating revoked scopes); add `--propagate` in multi-node peer pools to fan out the purge to peers and report any unreachable `failed_peers` with a non-zero exit code.
-- Durable L2 (`--l2-durable`) enforces a real non-symlink `0700` directory, `O_NOFOLLOW` reads, `O_CREAT|O_EXCL|O_NOFOLLOW` `0600` temp writes with `sync_data` + parent-directory `fsync`, bounded manifest reads (failing closed on corrupt manifests instead of wiping `.skv` files), BLAKE3 verification on every L2 read, and unconditional rejection under `--retention zero`.
+- Revoking a user or API key calls `PurgeScope::Salt(salt)` (`shardiokv purge --salt <salt>`) to synchronously delete every local L1 and L2 entry belonging to that salt (surfacing any disk unlink or durable-manifest write errors instead of silently ignoring them) and advance the daemon's purge generation fence; add `--propagate` in a full-mesh multi-node peer pool to fan out the purge with cluster-wide promotion-suppression fences and report any unreachable `failed_peers` with a non-zero exit code.
+- Durable L2 (`--l2-durable`) enforces a real non-symlink `0700` directory, `O_NOFOLLOW` reads, `O_CREAT|O_EXCL|O_NOFOLLOW` `0600` temp writes with `sync_data` + parent-directory `fsync`, BLAKE3-checksummed binary snapshot (`manifest.v2.bin`) + append-only WAL (`manifest.v2.wal`) failing closed on corrupt snapshots instead of wiping `.skv` files, BLAKE3 verification on every L2 read, and unconditional rejection under `--retention zero`.
 - Unloading a model calls `PurgeScope::Model(model_digest)`.
 
 ---

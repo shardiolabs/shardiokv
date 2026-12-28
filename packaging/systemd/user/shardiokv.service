@@ -21,7 +21,7 @@ ExecStart=%h/.local/bin/shardiokv serve --socket %t/shardiokv/shardiokv.sock --t
 
 KillMode=mixed
 KillSignal=SIGTERM
-TimeoutStopSec=30s
+TimeoutStopSec=60s
 TimeoutStartSec=30s
 
 Restart=on-failure
