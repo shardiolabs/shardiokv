@@ -227,6 +227,9 @@ pub enum WireResponse {
     Purged {
         chunks_removed: u64,
         bytes_freed: u64,
+        /// Peers that failed to confirm a propagated purge (empty when local-only or all peers succeeded).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        failed_peers: Vec<String>,
     },
     SparseAppendAck {
         blocks_indexed: u32,

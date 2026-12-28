@@ -4,16 +4,18 @@
 //! persistence (`--l2-durable`), and `retention: zero` enforcement.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use shardiokv_core::{
-    ChannelKind, ChunkKey, CodecId, EncodedChunk, PurgeScope, RetentionMode, ShardioKvMetrics,
+    ChannelKind, ChunkKey, CodecId, Digest32, EncodedChunk, PurgeScope, RetentionMode,
+    ShardioKvMetrics,
 };
 use thiserror::Error;
 
@@ -21,8 +23,10 @@ use thiserror::Error;
 /// matching `StartLoad` arrives from the GPU worker.
 const EXISTS_PIN_LEASE: Duration = Duration::from_secs(5);
 const MANIFEST_FILENAME: &str = "manifest.v1.json";
-const MANIFEST_TMP_FILENAME: &str = "manifest.v1.json.tmp";
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
+/// Hard upper bound on durable L2 manifest file size (32 MiB).
+const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Configuration for [`KvArena`].
 #[derive(Debug, Clone)]
@@ -46,6 +50,8 @@ pub enum ArenaError {
     ZeroRetentionForbidden,
     #[error("--l2-durable requires --l2-dir to be configured")]
     DurableRequiresL2Dir,
+    #[error("corrupt or unsupported durable L2 manifest: {0}")]
+    CorruptManifest(String),
     #[error("chunk size {chunk_bytes} exceeds salt quota {quota_bytes}")]
     QuotaExceeded { chunk_bytes: u64, quota_bytes: u64 },
     #[error("chunk size {chunk_bytes} exceeds total L1 capacity {capacity_bytes}")]
@@ -54,7 +60,34 @@ pub enum ArenaError {
         capacity_bytes: u64,
     },
     #[error("L2 I/O error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
+}
+
+/// Verified chunk metadata returned alongside compressed bytes for local & peer reads.
+#[derive(Debug, Clone, Copy)]
+pub struct ChunkMeta {
+    pub salt_hash: Digest32,
+    pub model_digest: Digest32,
+}
+
+/// Lock-free L2 read descriptor returned by [`KvArena::plan_read`] so callers can read disk
+/// files without holding the global daemon mutex.
+#[derive(Debug, Clone)]
+pub enum ReadPlan {
+    L1 {
+        chunk: EncodedChunk,
+        meta: ChunkMeta,
+    },
+    L2 {
+        key: ChunkKey,
+        path: PathBuf,
+        codec: CodecId,
+        channel: ChannelKind,
+        raw_bytes: usize,
+        compressed_bytes: u64,
+        payload_blake3: Digest32,
+        meta: ChunkMeta,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -125,25 +158,23 @@ impl KvArena {
         let l2_durable = cfg.l2_durable;
 
         if let Some(dir) = &l2_dir_clone {
-            fs::create_dir_all(dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-            }
+            ensure_secure_l2_dir(dir)?;
             // Always sweep partial temp files left by an interrupted write.
-            if let Ok(rd) = fs::read_dir(dir) {
-                for entry in rd.flatten() {
-                    let path = entry.path();
-                    if path.is_file()
-                        && let Some(name) = path.file_name().and_then(|n| n.to_str())
-                        && (name.ends_with(".skv.tmp")
-                            || name == MANIFEST_TMP_FILENAME
-                            || (!l2_durable
-                                && (name.ends_with(".skv") || name == MANIFEST_FILENAME)))
-                    {
-                        let _ = fs::remove_file(&path);
-                    }
+            // Without `--l2-durable`, also sweep prior `.skv` and manifest files.
+            for entry in fs::read_dir(dir)?.flatten() {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.file_type().is_file() {
+                    continue;
+                }
+                if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && (name.ends_with(".skv.tmp")
+                        || name.starts_with("manifest.v1.json.tmp")
+                        || (!l2_durable && (name.ends_with(".skv") || name == MANIFEST_FILENAME)))
+                {
+                    let _ = fs::remove_file(&path);
                 }
             }
         }
@@ -169,36 +200,47 @@ impl KvArena {
         };
 
         if l2_durable && let Some(dir) = &l2_dir_clone {
-            arena.recover_durable_l2(dir);
+            arena.recover_durable_l2(dir)?;
         }
 
         Ok(arena)
     }
 
-    fn recover_durable_l2(&mut self, dir: &Path) {
+    fn recover_durable_l2(&mut self, dir: &Path) -> Result<(), ArenaError> {
         let manifest_path = dir.join(MANIFEST_FILENAME);
-        let parsed_manifest: Option<L2Manifest> = match fs::read_to_string(&manifest_path) {
-            Ok(raw) => match serde_json::from_str::<L2Manifest>(&raw) {
-                Ok(m) if m.schema_version == MANIFEST_SCHEMA_VERSION => Some(m),
-                Ok(m) => {
-                    eprintln!(
-                        "shardiokv: ignoring L2 manifest with unsupported schema_version={} in {}",
-                        m.schema_version,
-                        dir.display()
-                    );
-                    let _ = fs::remove_file(&manifest_path);
-                    None
+        let parsed_manifest: Option<L2Manifest> = match open_nofollow_read(&manifest_path) {
+            Ok(file) => {
+                let meta = file.metadata()?;
+                if !meta.file_type().is_file() {
+                    return Err(ArenaError::CorruptManifest(
+                        "manifest.v1.json is not a regular file".into(),
+                    ));
                 }
-                Err(e) => {
-                    eprintln!(
-                        "shardiokv: ignoring corrupt L2 manifest in {}: {e}",
-                        dir.display()
-                    );
-                    let _ = fs::remove_file(&manifest_path);
-                    None
+                if meta.len() > MAX_MANIFEST_BYTES {
+                    return Err(ArenaError::CorruptManifest(format!(
+                        "manifest.v1.json size {} exceeds limit {MAX_MANIFEST_BYTES}",
+                        meta.len()
+                    )));
                 }
-            },
-            Err(_) => None,
+                let mut raw = Vec::with_capacity(meta.len() as usize);
+                file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut raw)?;
+                if raw.len() as u64 > MAX_MANIFEST_BYTES {
+                    return Err(ArenaError::CorruptManifest(
+                        "manifest.v1.json grew past size limit during read".into(),
+                    ));
+                }
+                let m: L2Manifest = serde_json::from_slice(&raw)
+                    .map_err(|e| ArenaError::CorruptManifest(e.to_string()))?;
+                if m.schema_version != MANIFEST_SCHEMA_VERSION {
+                    return Err(ArenaError::CorruptManifest(format!(
+                        "unsupported schema_version={} (expected {MANIFEST_SCHEMA_VERSION})",
+                        m.schema_version
+                    )));
+                }
+                Some(m)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(ArenaError::Io(e)),
         };
 
         let mut kept_keys: HashSet<ChunkKey> = HashSet::new();
@@ -302,28 +344,33 @@ impl KvArena {
             }
         }
 
-        // Sweep any orphaned `.skv` files not referenced by the recovered manifest.
-        if let Ok(rd) = fs::read_dir(dir) {
-            for entry in rd.flatten() {
-                let path = entry.path();
-                if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                    && let Some(hex_stem) = name.strip_suffix(".skv")
-                {
-                    let keep = parse_hex32(hex_stem)
-                        .map(|b| kept_keys.contains(&ChunkKey(b)))
-                        .unwrap_or(false);
-                    if !keep {
-                        let _ = fs::remove_file(&path);
-                        dirty = true;
-                    }
+        // Sweep any orphaned regular `.skv` files not referenced by the recovered manifest.
+        for entry in fs::read_dir(dir)?.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && let Some(hex_stem) = name.strip_suffix(".skv")
+            {
+                let keep = parse_hex32(hex_stem)
+                    .map(|b| kept_keys.contains(&ChunkKey(b)))
+                    .unwrap_or(false);
+                if !keep {
+                    let _ = fs::remove_file(&path);
+                    dirty = true;
                 }
             }
         }
 
         self.l2_durable_recovered_chunks = self.entries.len() as u64;
         if dirty && (!self.entries.is_empty() || manifest_path.exists()) {
-            let _ = self.persist_manifest();
+            self.persist_manifest()?;
         }
+        Ok(())
     }
 
     fn persist_manifest(&self) -> Result<(), ArenaError> {
@@ -354,19 +401,17 @@ impl KvArena {
             schema_version: MANIFEST_SCHEMA_VERSION,
             entries,
         };
-        let body = serde_json::to_vec(&manifest).map_err(std::io::Error::other)?;
-        let tmp_path = dir.join(MANIFEST_TMP_FILENAME);
+        let body = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!("manifest.v1.json.tmp.{}.{seq}", std::process::id()));
         let final_path = dir.join(MANIFEST_FILENAME);
-        let res = (|| -> std::io::Result<()> {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp_path)?;
+        let res = (|| -> io::Result<()> {
+            let mut f = open_exclusive_tmp(&tmp_path)?;
             f.write_all(&body)?;
-            let _ = f.sync_data();
+            f.sync_data()?;
+            drop(f);
             fs::rename(&tmp_path, &final_path)?;
+            sync_dir(dir)?;
             Ok(())
         })();
         if let Err(e) = res {
@@ -378,9 +423,9 @@ impl KvArena {
 
     /// Flushes all L1-resident entries to durable L2 storage and writes the manifest atomically.
     /// Called on graceful daemon shutdown when `--l2-durable` is enabled.
-    pub fn flush_l1_to_l2(&mut self) -> usize {
+    pub fn flush_l1_to_l2(&mut self) -> Result<usize, ArenaError> {
         if !self.cfg.l2_durable || self.cfg.l2_dir.is_none() {
-            return 0;
+            return Ok(0);
         }
         let l1_keys: Vec<ChunkKey> = self.l1_lru.drain(..).collect();
         let mut flushed = 0usize;
@@ -391,8 +436,8 @@ impl KvArena {
                 self.remove_entry_inner(&key, false);
             }
         }
-        let _ = self.persist_manifest();
-        flushed
+        self.persist_manifest()?;
+        Ok(flushed)
     }
 
     pub fn record_encode_us(&mut self, us: u64) {
@@ -526,103 +571,142 @@ impl KvArena {
         );
         self.l1_lru.push_back(key);
         if l2_modified {
-            let _ = self.persist_manifest();
+            self.persist_manifest()?;
         }
         Ok(())
     }
 
-    /// Reads an encoded chunk from L1 DRAM or L2 NVMe (single `open` + `POSIX_FADV_DONTNEED`),
-    /// promoting L1 hits to the MRU position in `l1_lru` and verifying BLAKE3 integrity on L2 reads.
-    pub fn get(&mut self, key: &ChunkKey) -> Result<Option<EncodedChunk>, ArenaError> {
-        Ok(self.get_with_meta(key)?.map(|(chunk, _)| chunk))
-    }
-
-    /// Reads an encoded chunk together with its `model_digest` (used by local `StartLoad` and
-    /// multi-node `PeerOp::Get`).
-    pub fn get_with_meta(
-        &mut self,
-        key: &ChunkKey,
-    ) -> Result<Option<(EncodedChunk, [u8; 32])>, ArenaError> {
-        let Some((
+    /// Prepares a lock-free read plan for `key` (returns cloned L1 bytes or an L2 path +
+    /// BLAKE3 digest so disk I/O can run outside the daemon mutex).
+    pub fn plan_read(&mut self, key: &ChunkKey) -> Option<ReadPlan> {
+        let (
             codec,
             channel,
             raw_bytes,
             compressed_bytes,
             payload_blake3,
+            salt_hash,
             model_digest,
             in_l1,
             l1_buf,
             l2_path,
-        )) = self.entries.get(key).map(|e| {
+        ) = self.entries.get(key).map(|e| {
             (
                 e.codec,
                 e.channel,
                 e.raw_bytes,
                 e.compressed_bytes,
                 e.payload_blake3,
+                e.salt_hash,
                 e.model_digest,
                 e.l1_payload.is_some(),
                 e.l1_payload.clone(),
                 e.l2_path.clone(),
             )
-        })
-        else {
-            self.lookup_misses += 1;
-            return Ok(None);
-        };
+        })?;
 
         if in_l1 {
             self.touch_l1(key);
         }
         self.pinned_until.remove(key);
-
-        let payload = if let Some(buf) = l1_buf {
-            buf
-        } else if let Some(path) = l2_path {
-            let read_res = (|| -> std::io::Result<Vec<u8>> {
-                let mut file = OpenOptions::new().read(true).open(&path)?;
-                let mut buf = Vec::with_capacity(compressed_bytes as usize);
-                file.read_to_end(&mut buf)?;
-                fadvise_dontneed(file.as_raw_fd());
-                Ok(buf)
-            })();
-            match read_res {
-                Ok(buf) => {
-                    let digest_ok = buf.len() as u64 == compressed_bytes
-                        && *blake3::hash(&buf).as_bytes() == payload_blake3;
-                    if !digest_ok {
-                        eprintln!(
-                            "shardiokv: corrupt L2 chunk {} detected on read; evicting",
-                            key.to_hex()
-                        );
-                        self.remove_entry_inner(key, true);
-                        self.lookup_misses += 1;
-                        return Ok(None);
-                    }
-                    buf
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    self.remove_entry_inner(key, true);
-                    self.lookup_misses += 1;
-                    return Ok(None);
-                }
-                Err(e) => return Err(ArenaError::Io(e)),
-            }
-        } else {
-            self.lookup_misses += 1;
-            return Ok(None);
+        let meta = ChunkMeta {
+            salt_hash,
+            model_digest,
         };
-
-        self.lookup_hits += 1;
-        Ok(Some((
-            EncodedChunk {
+        if let Some(payload) = l1_buf {
+            self.lookup_hits += 1;
+            Some(ReadPlan::L1 {
+                chunk: EncodedChunk {
+                    codec,
+                    channel,
+                    raw_bytes,
+                    payload,
+                },
+                meta,
+            })
+        } else {
+            l2_path.map(|path| ReadPlan::L2 {
+                key: *key,
+                path,
                 codec,
                 channel,
                 raw_bytes,
-                payload,
+                compressed_bytes,
+                payload_blake3,
+                meta,
+            })
+        }
+    }
+
+    /// Records the outcome of a lock-free L2 read executed from [`ReadPlan::L2`].
+    pub fn complete_l2_read(&mut self, key: &ChunkKey, ok: bool, evict_corrupt: bool) {
+        if ok {
+            self.lookup_hits += 1;
+        } else {
+            self.lookup_misses += 1;
+            if evict_corrupt {
+                self.remove_entry_inner(key, true);
+            }
+        }
+    }
+
+    /// Records a lookup miss (used when `plan_read` returns `None`).
+    pub fn record_miss(&mut self) {
+        self.lookup_misses += 1;
+    }
+
+    /// Reads an encoded chunk from L1 DRAM or L2 NVMe (single `O_NOFOLLOW` open +
+    /// `POSIX_FADV_DONTNEED`), verifying BLAKE3 integrity on L2 reads.
+    pub fn get(&mut self, key: &ChunkKey) -> Result<Option<EncodedChunk>, ArenaError> {
+        Ok(self.get_with_meta(key)?.map(|(chunk, _)| chunk))
+    }
+
+    /// Reads an encoded chunk together with its verified [`ChunkMeta`].
+    pub fn get_with_meta(
+        &mut self,
+        key: &ChunkKey,
+    ) -> Result<Option<(EncodedChunk, ChunkMeta)>, ArenaError> {
+        let Some(plan) = self.plan_read(key) else {
+            self.lookup_misses += 1;
+            return Ok(None);
+        };
+        match plan {
+            ReadPlan::L1 { chunk, meta } => Ok(Some((chunk, meta))),
+            ReadPlan::L2 {
+                key,
+                path,
+                codec,
+                channel,
+                raw_bytes,
+                compressed_bytes,
+                payload_blake3,
+                meta,
+            } => match execute_l2_read(
+                &path,
+                codec,
+                channel,
+                raw_bytes,
+                compressed_bytes,
+                payload_blake3,
+            ) {
+                Ok(Some(chunk)) => {
+                    self.complete_l2_read(&key, true, false);
+                    Ok(Some((chunk, meta)))
+                }
+                Ok(None) => {
+                    eprintln!(
+                        "shardiokv: corrupt or missing L2 chunk {} detected on read; evicting",
+                        key.to_hex()
+                    );
+                    self.complete_l2_read(&key, false, true);
+                    Ok(None)
+                }
+                Err(e) => {
+                    self.complete_l2_read(&key, false, false);
+                    Err(ArenaError::Io(e))
+                }
             },
-            model_digest,
-        )))
+        }
     }
 
     /// Synchronously purges all chunks matching `scope` from L1 and L2.
@@ -654,8 +738,8 @@ impl KvArena {
                 }
             }
         }
-        if l2_modified {
-            let _ = self.persist_manifest();
+        if l2_modified && let Err(e) = self.persist_manifest() {
+            eprintln!("shardiokv: failed to persist durable L2 manifest after purge: {e}");
         }
         (targets.len() as u64, freed)
     }
@@ -752,8 +836,8 @@ impl KvArena {
         // Enforce optional L2 disk cap before writing the new file.
         if let Some(l2_cap) = self.cfg.l2_max_bytes {
             if comp_bytes > l2_cap {
-                return Err(ArenaError::Io(std::io::Error::new(
-                    std::io::ErrorKind::StorageFull,
+                return Err(ArenaError::Io(io::Error::new(
+                    io::ErrorKind::StorageFull,
                     "chunk exceeds l2_max_bytes",
                 )));
             }
@@ -766,22 +850,22 @@ impl KvArena {
             }
         }
 
-        // Write atomically to a 0600 temp file and `rename` into place so partial writes
-        // (e.g. ENOSPC or SIGKILL) never leave corrupt `.skv` files or ghost entries.
+        // Write exclusively to a unique 0600 temp file (`O_EXCL | O_NOFOLLOW`), sync data,
+        // atomically rename into place, and sync the parent directory.
         let hex = key.to_hex();
-        let tmp_path = dir.join(format!("{hex}.skv.tmp"));
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!("{hex}.{}.{seq}.skv.tmp", std::process::id()));
         let final_path = dir.join(format!("{hex}.skv"));
-        let write_res = (|| -> std::io::Result<()> {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp_path)?;
+        let write_res = (|| -> io::Result<()> {
+            let mut file = open_exclusive_tmp(&tmp_path)?;
             file.write_all(&payload)?;
-            let _ = file.sync_data();
+            file.sync_data()?;
             fadvise_dontneed(file.as_raw_fd());
+            drop(file);
             fs::rename(&tmp_path, &final_path)?;
+            if self.cfg.l2_durable {
+                sync_dir(&dir)?;
+            }
             Ok(())
         })();
         if let Err(e) = write_res {
@@ -797,7 +881,7 @@ impl KvArena {
         self.l2_used_bytes += comp_bytes;
         self.l2_lru.push_back(*key);
         if persist {
-            let _ = self.persist_manifest();
+            self.persist_manifest()?;
         }
         Ok(())
     }
@@ -825,11 +909,95 @@ impl KvArena {
                 self.salt_used_bytes.remove(&entry.salt_hash);
             }
         }
-        if persist && had_l2 {
-            let _ = self.persist_manifest();
+        if persist
+            && had_l2
+            && let Err(e) = self.persist_manifest()
+        {
+            eprintln!("shardiokv: failed to persist durable L2 manifest after removal: {e}");
         }
         Some(entry)
     }
+}
+
+/// Executes a lock-free L2 read with `O_NOFOLLOW`, bounded length check, and BLAKE3 verification.
+/// Returns `Ok(None)` when the file is missing, is a symlink, or fails size/BLAKE3 verification.
+pub fn execute_l2_read(
+    path: &Path,
+    codec: CodecId,
+    channel: ChannelKind,
+    raw_bytes: usize,
+    compressed_bytes: u64,
+    payload_blake3: Digest32,
+) -> io::Result<Option<EncodedChunk>> {
+    let file = match open_nofollow_read(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || meta.len() != compressed_bytes {
+        return Ok(None);
+    }
+    let fd = file.as_raw_fd();
+    let mut buf = Vec::with_capacity(compressed_bytes as usize);
+    file.take(compressed_bytes + 1).read_to_end(&mut buf)?;
+    fadvise_dontneed(fd);
+    if buf.len() as u64 != compressed_bytes || *blake3::hash(&buf).as_bytes() != payload_blake3 {
+        return Ok(None);
+    }
+    Ok(Some(EncodedChunk {
+        codec,
+        channel,
+        raw_bytes,
+        payload: buf,
+    }))
+}
+
+fn ensure_secure_l2_dir(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "l2_dir {} must be a real directory, not a symlink",
+                        dir.display()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+        }
+        Err(e) => return Err(e),
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn open_nofollow_read(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+fn open_exclusive_tmp(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(dir)?;
+    f.sync_all()
 }
 
 fn bytes32_to_hex(bytes: &[u8; 32]) -> String {
@@ -925,6 +1093,50 @@ mod tests {
     }
 
     #[test]
+    fn durable_l2_fails_closed_on_corrupt_manifest_and_rejects_symlinks() {
+        let dir = temp_l2_dir("corrupt_symlink");
+        fs::create_dir_all(&dir).unwrap();
+        let skv = dir.join(format!("{}.skv", ChunkKey([0x44; 32]).to_hex()));
+        fs::write(&skv, b"precious-data").unwrap();
+        fs::write(dir.join(MANIFEST_FILENAME), b"{not valid json").unwrap();
+
+        // Corrupt manifest MUST return an explicit error and NOT silently delete `.skv` files!
+        let err = KvArena::new(ArenaConfig {
+            l1_capacity_bytes: 4096,
+            per_salt_quota_bytes: None,
+            l2_dir: Some(dir.clone()),
+            l2_max_bytes: None,
+            l2_durable: true,
+            retention: RetentionMode::Standard,
+        })
+        .err()
+        .expect("corrupt manifest must fail closed");
+        assert!(matches!(err, ArenaError::CorruptManifest(_)));
+        assert!(
+            skv.exists(),
+            "existing .skv data must not be wiped on corrupt manifest"
+        );
+
+        // Symlink as l2_dir must be rejected.
+        let link = temp_l2_dir("symlink_l2_dir");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let err_link = KvArena::new(ArenaConfig {
+            l1_capacity_bytes: 4096,
+            per_salt_quota_bytes: None,
+            l2_dir: Some(link.clone()),
+            l2_max_bytes: None,
+            l2_durable: true,
+            retention: RetentionMode::Standard,
+        })
+        .err()
+        .expect("symlink l2_dir must fail");
+        assert!(matches!(err_link, ArenaError::Io(_)));
+
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn durable_l2_survives_restart_with_integrity_and_orphan_sweep() {
         let dir = temp_l2_dir("durable_restart");
         let k1 = ChunkKey([1u8; 32]);
@@ -953,7 +1165,7 @@ mod tests {
                 .insert(k3, b"tenant-b", md, make_chunk(0x33, 1024))
                 .unwrap();
             // Graceful shutdown flushes remaining L1 chunks (k2, k3) to L2 as well.
-            let flushed = arena.flush_l1_to_l2();
+            let flushed = arena.flush_l1_to_l2().unwrap();
             assert_eq!(flushed, 2);
         }
 

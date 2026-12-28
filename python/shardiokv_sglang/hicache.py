@@ -82,50 +82,46 @@ class ShardioHiCacheStorage(HiCacheStorage):
         self.default_salt = raw_salt.encode("utf-8") if isinstance(raw_salt, str) else bytes(raw_salt)
         self.mem_pool_host: Optional[Any] = None
 
-        resolved_tp_size = max(
-            1,
-            int(
-                tp_size
-                if tp_size is not None
-                else extra.get(
-                    "tp_size",
-                    getattr(storage_config, "tp_size", 1) if storage_config else 1,
-                )
-            ),
+        resolved_tp_size = int(
+            tp_size
+            if tp_size is not None
+            else extra.get(
+                "tp_size",
+                getattr(storage_config, "tp_size", 1) if storage_config else 1,
+            )
         )
-        resolved_tp_rank = max(
-            0,
-            int(
-                tp_rank
-                if tp_rank is not None
-                else extra.get(
-                    "tp_rank",
-                    getattr(storage_config, "tp_rank", 0) if storage_config else 0,
-                )
-            ),
+        resolved_tp_rank = int(
+            tp_rank
+            if tp_rank is not None
+            else extra.get(
+                "tp_rank",
+                getattr(storage_config, "tp_rank", 0) if storage_config else 0,
+            )
         )
-        resolved_pp_size = max(
-            1,
-            int(
-                pp_size
-                if pp_size is not None
-                else extra.get(
-                    "pp_size",
-                    getattr(storage_config, "pp_size", 1) if storage_config else 1,
-                )
-            ),
+        resolved_pp_size = int(
+            pp_size
+            if pp_size is not None
+            else extra.get(
+                "pp_size",
+                getattr(storage_config, "pp_size", 1) if storage_config else 1,
+            )
         )
-        resolved_pp_rank = max(
-            0,
-            int(
-                pp_rank
-                if pp_rank is not None
-                else extra.get(
-                    "pp_rank",
-                    getattr(storage_config, "pp_rank", 0) if storage_config else 0,
-                )
-            ),
+        resolved_pp_rank = int(
+            pp_rank
+            if pp_rank is not None
+            else extra.get(
+                "pp_rank",
+                getattr(storage_config, "pp_rank", 0) if storage_config else 0,
+            )
         )
+        if resolved_tp_size < 1 or not (0 <= resolved_tp_rank < resolved_tp_size):
+            raise ValueError(
+                f"invalid SGLang TP rank {resolved_tp_rank} for tp_size={resolved_tp_size}"
+            )
+        if resolved_pp_size < 1 or not (0 <= resolved_pp_rank < resolved_pp_size):
+            raise ValueError(
+                f"invalid SGLang PP rank {resolved_pp_rank} for pp_size={resolved_pp_size}"
+            )
         self.tp_size = resolved_tp_size
         self.kv_rank = resolved_tp_rank
         self.pp_size = resolved_pp_size
@@ -318,6 +314,11 @@ class ShardioHiCacheStorage(HiCacheStorage):
             return False
 
     def batch_exists(self, keys: Sequence[str], extra_info: Optional[Any] = None) -> int:
+        """Rank-local contiguous prefix check matching SGLang's per-rank HiCacheStorage API.
+
+        For explicit multi-rank intersection across all (tp_rank, pp_rank) shards, call
+        `batch_exists_all_ranks()`.
+        """
         _ = extra_info
         if not keys:
             return 0

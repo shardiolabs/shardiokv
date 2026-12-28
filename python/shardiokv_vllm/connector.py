@@ -200,6 +200,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         pp_size: Optional[int] = None,
         pp_rank: Optional[int] = None,
         probe_all_ranks: Optional[bool] = None,
+        pp_stage_probe_layers: Optional[Sequence[int]] = None,
     ):
         self._standalone = vllm_config is None
         self._attn_groups: List[AttnGroupSpec] = []
@@ -257,6 +258,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 self._use_cuda_ipc = bool(extra["use_cuda_ipc"])
 
             # Resolve real multi-GPU tensor & pipeline parallel world size and rank.
+            pc = getattr(vllm_config, "parallel_config", None)
+            cfg_tp_size = int(getattr(pc, "tensor_parallel_size", 1)) if pc is not None else 1
+            cfg_pp_size = int(getattr(pc, "pipeline_parallel_size", 1)) if pc is not None else 1
             try:
                 from vllm.distributed import (
                     get_tensor_model_parallel_rank,
@@ -265,22 +269,32 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
                 resolved_tp_size = int(get_tensor_model_parallel_world_size())
                 resolved_kv_rank = int(get_tensor_model_parallel_rank())
-            except Exception:
-                pc = getattr(vllm_config, "parallel_config", None)
-                resolved_tp_size = int(getattr(pc, "tensor_parallel_size", 1)) if pc is not None else 1
-                resolved_kv_rank = 0
+            except Exception as exc:
+                if role == KVConnectorRole.SCHEDULER or (cfg_tp_size <= 1 and cfg_pp_size <= 1):
+                    resolved_tp_size = cfg_tp_size
+                    resolved_kv_rank = 0
+                else:
+                    raise RuntimeError(
+                        f"ShardioKVConnector worker failed to resolve TP rank under tp_size={cfg_tp_size}; "
+                        "refusing to alias rank 0"
+                    ) from exc
             try:
-                from vllm.distributed import (
-                    get_pp_group,
-                )
+                from vllm.distributed import get_pp_group
 
                 pp_grp = get_pp_group()
                 resolved_pp_size = int(getattr(pp_grp, "world_size", 1))
                 resolved_pp_rank = int(getattr(pp_grp, "rank_in_group", 0))
-            except Exception:
-                pc = getattr(vllm_config, "parallel_config", None)
-                resolved_pp_size = int(getattr(pc, "pipeline_parallel_size", 1)) if pc is not None else 1
-                resolved_pp_rank = 0
+            except Exception as exc:
+                if role == KVConnectorRole.SCHEDULER or cfg_pp_size <= 1:
+                    resolved_pp_size = cfg_pp_size
+                    resolved_pp_rank = 0
+                else:
+                    raise RuntimeError(
+                        f"ShardioKVConnector worker failed to resolve PP rank under pp_size={cfg_pp_size}; "
+                        "refusing to alias stage 0"
+                    ) from exc
+            if pp_stage_probe_layers is None and "pp_stage_probe_layers" in extra:
+                pp_stage_probe_layers = [int(x) for x in extra["pp_stage_probe_layers"]]
 
             self._block_size = int(vllm_config.cache_config.block_size)
             self._attn_block_size = self._block_size
@@ -471,16 +485,27 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self.dtype = str(dtype)
         self.slot_bytes = int(slot_bytes)
         self.preferred_codec = str(preferred_codec)
-        self.tp_size = max(1, resolved_tp_size)
-        self.kv_rank = max(0, resolved_kv_rank)
-        self.pp_size = max(1, resolved_pp_size)
-        self.pp_rank = max(0, resolved_pp_rank)
+        self.tp_size = resolved_tp_size
+        self.kv_rank = resolved_kv_rank
+        self.pp_size = resolved_pp_size
+        self.pp_rank = resolved_pp_rank
+        if self.tp_size < 1 or not (0 <= self.kv_rank < self.tp_size):
+            raise ValueError(f"invalid TP rank {self.kv_rank} for tp_size={self.tp_size}")
+        if self.pp_size < 1 or not (0 <= self.pp_rank < self.pp_size):
+            raise ValueError(f"invalid PP rank {self.pp_rank} for pp_size={self.pp_size}")
+        self._pp_stage_probe_layers: Optional[List[int]] = (
+            [int(x) for x in pp_stage_probe_layers] if pp_stage_probe_layers is not None else None
+        )
+        if self._pp_stage_probe_layers is not None and len(self._pp_stage_probe_layers) != self.pp_size:
+            raise ValueError(
+                f"pp_stage_probe_layers length {len(self._pp_stage_probe_layers)} != pp_size={self.pp_size}"
+            )
 
         self.layout = self._build_layout(self.kv_rank, self.pp_rank)
         self.layout_digest = self._layout_digest_for_rank(self.kv_rank, self.pp_rank)
 
         # On TP >= 2 or PP >= 2, the Scheduler must intersect chunk availability across EVERY
-        # worker rank so a partial-rank eviction or missing peer never triggers a worker cache_miss.
+        # (pp_rank, tp_rank) pair so a partial-rank eviction or missing peer never triggers a worker cache_miss.
         if probe_all_ranks is not None:
             self._probe_all_ranks = bool(probe_all_ranks)
         else:
@@ -488,13 +513,13 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 role == KVConnectorRole.SCHEDULER or (not self._standalone and role is None)
             )
         if self._probe_all_ranks:
-            self._probe_layout_digests: List[bytes] = [
-                self._layout_digest_for_rank(r, p)
+            self._probe_rank_specs: List[Tuple[int, int, bytes]] = [
+                (p, r, self._layout_digest_for_rank(r, p))
                 for p in range(self.pp_size)
                 for r in range(self.tp_size)
             ]
         else:
-            self._probe_layout_digests = [self.layout_digest]
+            self._probe_rank_specs = [(self.pp_rank, self.kv_rank, self.layout_digest)]
 
         engine_tag = f"vllm:{model_id}:tp{self.kv_rank}of{self.tp_size}"
         if self.pp_size > 1:
@@ -842,50 +867,69 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return keys
 
-    def _batch_exists_all_ranks(
+    def _pp_stage_range(self, pp_rank: int) -> Tuple[int, int]:
+        """Standard balanced pipeline stage layer slice [start, end) matching vLLM's get_pp_indices."""
+        base, rem = divmod(self.n_layers, self.pp_size)
+        start = pp_rank * base + min(pp_rank, rem)
+        end = start + base + (1 if pp_rank < rem else 0)
+        return start, end
+
+    def _stage_layer_ids_for_group(
+        self,
+        layer_ids: Sequence[int],
+        *,
+        is_primary: bool = False,
+    ) -> Dict[int, List[int]]:
+        """Partition layer_ids by PP stage ownership so stage `p` only probes layers owned by stage `p`."""
+        if self.pp_size <= 1:
+            return {0: list(layer_ids)}
+        out: Dict[int, List[int]] = {}
+        for p in range(self.pp_size):
+            start, end = self._pp_stage_range(p)
+            owned = [lid for lid in layer_ids if start <= (lid % 10000) < end]
+            if not owned and is_primary:
+                if self._pp_stage_probe_layers is not None:
+                    owned = [self._pp_stage_probe_layers[p]]
+                elif start < end:
+                    owned = [start]
+            out[p] = owned
+        return out
+
+    def _batch_exists_layers_all_ranks(
         self,
         token_ids: Sequence[int],
         cache_salt: bytes,
-        layer_group_id: int,
+        stage_layer_ids: Dict[int, List[int]],
         max_chunks: int,
         *,
         channel: Optional[str] = None,
         grp: Optional[AttnGroupSpec] = None,
     ) -> List[bool]:
-        """Probe chunk availability across all required TP/PP ranks in a single batched RPC."""
-        digests = self._probe_layout_digests
-        if len(digests) == 1:
-            keys = self._chunk_keys_for_request(
-                token_ids,
-                cache_salt=cache_salt,
-                layer_group_id=layer_group_id,
-                channel=channel,
-                max_chunks=max_chunks,
-                grp=grp,
-                layout_digest=digests[0],
-            )
-            return self.client.batch_exists(keys) if keys else []
-
-        per_rank_keys = [
-            self._chunk_keys_for_request(
-                token_ids,
-                cache_salt=cache_salt,
-                layer_group_id=layer_group_id,
-                channel=channel,
-                max_chunks=max_chunks,
-                grp=grp,
-                layout_digest=ld,
-            )
-            for ld in digests
-        ]
-        n_chunks = len(per_rank_keys[0]) if per_rank_keys else 0
-        if n_chunks == 0:
+        """Probe chunk availability across all required (pp_rank, tp_rank, layer_id) tuples in one RPC."""
+        n_chunks = min(len(token_ids) // self.chunk_tokens, max_chunks)
+        if n_chunks <= 0:
             return []
-        flat_keys = [k for rank_keys in per_rank_keys for k in rank_keys]
+        flat_keys: List[List[int]] = []
+        n_series = 0
+        for pp_r, _tp_r, ld in self._probe_rank_specs:
+            lids = stage_layer_ids.get(pp_r, [])
+            for lid in lids:
+                keys = self._chunk_keys_for_request(
+                    token_ids,
+                    cache_salt=cache_salt,
+                    layer_group_id=lid,
+                    channel=channel,
+                    max_chunks=n_chunks,
+                    grp=grp,
+                    layout_digest=ld,
+                )
+                flat_keys.extend(keys)
+                n_series += 1
+        if n_series == 0:
+            return [True] * n_chunks
         flat_present = self.client.batch_exists(flat_keys)
-        n_ranks = len(digests)
         return [
-            all(flat_present[r * n_chunks + c] for r in range(n_ranks))
+            all(flat_present[s * n_chunks + c] for s in range(n_series))
             for c in range(n_chunks)
         ]
 
@@ -931,20 +975,41 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         if max_chunks <= 0:
             return 0, False
 
-        # 1. Probe primary full-attention layer for longest contiguous prefix across all ranks.
+        # 1. Probe ALL full-attention (non-SWA) groups across all owned layers & all TP/PP ranks.
+        full_groups = [g for g in self._attn_groups if g.sliding_window is None and g.layer_names]
         try:
-            present = self._batch_exists_all_ranks(
-                token_ids,
-                cache_salt=salt,
-                layer_group_id=self._probe_layer_id,
-                max_chunks=max_chunks,
-                grp=self._probe_group,
-            )
+            if full_groups:
+                present = [True] * max_chunks
+                for fg in full_groups:
+                    fg_lids = sorted({self._attn_layer_id(ln, fg) for ln in fg.layer_names})
+                    stage_map = self._stage_layer_ids_for_group(
+                        fg_lids, is_primary=(fg is self._primary_attn_group)
+                    )
+                    fg_present = self._batch_exists_layers_all_ranks(
+                        token_ids,
+                        cache_salt=salt,
+                        stage_layer_ids=stage_map,
+                        max_chunks=max_chunks,
+                        grp=fg,
+                    )
+                    present = [a and b for a, b in zip(present, fg_present)]
+            else:
+                stage_map = self._stage_layer_ids_for_group(
+                    [self._probe_layer_id], is_primary=True
+                )
+                present = self._batch_exists_layers_all_ranks(
+                    token_ids,
+                    cache_salt=salt,
+                    stage_layer_ids=stage_map,
+                    max_chunks=max_chunks,
+                    grp=self._probe_group,
+                )
         except Exception as exc:
             if self._standalone:
                 raise
             self._warn_fail_open("get_num_new_matched_tokens", exc)
             return 0, False
+
         attn_matched = 0
         for hit in present:
             if hit:
@@ -952,49 +1017,76 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             else:
                 break
 
-        # 2. Verify every SWA group has its trailing sliding window present across all ranks.
+        # 2. Pre-fetch presence across EVERY layer of EVERY SWA, recurrent (GDN/Mamba/PLE),
+        # and indexer group, then intersect ALL group constraints simultaneously at each candidate
+        # boundary `c` from `attn_matched` down to 1 (preventing boundary reduction from invalidating
+        # earlier SWA trailing windows).
         matched_chunks = attn_matched
-        for swa_grp in self._attn_groups:
-            if matched_chunks <= 0:
-                break
-            if swa_grp.sliding_window is None or not swa_grp.layer_names:
-                continue
-            swa_lid = self._attn_layer_id(swa_grp.layer_names[0], swa_grp)
-            swa_present = self._batch_exists_all_ranks(
-                token_ids,
-                cache_salt=salt,
-                layer_group_id=swa_lid,
-                max_chunks=matched_chunks,
-                grp=swa_grp,
-            )
-            win_chunks = max(1, math.ceil(swa_grp.sliding_window / self.chunk_tokens))
-            best_c = 0
-            for c in range(matched_chunks, 0, -1):
-                start_w = max(0, c - win_chunks)
-                if all(swa_present[start_w:c]):
+        if attn_matched > 0:
+            try:
+                swa_constraints: List[Tuple[int, List[bool]]] = []
+                for swa_grp in self._attn_groups:
+                    if swa_grp.sliding_window is None or not swa_grp.layer_names:
+                        continue
+                    swa_lids = sorted({self._attn_layer_id(ln, swa_grp) for ln in swa_grp.layer_names})
+                    swa_stage_map = self._stage_layer_ids_for_group(swa_lids)
+                    swa_present = self._batch_exists_layers_all_ranks(
+                        token_ids,
+                        cache_salt=salt,
+                        stage_layer_ids=swa_stage_map,
+                        max_chunks=attn_matched,
+                        grp=swa_grp,
+                    )
+                    win_chunks = max(1, math.ceil(swa_grp.sliding_window / self.chunk_tokens))
+                    swa_constraints.append((win_chunks, swa_present))
+
+                mamba_constraints: List[List[bool]] = []
+                for _m_gid, _m_bs, m_lnames in self._mamba_groups:
+                    if not m_lnames:
+                        continue
+                    m_lids = sorted({self._recurrent_layer_id(ln) for ln in m_lnames})
+                    m_stage_map = self._stage_layer_ids_for_group(m_lids)
+                    m_present = self._batch_exists_layers_all_ranks(
+                        token_ids,
+                        cache_salt=salt,
+                        stage_layer_ids=m_stage_map,
+                        channel="RecurrentState",
+                        max_chunks=attn_matched,
+                    )
+                    mamba_constraints.append(m_present)
+
+                indexer_present: Optional[List[bool]] = None
+                if self._indexer_layer_names:
+                    idx_lids = sorted({10000 + self._layer_id(ln) for ln in self._indexer_layer_names})
+                    idx_stage_map = self._stage_layer_ids_for_group(idx_lids)
+                    indexer_present = self._batch_exists_layers_all_ranks(
+                        token_ids,
+                        cache_salt=salt,
+                        stage_layer_ids=idx_stage_map,
+                        channel="RecurrentState",
+                        max_chunks=attn_matched,
+                    )
+            except Exception as exc:
+                if self._standalone:
+                    raise
+                self._warn_fail_open("get_num_new_matched_tokens(hybrid)", exc)
+                return 0, False
+
+            if swa_constraints or mamba_constraints or indexer_present is not None:
+                best_c = 0
+                for c in range(attn_matched, 0, -1):
+                    if indexer_present is not None and not all(indexer_present[:c]):
+                        continue
+                    if any(not mp[c - 1] for mp in mamba_constraints):
+                        continue
+                    if any(
+                        not all(sp[max(0, c - win_c) : c])
+                        for win_c, sp in swa_constraints
+                    ):
+                        continue
                     best_c = c
                     break
-            matched_chunks = best_c
-
-        # 3. For hybrid GDN/Mamba/PLE models, recurrent state is O(1) at any prefix boundary:
-        # find the deepest chunk <= matched_chunks that has a saved lossless RecurrentState checkpoint across all ranks.
-        if self._mamba_groups and matched_chunks > 0:
-            last_mamba_names = self._mamba_groups[-1][2]
-            if last_mamba_names:
-                mamba_probe_lid = self._recurrent_layer_id(last_mamba_names[-1])
-                mamba_present = self._batch_exists_all_ranks(
-                    token_ids,
-                    cache_salt=salt,
-                    layer_group_id=mamba_probe_lid,
-                    channel="RecurrentState",
-                    max_chunks=matched_chunks,
-                )
-                new_best = 0
-                for idx in range(len(mamba_present) - 1, -1, -1):
-                    if mamba_present[idx]:
-                        new_best = idx + 1
-                        break
-                matched_chunks = new_best
+                matched_chunks = best_c
 
         matched_tokens = matched_chunks * self.chunk_tokens
         new_matched = max(0, matched_tokens - int(num_computed_tokens))

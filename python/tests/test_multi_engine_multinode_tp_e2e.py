@@ -258,7 +258,7 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
             rank0.close()
             rank1.close()
 
-    def test_vllm_tp2_pp2_four_rank_intersection(self) -> None:
+    def test_vllm_tp2_pp2_disjoint_stage_layer_ownership_intersection(self) -> None:
         token = secrets.token_hex(32)
         _, sock, _ = self._spawn_daemon("tp2_pp2", token_hex=token)
 
@@ -275,9 +275,15 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
             tp_size=2,
             pp_size=2,
         )
+        # Stage 0 owns layers 0..4 (probe layer 0); Stage 1 owns layers 4..8 (probe layer 4).
         sched = ShardioKVConnector(role=KVConnectorRole.SCHEDULER, kv_rank=0, pp_rank=0, **common)
         workers = [
-            ShardioKVConnector(role=KVConnectorRole.WORKER, kv_rank=tp_r, pp_rank=pp_r, **common)
+            (
+                pp_r,
+                ShardioKVConnector(
+                    role=KVConnectorRole.WORKER, kv_rank=tp_r, pp_rank=pp_r, **common
+                ),
+            )
             for pp_r in range(2)
             for tp_r in range(2)
         ]
@@ -285,11 +291,14 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
             tokens = list(range(300, 316))
             salt = b"tenant-tp2-pp2"
             blob = bytes([(i * 5 + 3) & 0xFF for i in range(16384)])
-            # Save on only 3 of 4 (tp, pp) ranks -> Scheduler must return 0!
-            for w in workers[:3]:
+
+            # Each stage saves ONLY its own disjoint layer (layer 0 for pp_rank=0, layer 4 for pp_rank=1).
+            # Saving 3 of 4 workers must still return 0.
+            for pp_r, w in workers[:3]:
                 w.register_kv_caches()
+                stage_layer = 0 if pp_r == 0 else 4
                 w.save_kv_layer(
-                    layer_group_id=0,
+                    layer_group_id=stage_layer,
                     tensor_bytes=blob,
                     token_ids=tokens,
                     cache_salt=salt,
@@ -300,23 +309,145 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
             matched, _ = sched.get_num_new_matched_tokens(tokens, 0, cache_salt=salt)
             self.assertEqual(matched, 0)
 
-            # Save on the 4th rank -> Scheduler matches all 16 tokens.
-            workers[3].register_kv_caches()
-            workers[3].save_kv_layer(
-                layer_group_id=0,
+            # Save layer 4 on the 4th worker (pp_rank=1, tp_rank=1) -> Scheduler matches all 16 tokens!
+            pp_last, w_last = workers[3]
+            self.assertEqual(pp_last, 1)
+            w_last.register_kv_caches()
+            w_last.save_kv_layer(
+                layer_group_id=4,
                 tensor_bytes=blob,
                 token_ids=tokens,
                 cache_salt=salt,
                 slot_id=0,
                 channel="AttentionKv",
             )
-            workers[3].wait_for_save()
+            w_last.wait_for_save()
             matched, _ = sched.get_num_new_matched_tokens(tokens, 0, cache_salt=salt)
             self.assertEqual(matched, 16)
         finally:
             sched.close()
-            for w in workers:
+            for _, w in workers:
                 w.close()
+
+    def test_vllm_hybrid_swa_gdn_ple_simultaneous_boundary_intersection(self) -> None:
+        from shardiokv_vllm.connector import AttnGroupSpec
+
+        token = secrets.token_hex(32)
+        _, sock, _ = self._spawn_daemon("hybrid_inter", token_hex=token)
+        common = dict(
+            socket_path=sock,
+            launch_token_hex=token,
+            model_id="Hybrid/SWA-GDN-PLE",
+            n_layers=8,
+            n_kv_heads=4,
+            head_dim=128,
+            chunk_tokens=16,
+            slot_bytes=16384,
+            preferred_codec="TurboQuant35",
+        )
+        conn = ShardioKVConnector(role=KVConnectorRole.SCHEDULER, **common)
+        try:
+            conn.register_kv_caches()
+            # Configure 1 full-attention group (layer 0), 1 SWA group (layers 1, 2; window=16 = 1 chunk),
+            # and 2 recurrent groups (GDN layers 3, 4 and PLE layer 5 -> lid 20005).
+            full_grp = AttnGroupSpec(
+                group_id=0,
+                block_size=16,
+                layer_names=["model.layers.0.self_attn.attn"],
+                sliding_window=None,
+                n_kv_heads=4,
+                head_dim=128,
+                slot_bytes=16384,
+                use_compressed=True,
+            )
+            swa_grp = AttnGroupSpec(
+                group_id=1,
+                block_size=16,
+                layer_names=["model.layers.1.self_attn.attn", "model.layers.2.self_attn.attn"],
+                sliding_window=16,
+                n_kv_heads=4,
+                head_dim=128,
+                slot_bytes=16384,
+                use_compressed=True,
+            )
+            conn._attn_groups = [full_grp, swa_grp]
+            conn._primary_attn_group = full_grp
+            conn._mamba_groups = [
+                (2, 16, ["model.layers.3.linear_attn", "model.layers.4.linear_attn"]),
+                (3, 16, ["model.layers.5.ple.short_conv"]),
+            ]
+
+            tokens = list(range(600, 648))  # 3 chunks: c=1 (0..16), c=2 (0..32), c=3 (0..48)
+            salt = b"hybrid-boundary"
+            blob = bytes([(i * 7 + 1) & 0xFF for i in range(16384)])
+
+            def _save(lid: int, n_tok: int, ch: str) -> None:
+                conn.save_kv_layer(
+                    layer_group_id=lid,
+                    tensor_bytes=blob,
+                    token_ids=tokens[:n_tok],
+                    cache_salt=salt,
+                    slot_id=0,
+                    channel=ch,
+                )
+                conn.wait_for_save()
+
+            # Full-attn layer 0 has all 3 chunks.
+            for n_tok in (16, 32, 48):
+                _save(0, n_tok, "AttentionKv")
+
+            # SWA layers 1 & 2:
+            # - chunk 0 (16) present on BOTH layer 1 & layer 2
+            # - chunk 1 (32) present on layer 1 ONLY (layer 2 evicted!)
+            # - chunk 2 (48) present on BOTH layer 1 & layer 2
+            for n_tok in (16, 32, 48):
+                _save(1, n_tok, "AttentionKv")
+            for n_tok in (16, 48):
+                _save(2, n_tok, "AttentionKv")
+
+            # Recurrent groups:
+            # - GDN layers 3 & 4 have checkpoints at chunks 0 (16) and 1 (32), NOT chunk 2 (48).
+            # - PLE layer 5 (lid 20005) has checkpoints at chunks 0 (16) and 1 (32), NOT chunk 2 (48).
+            for lid in (3, 4, 20005):
+                for n_tok in (16, 32):
+                    _save(lid, n_tok, "RecurrentState")
+
+            # Crucial intersection test:
+            # - c=3 (48 tok) satisfies SWA (chunk 2 present on layers 1 & 2) but FAILS recurrent (no c=3 checkpoint).
+            # - c=2 (32 tok) satisfies recurrent (GDN+PLE present at c=2) but FAILS SWA (layer 2 missing chunk 1!).
+            # - c=1 (16 tok) satisfies ALL constraints simultaneously -> MUST return exactly 16!
+            matched, _ = conn.get_num_new_matched_tokens(tokens, 0, cache_salt=salt)
+            self.assertEqual(matched, 16)
+
+            # Now restore SWA layer 2 at chunk 1 (32 tok) -> c=2 satisfies everything -> returns 32!
+            _save(2, 32, "AttentionKv")
+            matched, _ = conn.get_num_new_matched_tokens(tokens, 0, cache_salt=salt)
+            self.assertEqual(matched, 32)
+        finally:
+            conn.close()
+
+    def test_invalid_rank_ranges_rejected(self) -> None:
+        token = secrets.token_hex(32)
+        _, sock, _ = self._spawn_daemon("bad_ranks", token_hex=token)
+        with self.assertRaises(ValueError):
+            ShardioKVConnector(
+                socket_path=sock,
+                launch_token_hex=token,
+                model_id="m",
+                n_layers=2,
+                n_kv_heads=4,
+                head_dim=128,
+                tp_size=2,
+                kv_rank=2,
+            )
+        with self.assertRaises(ValueError):
+            ShardioHiCacheStorage(
+                socket_path=sock,
+                launch_token_hex=token,
+                model_name="m",
+                tp_size=2,
+                tp_rank=3,
+            )
 
     def test_vllm_tp2_multinode_peer_pool_locate_and_propagated_purge(self) -> None:
         token = secrets.token_hex(32)

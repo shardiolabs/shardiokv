@@ -11,7 +11,7 @@ mod cli_run;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -146,6 +146,38 @@ pub(crate) fn ensure_owner_dir(dir: &Path) -> Result<(), String> {
             .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     }
     Ok(())
+}
+
+pub(crate) fn read_strict_token_file(
+    path: &Path,
+    require_peer_entropy: bool,
+) -> Result<String, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to stat token file {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "token file {} must be a regular file (not a symlink)",
+            path.display()
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err(format!(
+            "token file {} has unsafe permissions {:04o}; expected owner-only (0600 or 0400)",
+            path.display(),
+            mode
+        ));
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read token file {}: {e}", path.display()))?;
+    let tok = raw.trim().to_string();
+    if tok.is_empty() {
+        return Err(format!("token file {} is empty", path.display()));
+    }
+    if require_peer_entropy {
+        shardiokv_daemon::peer::validate_peer_token(&tok)?;
+    }
+    Ok(tok)
 }
 
 pub(crate) fn generate_default_token(path: &Path) -> Result<String, String> {
@@ -518,8 +550,16 @@ fn run_purge(args: &[String]) {
         std::process::exit(1);
     });
 
+    let failed_peers: Vec<&str> = resp
+        .get("failed_peers")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
     if as_json {
         println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        if !failed_peers.is_empty() {
+            std::process::exit(1);
+        }
         return;
     }
     let chunks = resp
@@ -528,6 +568,14 @@ fn run_purge(args: &[String]) {
         .unwrap_or(0);
     let freed = resp.get("bytes_freed").and_then(Value::as_u64).unwrap_or(0);
     println!("Purged {chunks} chunks ({} freed)", fmt_mib(freed));
+    if !failed_peers.is_empty() {
+        eprintln!(
+            "shardiokv purge: warning: purge propagation failed on {} peer(s): {}",
+            failed_peers.len(),
+            failed_peers.join(", ")
+        );
+        std::process::exit(1);
+    }
 }
 
 fn run_calibrate(args: &[String]) {
@@ -729,8 +777,14 @@ fn run_serve(args: &[String]) {
             }
         },
     };
+    let peer_enabled = peer_listen.is_some() || !peers.is_empty();
     let launch_token_hex = if auto_create_token && !token_path.exists() {
         generate_default_token(&token_path).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        })
+    } else if peer_enabled && peer_token_file.is_none() {
+        read_strict_token_file(&token_path, true).unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(1);
         })
@@ -745,13 +799,10 @@ fn run_serve(args: &[String]) {
     };
 
     let peer_token_hex = peer_token_file.map(|p| {
-        fs::read_to_string(&p)
-            .unwrap_or_else(|e| {
-                eprintln!("failed to read peer token file {}: {e}", p.display());
-                std::process::exit(1);
-            })
-            .trim()
-            .to_string()
+        read_strict_token_file(&p, true).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        })
     });
 
     let cfg = DaemonConfig {

@@ -20,11 +20,11 @@ use shardiokv_core::{
     RetentionMode, WireRequest, WireResponse,
 };
 
-use crate::arena::{ArenaConfig, ArenaError, KvArena};
+use crate::arena::{ArenaConfig, ArenaError, KvArena, ReadPlan, execute_l2_read};
 use crate::codecs::{decode_with_codec, encode_with_codec};
 use crate::cuda_ipc::CudaIpcPool;
 use crate::kvtc::{KvtcCalibration, KvtcPerLayerRustCodec};
-use crate::peer::{PeerHandler, PeerPool, PeerServer};
+use crate::peer::{PeerHandler, PeerPool, PeerServer, VerifiedPeerChunk, validate_peer_token};
 use crate::shm::{MappedPool, ShmError, recv_frame_with_fd, send_frame_with_fd, verify_peer_uid};
 use crate::sparse::{SparseSessionStore, execute_sparse_decode_plan};
 
@@ -189,27 +189,52 @@ struct SharedDaemon {
     peer_pool: PeerPool,
     next_conn_id: AtomicU64,
     active_conns: AtomicUsize,
+    shutting_down: AtomicBool,
+    purge_gen: AtomicU64,
+    dispatches: (Mutex<usize>, Condvar),
     state: Mutex<DaemonState>,
     saves: (Mutex<SaveTracker>, Condvar),
     prefetches: (Mutex<PrefetchTracker>, Condvar),
 }
 
-impl PeerHandler for SharedDaemon {
-    fn handle_exists(&self, keys: &[ChunkKey]) -> Vec<bool> {
-        self.wait_all_saves();
-        let mut st = self.state.lock().unwrap();
-        keys.iter().map(|k| st.arena.contains_and_pin(k)).collect()
+struct DispatchGuard<'a> {
+    shared: &'a SharedDaemon,
+}
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = &self.shared.dispatches;
+        let mut count = lock.lock().unwrap();
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            cvar.notify_all();
+        }
+    }
+}
+
+impl SharedDaemon {
+    /// Atomically enters a request dispatch if the daemon is not shutting down.
+    fn try_begin_dispatch(&self) -> Option<DispatchGuard<'_>> {
+        let (lock, _) = &self.dispatches;
+        let mut count = lock.lock().unwrap();
+        if self.shutting_down.load(Ordering::Acquire) {
+            return None;
+        }
+        *count += 1;
+        Some(DispatchGuard { shared: self })
     }
 
-    fn handle_get(&self, keys: &[ChunkKey]) -> Vec<Option<(EncodedChunk, Digest32)>> {
-        self.wait_all_saves();
-        let mut st = self.state.lock().unwrap();
-        keys.iter()
-            .map(|k| st.arena.get_with_meta(k).ok().flatten())
-            .collect()
+    /// Closes admission for new dispatches and waits until all active UDS/peer dispatches complete.
+    fn close_admission_and_drain(&self) {
+        let (lock, cvar) = &self.dispatches;
+        let mut count = lock.lock().unwrap();
+        self.shutting_down.store(true, Ordering::Release);
+        while *count > 0 {
+            count = cvar.wait(count).unwrap();
+        }
     }
 
-    fn handle_purge(&self, scope: &PurgeScope) -> (u64, u64) {
+    fn execute_local_purge(&self, scope: &PurgeScope) -> (u64, u64) {
         self.wait_all_saves();
         self.wait_all_prefetches();
         let mut st = self.state.lock().unwrap();
@@ -225,7 +250,135 @@ impl PeerHandler for SharedDaemon {
                 chunks_removed += st.sparse.purge_all();
             }
         }
+        // Advance purge generation while holding state lock so any in-flight remote fetch
+        // started before this purge is fenced from promoting revoked chunks back into local L1/L2.
+        self.purge_gen.fetch_add(1, Ordering::AcqRel);
         (chunks_removed, bytes_freed)
+    }
+}
+
+impl PeerHandler for SharedDaemon {
+    fn handle_exists(&self, keys: &[ChunkKey], pin: bool) -> Vec<bool> {
+        let Some(_guard) = self.try_begin_dispatch() else {
+            return vec![false; keys.len()];
+        };
+        self.wait_all_saves();
+        let mut st = self.state.lock().unwrap();
+        if pin {
+            keys.iter().map(|k| st.arena.contains_and_pin(k)).collect()
+        } else {
+            keys.iter().map(|k| st.arena.contains(k)).collect()
+        }
+    }
+
+    fn handle_get(
+        &self,
+        keys: &[ChunkKey],
+        max_total_bytes: usize,
+    ) -> Vec<Option<VerifiedPeerChunk>> {
+        let Some(_guard) = self.try_begin_dispatch() else {
+            return vec![None; keys.len()];
+        };
+        self.wait_all_saves();
+
+        // Phase 1: hold state mutex briefly to plan reads and enforce aggregate byte budget.
+        let mut planned: Vec<Option<ReadPlan>> = Vec::with_capacity(keys.len());
+        let mut budgeted_bytes: usize = 0;
+        {
+            let mut st = self.state.lock().unwrap();
+            for key in keys {
+                match st.arena.plan_read(key) {
+                    Some(plan) => {
+                        let chunk_len = match &plan {
+                            ReadPlan::L1 { chunk, .. } => chunk.payload.len(),
+                            ReadPlan::L2 {
+                                compressed_bytes, ..
+                            } => *compressed_bytes as usize,
+                        };
+                        if budgeted_bytes
+                            .checked_add(chunk_len)
+                            .is_none_or(|tot| tot > max_total_bytes)
+                        {
+                            planned.push(None);
+                            continue;
+                        }
+                        budgeted_bytes += chunk_len;
+                        planned.push(Some(plan));
+                    }
+                    None => {
+                        st.arena.record_miss();
+                        planned.push(None);
+                    }
+                }
+            }
+        }
+
+        // Phase 2: perform any L2 disk reads + BLAKE3 checks OUTSIDE the state mutex.
+        let mut out: Vec<Option<VerifiedPeerChunk>> = Vec::with_capacity(keys.len());
+        let mut l2_outcomes: Vec<(ChunkKey, bool, bool)> = Vec::new();
+        for (key, maybe_plan) in keys.iter().zip(planned) {
+            match maybe_plan {
+                Some(ReadPlan::L1 { chunk, meta }) => {
+                    out.push(Some(VerifiedPeerChunk {
+                        key: *key,
+                        salt_hash: meta.salt_hash,
+                        model_digest: meta.model_digest,
+                        chunk,
+                    }));
+                }
+                Some(ReadPlan::L2 {
+                    key: l2_key,
+                    path,
+                    codec,
+                    channel,
+                    raw_bytes,
+                    compressed_bytes,
+                    payload_blake3,
+                    meta,
+                }) => match execute_l2_read(
+                    &path,
+                    codec,
+                    channel,
+                    raw_bytes,
+                    compressed_bytes,
+                    payload_blake3,
+                ) {
+                    Ok(Some(chunk)) => {
+                        l2_outcomes.push((l2_key, true, false));
+                        out.push(Some(VerifiedPeerChunk {
+                            key: l2_key,
+                            salt_hash: meta.salt_hash,
+                            model_digest: meta.model_digest,
+                            chunk,
+                        }));
+                    }
+                    Ok(None) => {
+                        l2_outcomes.push((l2_key, false, true));
+                        out.push(None);
+                    }
+                    Err(_) => {
+                        l2_outcomes.push((l2_key, false, false));
+                        out.push(None);
+                    }
+                },
+                None => out.push(None),
+            }
+        }
+
+        if !l2_outcomes.is_empty() {
+            let mut st = self.state.lock().unwrap();
+            for (k, ok, evict) in l2_outcomes {
+                st.arena.complete_l2_read(&k, ok, evict);
+            }
+        }
+        out
+    }
+
+    fn handle_purge(&self, scope: &PurgeScope) -> (u64, u64) {
+        let Some(_guard) = self.try_begin_dispatch() else {
+            return (0, 0);
+        };
+        self.execute_local_purge(scope)
     }
 }
 
@@ -301,8 +454,20 @@ impl ShardioKvServer {
             ArenaError::DurableRequiresL2Dir => {
                 io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
             }
+            ArenaError::CorruptManifest(_) => {
+                io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+            }
             other => io::Error::other(other.to_string()),
         })?;
+
+        let effective_peer_token = cfg
+            .peer_token_hex
+            .clone()
+            .unwrap_or_else(|| cfg.launch_token_hex.clone());
+        if cfg.peer_listen.is_some() || !cfg.peers.is_empty() {
+            validate_peer_token(&effective_peer_token)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        }
 
         let kvtc = if let Some(path) = &cfg.kvtc_calib_path {
             let calib = KvtcCalibration::load_file(path)
@@ -341,10 +506,6 @@ impl ShardioKvServer {
             cfg.l2_max_bytes,
             cfg.per_salt_quota_bytes,
         );
-        let effective_peer_token = cfg
-            .peer_token_hex
-            .clone()
-            .unwrap_or_else(|| cfg.launch_token_hex.clone());
         let peer_pool = PeerPool::new(
             cfg.peers.clone(),
             effective_peer_token.clone(),
@@ -362,6 +523,9 @@ impl ShardioKvServer {
             peer_pool,
             next_conn_id: AtomicU64::new(1),
             active_conns: AtomicUsize::new(0),
+            shutting_down: AtomicBool::new(false),
+            purge_gen: AtomicU64::new(0),
+            dispatches: (Mutex::new(0), Condvar::new()),
             state: Mutex::new(DaemonState {
                 arena,
                 sparse,
@@ -443,9 +607,12 @@ impl ShardioKvServer {
         self.peer_server.as_ref().map(PeerServer::local_addr)
     }
 
-    /// Gracefully stops the listener threads, flushes durable L1->L2 if enabled, and removes the socket.
+    /// Gracefully stops listener threads, quiesces active dispatches & background jobs,
+    /// flushes durable L1->L2 if enabled, and removes the socket file.
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
+        // Close admission for all new UDS & peer dispatches and wait for in-flight dispatches to exit.
+        self.shared.close_admission_and_drain();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -456,7 +623,9 @@ impl ShardioKvServer {
         self.shared.wait_all_prefetches();
         if self.shared.cfg.l2_durable {
             let mut st = self.shared.state.lock().unwrap();
-            let _ = st.arena.flush_l1_to_l2();
+            if let Err(e) = st.arena.flush_l1_to_l2() {
+                eprintln!("shardiokv: failed to flush durable L2 on shutdown: {e}");
+            }
         }
         let _ = fs::remove_file(&self.socket_path);
     }
@@ -494,7 +663,24 @@ fn handle_connection(
     let mut conn_codec = shared.cfg.codec;
     let (mut conn_head_dim, mut conn_n_kv_heads) = (shared.cfg.head_dim, shared.cfg.n_kv_heads);
 
-    while let Some((frame, attached_fd)) = recv_frame_with_fd(&stream, MAX_FRAME_BYTES)? {
+    loop {
+        if shared.shutting_down.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let (frame, attached_fd) = match recv_frame_with_fd(&stream, MAX_FRAME_BYTES) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => break,
+            Err(e)
+                if authenticated
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let req: WireRequest = match serde_json::from_slice(&frame) {
             Ok(r) => r,
             Err(e) => {
@@ -544,8 +730,9 @@ fn handle_connection(
                         return Ok(());
                     }
                     authenticated = true;
-                    // Authenticated engine workers stay connected across idle periods.
-                    stream.set_read_timeout(None)?;
+                    // Authenticated connections stay open across idle periods while waking
+                    // periodically to observe daemon shutdown cleanly.
+                    stream.set_read_timeout(Some(Duration::from_millis(250)))?;
                     if layout.head_dim > 0 {
                         conn_head_dim = usize::from(layout.head_dim);
                     }
@@ -590,6 +777,16 @@ fn handle_connection(
             continue;
         }
 
+        let Some(_dispatch_guard) = shared.try_begin_dispatch() else {
+            let _ = send_resp(
+                &stream,
+                &WireResponse::Error {
+                    code: "shutting_down".into(),
+                    message: "daemon is shutting down".into(),
+                },
+            );
+            return Ok(());
+        };
         let resp = dispatch(
             req,
             attached_fd,
@@ -889,14 +1086,26 @@ fn dispatch(
             let head_dim = conn_head_dim;
             let n_kv_heads = conn_n_kv_heads;
             let default_slot_bytes = shared.cfg.slot_bytes;
+            // Capture purge generation before any remote fetch so a concurrent Purge fences
+            // remote promotion from repopulating revoked chunks.
+            let purge_gen_before = shared.purge_gen.load(Ordering::Acquire);
 
-            // 1. Fetch all compressed chunks from the local arena first, tracking local misses.
+            // 1. Fetch all compressed chunks from the local arena first, validating pools & expected sizes.
             let mut slots: Vec<Option<(shardiokv_core::TransferSpec, EncodedChunk)>> =
                 vec![None; transfers.len()];
+            let mut expected_sizes: Vec<usize> = vec![0; transfers.len()];
             let mut missing_transfers: Vec<(usize, shardiokv_core::TransferSpec)> = Vec::new();
             {
                 let mut st = shared.state.lock().unwrap();
                 for (idx, tr) in transfers.into_iter().enumerate() {
+                    let Some(reg) = st.pools.get(&(conn_id, tr.pool_id)) else {
+                        return WireResponse::Error {
+                            code: "unknown_pool".into(),
+                            message: format!("pool {} not registered", tr.pool_id),
+                        };
+                    };
+                    let slot_bytes = reg.slot_bytes.unwrap_or(default_slot_bytes);
+                    expected_sizes[idx] = tr.slot_ids.len().saturating_mul(slot_bytes);
                     match st.arena.get(&tr.key) {
                         Ok(Some(c)) => {
                             slots[idx] = Some((tr, c));
@@ -914,26 +1123,19 @@ fn dispatch(
                 }
             }
 
-            // 1b. If multi-node peers are configured, fetch missing compressed chunks over TCP.
+            // 1b. If multi-node peers are configured, fetch missing compressed chunks over TCP
+            // and strictly verify identity, channel/codec invariants, and expected raw size.
+            // Promotion into local arena is deferred until AFTER decode succeeds and purge_gen matches!
+            let mut pending_promotions: Vec<(ChunkKey, Vec<u8>, Digest32, EncodedChunk)> =
+                Vec::new();
             if !missing_transfers.is_empty() && !shared.peer_pool.is_empty() {
                 let miss_keys: Vec<ChunkKey> =
                     missing_transfers.iter().map(|(_, tr)| tr.key).collect();
                 let remote_chunks = shared.peer_pool.fetch_missing(&miss_keys);
-                let mut to_promote: Vec<(ChunkKey, Vec<u8>, Digest32, EncodedChunk)> = Vec::new();
                 for ((orig_idx, tr), maybe_remote) in
                     missing_transfers.into_iter().zip(remote_chunks)
                 {
-                    if let Some((encoded, remote_md)) = maybe_remote {
-                        if shared.peer_pool.promote_to_local() {
-                            let md = if tr.model_digest != [0u8; 32] {
-                                tr.model_digest
-                            } else {
-                                remote_md
-                            };
-                            to_promote.push((tr.key, tr.cache_salt.clone(), md, encoded.clone()));
-                        }
-                        slots[orig_idx] = Some((tr, encoded));
-                    } else {
+                    let Some(vchunk) = maybe_remote else {
                         return WireResponse::Error {
                             code: "cache_miss".into(),
                             message: format!(
@@ -941,14 +1143,33 @@ fn dispatch(
                                 tr.key.to_hex()
                             ),
                         };
+                    };
+                    let expected_salt_hash = *blake3::hash(&tr.cache_salt).as_bytes();
+                    let identity_ok = vchunk.key == tr.key
+                        && vchunk.salt_hash == expected_salt_hash
+                        && (tr.model_digest == [0u8; 32] || vchunk.model_digest == tr.model_digest)
+                        && vchunk.chunk.channel == tr.channel
+                        && (tr.channel == shardiokv_core::ChannelKind::AttentionKv
+                            || vchunk.chunk.codec.is_lossless())
+                        && vchunk.chunk.raw_bytes == expected_sizes[orig_idx];
+                    if !identity_ok {
+                        return WireResponse::Error {
+                            code: "cache_miss".into(),
+                            message: format!(
+                                "remote peer returned mismatched metadata for chunk {}",
+                                tr.key.to_hex()
+                            ),
+                        };
                     }
-                }
-                if !to_promote.is_empty() {
-                    let mut st = shared.state.lock().unwrap();
-                    for (key, salt, md, chunk) in to_promote {
-                        // Best-effort promotion: local quota/capacity bounds must not fail a valid remote hit.
-                        let _ = st.arena.insert(key, &salt, md, chunk);
+                    if shared.peer_pool.promote_to_local() {
+                        pending_promotions.push((
+                            tr.key,
+                            tr.cache_salt.clone(),
+                            vchunk.model_digest,
+                            vchunk.chunk.clone(),
+                        ));
                     }
+                    slots[orig_idx] = Some((tr, vchunk.chunk));
                 }
             } else if let Some((_, tr)) = missing_transfers.first() {
                 return WireResponse::Error {
@@ -958,7 +1179,7 @@ fn dispatch(
             }
 
             let mut fetched = Vec::with_capacity(slots.len());
-            for item in slots {
+            for (idx, item) in slots.into_iter().enumerate() {
                 let Some((tr, encoded)) = item else {
                     return WireResponse::Error {
                         code: "cache_miss".into(),
@@ -971,14 +1192,14 @@ fn dispatch(
                         message: "KVTC chunk cannot decode without loaded .skvcalib".into(),
                     };
                 }
-                fetched.push((tr, encoded));
+                fetched.push((tr, encoded, expected_sizes[idx]));
             }
 
             // 2. Decode all chunks in parallel across CPU cores (or cuBLAS for KVTC) without holding state lock.
             let kvtc_ref = shared.kvtc.as_ref();
             let decoded_res: Result<Vec<_>, String> = fetched
                 .into_par_iter()
-                .map(|(tr, encoded)| {
+                .map(|(tr, encoded, exp_len)| {
                     let t0 = Instant::now();
                     let decoded = if encoded.codec == CodecId::KvtcPerLayer {
                         kvtc_ref
@@ -989,6 +1210,12 @@ fn dispatch(
                         decode_with_codec(&encoded, head_dim, n_kv_heads)
                             .map_err(|e| e.to_string())?
                     };
+                    if decoded.len() != exp_len {
+                        return Err(format!(
+                            "decoded byte length {} != expected slot size {exp_len}",
+                            decoded.len()
+                        ));
+                    }
                     let elapsed_us = t0.elapsed().as_micros() as u64;
                     Ok((tr, decoded, elapsed_us))
                 })
@@ -1004,8 +1231,16 @@ fn dispatch(
                 }
             };
 
-            // 3. Scatter decoded chunks back into this connection's registered memfd pools.
+            // 3. Re-lock state: promote validated remote chunks (fenced by purge_gen) and scatter into pools.
             let mut st = shared.state.lock().unwrap();
+            if !pending_promotions.is_empty()
+                && shared.purge_gen.load(Ordering::Acquire) == purge_gen_before
+                && !shared.shutting_down.load(Ordering::Acquire)
+            {
+                for (key, salt, md, chunk) in pending_promotions {
+                    let _ = st.arena.insert(key, &salt, md, chunk);
+                }
+            }
             for (tr, decoded, elapsed_us) in decoded_items {
                 st.arena.record_decode_us(elapsed_us);
                 let Some(reg) = st.pools.get_mut(&(conn_id, tr.pool_id)) else {
@@ -1026,15 +1261,18 @@ fn dispatch(
         }
         WireRequest::WaitLayer { .. } => WireResponse::Ok,
         WireRequest::Purge { scope, propagate } => {
-            let (mut chunks_removed, mut bytes_freed) = shared.handle_purge(&scope);
+            let (mut chunks_removed, mut bytes_freed) = shared.execute_local_purge(&scope);
+            let mut failed_peers = Vec::new();
             if propagate && !shared.peer_pool.is_empty() {
-                let (rc, rb) = shared.peer_pool.propagate_purge(&scope);
+                let (rc, rb, failed) = shared.peer_pool.propagate_purge(&scope);
                 chunks_removed += rc;
                 bytes_freed += rb;
+                failed_peers = failed;
             }
             WireResponse::Purged {
                 chunks_removed,
                 bytes_freed,
+                failed_peers,
             }
         }
         WireRequest::Locate { keys } => {
@@ -2394,12 +2632,19 @@ mod tests {
         cfg_b.peer_promote = true;
         let mut node_b = ShardioKvServer::start(cfg_b).unwrap();
 
-        // 3. Start Node C with WRONG peer token pointing at Node A (must fail-open as miss).
+        // 3. Start Node C with WRONG peer token (valid length >= 32, wrong secret) pointing at Node A.
         let mut cfg_bad = base_cfg(sock_bad_auth.clone(), token.clone(), None, slot_bytes);
         cfg_bad.peers = vec![peer_a_addr.clone()];
-        cfg_bad.peer_token_hex = Some("wrong_cluster_secret".into());
+        cfg_bad.peer_token_hex =
+            Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into());
         cfg_bad.peer_timeout_ms = 250;
         let mut node_bad = ShardioKvServer::start(cfg_bad).unwrap();
+
+        // 3b. Empty/short peer token MUST be rejected at startup!
+        let mut cfg_short = base_cfg(tmp.join("short.sock"), token.clone(), None, slot_bytes);
+        cfg_short.peer_listen = Some("127.0.0.1:0".into());
+        cfg_short.peer_token_hex = Some("   ".into());
+        assert!(ShardioKvServer::start(cfg_short).is_err());
 
         let layout = KvLayoutFingerprint {
             engine_kind: "vllm".into(),
@@ -2665,7 +2910,8 @@ mod tests {
         assert!(mb.peer_bytes_received > 0);
         assert!(mb.peer_errors >= 1);
 
-        // Propagated salt purge from Node B clears BOTH Node B (promoted) and Node A!
+        // Propagated salt purge from Node B clears BOTH Node B (promoted) and Node A,
+        // AND explicitly reports the unreachable dead peer ("127.0.0.1:1") in `failed_peers`!
         let purged = rpc(
             &stream_b,
             &WireRequest::Purge {
@@ -2678,8 +2924,9 @@ mod tests {
             purged,
             WireResponse::Purged {
                 chunks_removed: 4,
+                ref failed_peers,
                 ..
-            }
+            } if failed_peers == &vec!["127.0.0.1:1".to_string()]
         ));
         assert_eq!(
             rpc(

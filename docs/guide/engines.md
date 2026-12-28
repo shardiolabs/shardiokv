@@ -41,7 +41,7 @@ shardiokv run --sparse -- vllm serve Qwen/Qwen3-0.6B --max-model-len 40960
 Key features:
 - **Hybrid architectures (`Qwen3.5`, `Qwen4`, `Mamba`, `GDN`, `PLE`, `QSA`):** Full-attention layers use the configured codec; linear/recurrent/indexer layers automatically route to `Channel::RecurrentState` (lossless).
 - **Per-request `cache_salt`:** Pass `cache_salt` directly or let `shardiokv proxy --salt-from-bearer` derive it from `Authorization: Bearer <token>`; chunks from different salts never collide and can be revoked synchronously via `shardiokv purge --salt <salt>` (add `--propagate` when using a multi-node peer pool).
-- **Multi-rank tensor & pipeline parallelism (`TP >= 2`, `PP >= 2`):** Each worker keys chunks by `(tp_size, kv_rank, pp_size, pp_rank)` and opens an isolated per-connection `memfd` pool. The vLLM V1 scheduler probes all `(tp_rank, pp_rank)` ranks in a single batched `BatchExists` RPC and intersects prefix availability across ranks so a partial-rank eviction or unreachable peer never causes a worker cache miss. *(Daemon and connector E2E tests pass on CPU; live multi-GPU / multi-host GPU qualification is pending.)*
+- **Multi-rank tensor & pipeline parallelism (`TP >= 2`, `PP >= 2`):** Each worker keys chunks by `(tp_size, kv_rank, pp_size, pp_rank)` (failing fast if distributed rank resolution fails on a multi-rank worker rather than aliasing rank 0) and opens an isolated per-connection `memfd` pool. The vLLM V1 scheduler probes all `(tp_rank, pp_rank)` ranks across each stage's owned layers (and all SWA/recurrent/indexer groups simultaneously at the candidate boundary) in batched `BatchExists` RPCs to avoid partial-rank false hits. *(Daemon and connector E2E tests pass on CPU; live multi-GPU / multi-host GPU qualification is pending.)*
 - **`cumem` sleep/wake:** Automatically unregisters pools before sleep and re-registers on wake without losing cached chunks.
 - Runnable script: [examples/vllm/start-vllm-with-shardiokv.sh](../../examples/vllm/start-vllm-with-shardiokv.sh).
 
@@ -56,7 +56,7 @@ shardiokv run --codec turboquant35 --l1-mib 4096 -- \
   python3 -m sglang.launch_server --model-path Qwen/Qwen3-1.7B
 ```
 
-*Caveat:* SGLang's current `HiCacheStorage` interface is deployment-scoped (per-request `cache_salt` awaits upstream SGLang support). `ShardioHiCacheStorage` scopes chunk keys by `(tp_size, tp_rank, pp_size, pp_rank)` and provides `batch_exists_all_ranks()` and `locate()` for multi-rank and multi-node deployments *(CPU daemon E2E tested; live multi-GPU qualification pending)*. Runnable script: [examples/sglang/start-sglang-with-shardiokv.sh](../../examples/sglang/start-sglang-with-shardiokv.sh).
+*Caveat:* SGLang's current `HiCacheStorage` interface is deployment-scoped (per-request `cache_salt` awaits upstream SGLang support) and its built-in `batch_exists()` hook is rank-local. `ShardioHiCacheStorage` scopes chunk keys by `(tp_size, tp_rank, pp_size, pp_rank)` and exposes explicit `batch_exists_all_ranks()` and `locate()` helpers for multi-rank and multi-node callers *(CPU daemon E2E tested; live multi-GPU qualification pending)*. Runnable script: [examples/sglang/start-sglang-with-shardiokv.sh](../../examples/sglang/start-sglang-with-shardiokv.sh).
 
 ---
 

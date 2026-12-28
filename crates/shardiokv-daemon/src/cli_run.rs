@@ -21,7 +21,7 @@ use shardiokv_daemon::{DaemonConfig, ShardioKvServer};
 
 use crate::{
     SHUTDOWN, connect_authenticated, default_socket_path, default_token_path, ensure_owner_dir,
-    generate_default_token, install_signal_handlers,
+    generate_default_token, install_signal_handlers, read_strict_token_file,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -823,13 +823,10 @@ pub(crate) fn run_wrapper(args: &[String]) {
         };
 
         let peer_token_hex = peer_token_file.map(|p| {
-            fs::read_to_string(&p)
-                .unwrap_or_else(|e| {
-                    eprintln!("failed to read peer token file {}: {e}", p.display());
-                    std::process::exit(1);
-                })
-                .trim()
-                .to_owned()
+            read_strict_token_file(&p, true).unwrap_or_else(|e| {
+                eprintln!("shardiokv run: {e}");
+                std::process::exit(1);
+            })
         });
 
         let cfg = DaemonConfig {
