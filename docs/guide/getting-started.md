@@ -1,17 +1,6 @@
-# Getting Started with Shardio KV
+# Quickstart
 
-This guide walks you through what Shardio KV does, how to pick the right mode, and how to verify it live with **vLLM** or **llama.cpp** (no Python required for `llama.cpp`).
-
----
-
-## What Problem Does Shardio KV Solve?
-
-When a language model reads a long prompt — a 50-page document, a codebase, or a multi-turn conversation — it computes an internal record of those tokens called the **KV cache**.
-
-- On a GPU, KV cache competes directly with model weights for VRAM.
-- When the engine evicts an older conversation or restarts, that work is lost and the model has to re-read the entire prompt from scratch.
-
-**Shardio KV** moves reusable KV cache outside your inference engine into a standalone local Rust service (`shardiokv`). It stores cached prompt blocks in system RAM, optionally compresses them (`2×–19×` depending on codec) and spills older entries to disk, and serves them back to your engine on demand.
+Serve one long prefix twice, confirm an external hit in `shardiokv status`, and restart only the inference engine to verify the cache survives. You need Linux (`x86_64` or `aarch64`, glibc `>= 2.35`) and a working vLLM or `llama.cpp` setup.
 
 ---
 
@@ -19,77 +8,79 @@ When a language model reads a long prompt — a 50-page document, a codebase, or
 
 ### Native binary (required for all engines)
 
-Installs `shardiokv`, `shardiokv-daemon` (compatibility alias), `libshardiokv_client.so`, `shardiokv.h`, and `shardiokv-llamacpp-slot` under `~/.local`. Your engines, models, and GPU drivers are untouched.
+Installs `shardiokv`, `shardiokv-daemon` (compatibility alias), `libshardiokv_client.so`, `shardiokv.h`, and `shardiokv-llamacpp-slot` under `~/.local`. Leaves existing engines, weights, and drivers untouched.
 
 ```bash
 curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.5.0/install.sh \
   | sh -s -- --version v0.5.0
 ```
 
-### Python connector wheel (required for vLLM & SGLang; skip for `llama.cpp` proxy)
+### Python connector wheel (vLLM & SGLang only; skip for `llama.cpp`)
 
-Activate the Python `>= 3.10` environment that runs your engine:
+Activate your engine's Python `>= 3.10` environment. The wheel has zero required dependencies and no compiled PyTorch extensions:
 
 ```bash
 python -m pip install --no-deps \
   https://github.com/shardiolabs/shardiokv/releases/download/v0.5.0/shardiokv-0.5.0-py3-none-any.whl
 ```
 
-Run `shardiokv doctor` to check your binary, CUDA runtime libraries, and Python connector imports. *(If you have not started `shardiokv serve` yet, `doctor` reporting that the daemon is not running is expected.)*
+Run `shardiokv doctor` to verify the binary, CUDA runtime discovery, and Python connector imports. *(If `shardiokv serve` is not running yet, `doctor` reporting no active daemon is expected.)*
 
 ---
 
-## 2. Pick Your Mode
+## 2. Walkthrough A: Verify External Caching & Engine Restart with vLLM
 
-| Goal | Command | Notes |
-|---|---|---|
-| Quick single-command trial with vLLM or SGLang | `shardiokv run -- vllm serve ...` | Starts a private temporary daemon; exits cleanly when the engine exits. |
-| Flat-VRAM long-context serving with vLLM | `shardiokv run --sparse -- vllm serve ...` | Keeps active GPU KV memory constant as context grows by spilling cold blocks to NVMe and retrieving relevant blocks on demand. |
-| Keep cache across engine restarts & inspect `shardiokv status` | `shardiokv serve` + `shardiokv run --attach -- ...` | Plain `shardiokv status` / `doctor` talk to the default `shardiokv serve` socket automatically. |
-| Transparent `llama.cpp` KV persistence across restarts (zero Python) | `shardiokv serve` + `shardiokv proxy --engine llamacpp` | Saves and restores `llama-server` slots automatically behind an OpenAI-compatible HTTP endpoint. |
-| Multi-tenant `cache_salt` from API keys in front of vLLM | `shardiokv proxy --engine vllm --salt-from-bearer` | Derives a non-reversible BLAKE3 `cache_salt` from `Authorization: Bearer <key>`. *(Cache isolation only — not client authentication.)* |
-
----
-
-## 3. Walkthrough A: Verify External Caching with vLLM
-
-To inspect live storage and hit counters with `shardiokv status`, run `shardiokv serve` in Terminal 1 and attach vLLM in Terminal 2:
+### Step 1 — Start the daemon and attach vLLM
 
 ```bash
-# Terminal 1: start the long-lived cache service (uses default socket & auto-creates 0600 token)
+# Terminal 1: start the long-lived cache daemon (auto-creates 0600 launch token)
 shardiokv serve --l1-mib 4096 --codec turboquant35
 ```
 
 ```bash
-# Terminal 2 (inside your vLLM Python environment): attach vLLM with zero JSON flags
-shardiokv run --attach -- vllm serve Qwen/Qwen3-0.6B --host 127.0.0.1 --port 8000
+# Terminal 2 (inside your vLLM Python venv): attach vLLM
+shardiokv run --attach -- vllm serve Qwen/Qwen3-0.6B \
+  --host 127.0.0.1 --port 8000 \
+  --no-enable-prefix-caching
 ```
 
+`--no-enable-prefix-caching` is for this verification only so vLLM loads from Shardio KV rather than answering from its own GPU prefix cache. Remove it in normal serving so GPU L1 handles hot hits first and Shardio KV catches evictions and restarts.
+
+### Step 2 — Send the same prefix twice and check `shardiokv status`
+
 ```bash
-# Terminal 3: check health and live metrics
-shardiokv doctor
+DOC=$(seq -s ' ' 1 1500)
+ask() {
+  curl -s http://127.0.0.1:8000/v1/completions \
+    -H 'content-type: application/json' \
+    -d "{\"model\":\"Qwen/Qwen3-0.6B\",\"prompt\":\"$DOC\n$1\",\"max_tokens\":16}" >/dev/null
+}
+ask "First number?"
+ask "Last number?"
 shardiokv status
 ```
 
-Send two `/v1/chat/completions` requests to `http://127.0.0.1:8000/v1/chat/completions` that share the same long system prompt (~1,500+ tokens) and ask different final questions, then run `shardiokv status` again and inspect `Stored` (raw vs. compressed bytes) and `Lookups`.
+`Lookups` reports external hits and `Stored` reports raw vs. compressed bytes in L1.
 
-> **Note:** An external `Lookups` hit only fires when vLLM needs to retrieve blocks from Shardio KV rather than its own on-GPU prefix cache. To force external retrieval during a quick test, start vLLM with `--no-enable-prefix-caching`.
->
-> If you used managed `shardiokv run -- ...` (without `--attach`), `shardiokv run` creates a private per-process socket and prints its path on startup; pass `--socket` and `--token-file` to `shardiokv status` to inspect that temporary daemon.
+### Step 3 — Restart only vLLM
+
+Stop vLLM in Terminal 2 (leaving `shardiokv serve` running in Terminal 1), start vLLM again with the same `shardiokv run --attach -- ...` command, and repeat `ask "Last number?"`. The hit count in `shardiokv status` increments again because the prefix blocks stayed in `shardiokv serve`.
+
+> If you run plain `shardiokv run -- ...` (without `--attach`), Shardio KV spawns a private ephemeral daemon on a per-process socket and removes it when the engine exits.
 
 ---
 
-## 4. Walkthrough B: Try `llama.cpp` Without Python
+## 3. Walkthrough B: Zero-Python `llama.cpp` Persistence Across Restarts
 
-This walkthrough requires only the native `shardiokv` binary and an unmodified `llama-server` (`v1.2.0+`), running under the same user account in three terminals. Replace `model.gguf` with your local GGUF path.
+Requires only the native `shardiokv` binary and an unmodified `llama-server` (`v1.2.0+`) under the same user account:
 
 ```bash
-# Terminal 1: start the cache service (passthrough stores llama.cpp slots bit-exact)
+# Terminal 1: passthrough stores llama.cpp slot snapshots bit-exact
 shardiokv serve --codec passthrough --l1-mib 4096
 ```
 
 ```bash
-# Terminal 2: start llama-server with slots enabled in a private 0700 directory
+# Terminal 2: start llama-server with a private 0700 slot directory
 mkdir -p "$HOME/.local/state/shardiokv/llama-slots" && chmod 0700 "$HOME/.local/state/shardiokv/llama-slots"
 llama-server -m model.gguf -ngl 99 -c 8192 -np 1 \
   --slots --slot-save-path "$HOME/.local/state/shardiokv/llama-slots" \
@@ -97,7 +88,7 @@ llama-server -m model.gguf -ngl 99 -c 8192 -np 1 \
 ```
 
 ```bash
-# Terminal 3: start the transparent streaming proxy in front of llama-server
+# Terminal 3: start the transparent streaming proxy
 shardiokv proxy \
   --listen 127.0.0.1:8080 \
   --upstream http://127.0.0.1:8081 \
@@ -107,27 +98,40 @@ shardiokv proxy \
   --salt-from-bearer
 ```
 
-Now test persistence across a **full cold server restart**:
+Verify cold-restart persistence:
 
-1. Point your OpenAI client at `http://127.0.0.1:8080/v1/chat/completions` with header `Authorization: Bearer tenant-a` and a long system message (`>= 128` bytes; ~1,500+ tokens recommended) plus Question 1. The response includes `X-Shardio-Cache-Status: MISS` and `X-Shardio-Cache-Saved: 1`.
-2. Stop and restart **only `llama-server`** in Terminal 2 (leaving `shardiokv serve` and `shardiokv proxy` running).
-3. Send Question 2 with the same system message and `Authorization: Bearer tenant-a`. Look for **`X-Shardio-Cache-Status: HIT`** in the response headers and `timings.cache_n > 0` in the response body.
-4. Inspect live Prometheus metrics at `http://127.0.0.1:8080/shardiokv/metrics`.
+1. Send a `/v1/chat/completions` request to `http://127.0.0.1:8080` with `Authorization: Bearer tenant-a` and a long system message (`>= 128` bytes; ~1,500+ tokens recommended). Response headers show `X-Shardio-Cache-Status: MISS` and `X-Shardio-Cache-Saved: 1`.
+2. Kill and restart **only `llama-server`** in Terminal 2.
+3. Repeat with a new user turn under the same system message and Bearer header. Response headers show **`X-Shardio-Cache-Status: HIT`** and `timings.cache_n > 0`.
+4. Scrape Prometheus metrics at `http://127.0.0.1:8080/shardiokv/metrics`.
 
-### Understanding `X-Shardio-Cache-Status`
+### `X-Shardio-Cache-Status` Headers
 
-- **`MISS`**: Prefix was not cached in Shardio KV; the proxy saved the resulting slot snapshot after the response.
-- **`HIT`**: Prefix was restored from Shardio KV into `llama-server` before forwarding the request.
-- **`HIT-RESIDENT`**: Prefix was already warm in the assigned `llama-server` slot (zero restore overhead).
-- **`BYPASS`**: Request was not a cacheable completion or its prefix was shorter than `--min-prefix-chars` (default `128`).
+- **`MISS`**: Prefix not cached; proxy saved the slot snapshot after the response.
+- **`HIT`**: Prefix restored from Shardio KV into `llama-server` before forwarding.
+- **`HIT-RESIDENT`**: Prefix already resident in the assigned `llama-server` slot.
+- **`BYPASS`**: Non-cacheable request or prefix shorter than `--min-prefix-chars` (default `128`).
 
-> **Important:** Use a distinct `--model-id` for each model file or incompatible quantization/context setup. If you run `llama-server -np 4`, pass `--slots 4` to `shardiokv proxy` so the proxy manages all four slots via LRU.
+> Use a distinct `--model-id` for each GGUF / quantization / context size. With `llama-server -np 4`, pass `--slots 4` to `shardiokv proxy`.
+
+---
+
+## 4. Mode Reference
+
+| Goal | Command | Key Behavior & Limits |
+|---|---|---|
+| Ephemeral external cache (vLLM / SGLang) | `shardiokv run -- vllm serve ...` | Private daemon exits with engine; zero cross-restart persistence. |
+| Persistent cache across engine restarts | `shardiokv serve` + `shardiokv run --attach -- ...` | Survives engine restarts while daemon runs; daemon restart clears L1 and L2 spill files. |
+| Bounded active GPU KV on long contexts (vLLM only) | `shardiokv run --sparse --l2-dir /path/on/nvme -- vllm serve ...` | Separate `CUSTOM` backend; **disables prefix caching** (no cross-request reuse); approximate retrieval with latency/recall tradeoffs. Pass `--l2-dir` on local NVMe/SSD so cold `.sseg` files do not land on tmpfs. |
+| Zero-Python `llama.cpp` slot persistence | `shardiokv serve --codec passthrough` + `shardiokv proxy --engine llamacpp` | Restores opaque slot snapshots across `llama-server` restarts. |
+| Per-tenant `cache_salt` from API keys (vLLM) | `shardiokv proxy --engine vllm --salt-from-bearer` | Derives a BLAKE3 `cache_salt` from `Authorization: Bearer <key>`. Cache namespace isolation only — authenticate clients upstream. |
 
 ---
 
 ## Next Steps
 
-- [Installation & systemd](install.md) — run `shardiokv serve` as a background user or system service.
-- [Engine Integrations](engines.md) — SGLang, TensorFold, TensorRT-LLM, MLX, and C-ABI details.
-- [Codecs, CUDA IPC & Tuning](codecs-and-tuning.md) — pick between `passthrough`, `fp8`, `turboquant35`, `turboquant25`, and calibrated `kvtc`.
-- [Benchmarks & Receipts](benchmarks.md) — live GPU numbers and sparse-offload tradeoffs.
+- [Installation & systemd](install.md) — user/system `systemd` units, GHCR container, source builds.
+- [Engine Integrations](engines.md) — SGLang HiCache L3, TensorFold, TensorRT-LLM, MLX, C-ABI, Keystone opt-in.
+- [Codecs, CUDA IPC & Tuning](codecs-and-tuning.md) — `passthrough`, `fp8`, `turboquant35`, `turboquant25`, calibrated `kvtc`, CUDA IPC.
+- [Security & Isolation](security-and-isolation.md) — peer UID, tokens, `cache_salt`, `--per-salt-mib`, `PURGE(Salt)`.
+- [Benchmarks & Receipts](benchmarks.md) — full hardware receipts and sparse-mode misses.
