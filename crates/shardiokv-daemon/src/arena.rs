@@ -150,6 +150,10 @@ pub struct KvArena {
     evictions_total: u64,
     quota_rejections_total: u64,
     l2_durable_recovered_chunks: u64,
+    l2_spills_total: u64,
+    l2_reads_total: u64,
+    freed_l1_since_trim: u64,
+    last_trim: Instant,
     encode_samples_us: Vec<u64>,
     decode_samples_us: Vec<u64>,
 }
@@ -218,6 +222,10 @@ impl KvArena {
             evictions_total: 0,
             quota_rejections_total: 0,
             l2_durable_recovered_chunks: 0,
+            l2_spills_total: 0,
+            l2_reads_total: 0,
+            freed_l1_since_trim: 0,
+            last_trim: Instant::now(),
             encode_samples_us: Vec::new(),
             decode_samples_us: Vec::new(),
         };
@@ -473,7 +481,16 @@ impl KvArena {
             .open(&wal_path)?;
         let prev_len = f.metadata()?.len();
         let encoded = encode_wal_op(op);
-        if let Err(e) = f.write_all(&encoded).and_then(|()| f.sync_data()) {
+        let write_ok = if matches!(op, WalOp::Del(_)) {
+            // Revocations/evictions must hit disk immediately before returning success.
+            f.write_all(&encoded).and_then(|()| f.sync_data())
+        } else {
+            // Steady-state L1->L2 Put records flush cleanly on WAL compaction & shutdown;
+            // avoiding per-chunk WAL fsync eliminates NVMe journal stalls while `.skv`
+            // files remain data-synced and recovery verifies every entry's size + BLAKE3.
+            f.write_all(&encoded)
+        };
+        if let Err(e) = write_ok {
             let _ = f.set_len(prev_len);
             return Err(ArenaError::Io(e));
         }
@@ -579,8 +596,11 @@ impl KvArena {
         if in_l1 {
             self.touch_l1(key);
         }
-        self.pinned_until
-            .insert(*key, Instant::now() + EXISTS_PIN_LEASE);
+        let now = Instant::now();
+        if self.pinned_until.len() > 1024 {
+            self.pinned_until.retain(|_, until| *until > now);
+        }
+        self.pinned_until.insert(*key, now + EXISTS_PIN_LEASE);
         true
     }
 
@@ -641,7 +661,10 @@ impl KvArena {
                 break;
             };
             if self.cfg.l2_dir.is_some() {
-                if self.spill_to_l2_inner(&oldest, true, true).is_err() {
+                // Skip per-chunk dir fsync on steady-state spills (`fsync_dir_now = false`):
+                // `compact_snapshot` and `flush_l1_to_l2` sync the directory, and recovery
+                // validates every `.skv` file's existence, size, and BLAKE3 digest.
+                if self.spill_to_l2_inner(&oldest, true, false).is_err() {
                     // On disk full (`ENOSPC`) or L2 I/O failure, fall back to clean L1 eviction
                     // so we never leave a ghost entry or fail the incoming L1 store.
                     let _ = self.remove_entry_inner(&oldest, false);
@@ -757,6 +780,7 @@ impl KvArena {
     ) {
         if ok {
             self.lookup_hits += 1;
+            self.l2_reads_total += 1;
         } else {
             self.lookup_misses += 1;
             if evict_corrupt
@@ -850,12 +874,16 @@ impl KvArena {
                 .collect(),
         };
         let mut freed = 0u64;
+        let mut freed_l1 = 0u64;
         let mut l2_modified = false;
         let mut first_io_err: Option<io::Error> = None;
         for k in &targets {
             match self.remove_entry_inner(k, false) {
                 Ok(Some(e)) => {
                     freed += e.compressed_bytes;
+                    if e.l1_payload.is_some() {
+                        freed_l1 += e.compressed_bytes;
+                    }
                     if e.l2_path.is_some() {
                         l2_modified = true;
                     }
@@ -873,6 +901,9 @@ impl KvArena {
             // Compact durable snapshot on purge so revoked salt hashes are scrubbed from disk
             // (not left in an older snapshot + WAL history).
             self.compact_snapshot()?;
+        }
+        if freed_l1 > 0 {
+            self.maybe_trim_allocator(0, Some(8 * 1024 * 1024));
         }
         if let Some(err) = first_io_err {
             return Err(ArenaError::Io(err));
@@ -900,6 +931,30 @@ impl KvArena {
             peer_bytes_received: 0,
             peer_errors: 0,
             peers_configured: 0,
+            process_rss_bytes: read_process_rss_bytes(),
+            l2_spills_total: self.l2_spills_total,
+            l2_reads_total: self.l2_reads_total,
+        }
+    }
+
+    /// Periodically asks glibc on Linux to return freed L1 heap arenas back to the OS so
+    /// `VmRSS` stays tightly bounded to `--l1-mib` during heavy L1->L2 spillover or purge churn.
+    fn maybe_trim_allocator(&mut self, newly_freed_l1: u64, force_threshold: Option<u64>) {
+        self.freed_l1_since_trim = self.freed_l1_since_trim.saturating_add(newly_freed_l1);
+        let should_trim = if let Some(thresh) = force_threshold {
+            self.freed_l1_since_trim >= thresh
+        } else {
+            self.freed_l1_since_trim >= 32 * 1024 * 1024
+                && self.last_trim.elapsed() >= Duration::from_secs(1)
+        };
+        if !should_trim {
+            return;
+        }
+        self.freed_l1_since_trim = 0;
+        self.last_trim = Instant::now();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        unsafe {
+            libc::malloc_trim(0);
         }
     }
 
@@ -1028,8 +1083,17 @@ impl KvArena {
         let write_res = (|| -> io::Result<()> {
             let mut file = open_exclusive_tmp(&tmp_path)?;
             file.write_all(&payload)?;
-            file.sync_data()?;
-            fadvise_dontneed(file.as_raw_fd());
+            if self.cfg.l2_durable {
+                // Durable L2: flush payload to NVMe before rename so crash recovery always sees
+                // complete `.skv` data, then drop clean pages from Linux page cache.
+                file.sync_data()?;
+                fadvise_dontneed(file.as_raw_fd());
+            } else {
+                // Ephemeral L2 overflow (deleted on restart): start non-blocking async NVMe
+                // writeback and advise DONTNEED without stalling on per-chunk fdatasync.
+                kick_async_writeback(file.as_raw_fd());
+                fadvise_dontneed(file.as_raw_fd());
+            }
             drop(file);
             fs::rename(&tmp_path, &final_path)?;
             if fsync_dir_now && self.cfg.l2_durable {
@@ -1050,6 +1114,7 @@ impl KvArena {
         }
         self.l1_used_bytes = self.l1_used_bytes.saturating_sub(comp_bytes);
         self.l2_used_bytes += comp_bytes;
+        self.l2_spills_total += 1;
         self.l2_lru.push_back(*key);
 
         if append_wal && self.cfg.l2_durable {
@@ -1068,6 +1133,7 @@ impl KvArena {
                 let _ = fs::remove_file(&final_path);
                 self.l2_lru.retain(|k| k != key);
                 self.l2_used_bytes = self.l2_used_bytes.saturating_sub(comp_bytes);
+                self.l2_spills_total = self.l2_spills_total.saturating_sub(1);
                 self.l1_used_bytes += comp_bytes;
                 if let Some(entry) = self.entries.get_mut(key) {
                     entry.l2_path = None;
@@ -1076,6 +1142,8 @@ impl KvArena {
                 return Err(e);
             }
         }
+        drop(prev_payload);
+        self.maybe_trim_allocator(comp_bytes, None);
         Ok(())
     }
 
@@ -1102,6 +1170,7 @@ impl KvArena {
         self.pinned_until.remove(key);
         if entry.l1_payload.is_some() {
             self.l1_used_bytes = self.l1_used_bytes.saturating_sub(entry.compressed_bytes);
+            self.maybe_trim_allocator(entry.compressed_bytes, None);
         }
         let had_l2 = entry.l2_path.is_some();
         if had_l2 {
@@ -1371,8 +1440,10 @@ fn read_bounded_nofollow(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
             ),
         ));
     }
+    let fd = file.as_raw_fd();
     let mut raw = Vec::with_capacity(meta.len() as usize);
     file.take(max_bytes + 1).read_to_end(&mut raw)?;
+    fadvise_dontneed(fd);
     if raw.len() as u64 > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1447,6 +1518,41 @@ fn fadvise_dontneed(fd: i32) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = fd;
+}
+
+fn kick_async_writeback(fd: i32) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let _ = libc::sync_file_range(fd, 0, 0, libc::SYNC_FILE_RANGE_WRITE);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = fd;
+}
+
+/// Reads current process resident set size (RSS) in bytes from `/proc/self/statm` on Linux.
+pub fn read_process_rss_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(raw) = fs::read_to_string("/proc/self/statm") else {
+            return 0;
+        };
+        let Some(rss_pages) = raw
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            return 0;
+        };
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0 {
+            return 0;
+        }
+        rss_pages.saturating_mul(page_size as u64)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
 }
 
 fn median(samples: &[u64]) -> u64 {
@@ -1818,5 +1924,57 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn nvme_spill_counters_rss_metric_and_pinned_lease_pruning() {
+        let dir = temp_l2_dir("nvme_counters_rss");
+        let md = [7u8; 32];
+        let mut arena = KvArena::new(ArenaConfig {
+            l1_capacity_bytes: 1024,
+            per_salt_quota_bytes: None,
+            l2_dir: Some(dir.clone()),
+            l2_max_bytes: Some(8192),
+            l2_durable: false,
+            retention: RetentionMode::Standard,
+        })
+        .unwrap();
+
+        // Insert 4 chunks into a 1 KiB L1 -> 3 spill to ephemeral L2 NVMe without fsync storms.
+        let keys: Vec<ChunkKey> = (0u8..4).map(|i| ChunkKey([i + 1; 32])).collect();
+        for (i, &k) in keys.iter().enumerate() {
+            arena
+                .insert(k, b"tenant-nvme", md, make_chunk(0x40 + i as u8, 1024))
+                .unwrap();
+        }
+        let m1 = arena.metrics();
+        assert_eq!(m1.l1_used_bytes, 1024);
+        assert_eq!(m1.l2_used_bytes, 3072);
+        assert_eq!(m1.l2_spills_total, 3);
+        assert_eq!(m1.l2_reads_total, 0);
+        #[cfg(target_os = "linux")]
+        assert!(m1.process_rss_bytes > 0);
+
+        // Read all 3 spilled chunks back from L2 -> increments l2_reads_total to 3.
+        for &k in &keys[0..3] {
+            let got = arena.get(&k).unwrap().expect("spilled chunk readable");
+            assert_eq!(got.payload.len(), 1024);
+        }
+        let m2 = arena.metrics();
+        assert_eq!(m2.l2_reads_total, 3);
+        assert_eq!(m2.lookup_hits, 3);
+
+        // Verify expired pinned_until leases are pruned once map exceeds 1024 entries.
+        let past = Instant::now() - Duration::from_secs(60);
+        for i in 0u32..1100 {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&i.to_le_bytes());
+            arena.pinned_until.insert(ChunkKey(raw), past);
+        }
+        assert!(arena.pinned_until.len() > 1024);
+        assert!(arena.contains_and_pin(&keys[3]));
+        assert_eq!(arena.pinned_until.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1098,11 +1098,14 @@ fn dispatch(
             // remote promotion from repopulating revoked chunks.
             let purge_gen_before = shared.purge_gen.load(Ordering::Acquire);
 
-            // 1. Fetch all compressed chunks from the local arena first, validating pools & expected sizes.
+            // 1. Plan local L1/L2 reads under the lock, then execute L2 NVMe reads lock-free
+            // in parallel across Rayon workers so NVMe latency never stalls concurrent RPCs.
             let mut slots: Vec<Option<(shardiokv_core::TransferSpec, EncodedChunk)>> =
                 vec![None; transfers.len()];
             let mut expected_sizes: Vec<usize> = vec![0; transfers.len()];
             let mut missing_transfers: Vec<(usize, shardiokv_core::TransferSpec)> = Vec::new();
+            let mut l2_jobs: Vec<(usize, shardiokv_core::TransferSpec, crate::arena::ReadPlan)> =
+                Vec::new();
             {
                 let mut st = shared.state.lock().unwrap();
                 for (idx, tr) in transfers.into_iter().enumerate() {
@@ -1114,20 +1117,78 @@ fn dispatch(
                     };
                     let slot_bytes = reg.slot_bytes.unwrap_or(default_slot_bytes);
                     expected_sizes[idx] = tr.slot_ids.len().saturating_mul(slot_bytes);
-                    match st.arena.get(&tr.key) {
-                        Ok(Some(c)) => {
-                            slots[idx] = Some((tr, c));
+                    match st.arena.plan_read(&tr.key) {
+                        Some(crate::arena::ReadPlan::L1 { chunk, .. }) => {
+                            slots[idx] = Some((tr, chunk));
                         }
-                        Ok(None) => {
+                        Some(plan @ crate::arena::ReadPlan::L2 { .. }) => {
+                            l2_jobs.push((idx, tr, plan));
+                        }
+                        None => {
+                            st.arena.record_miss();
                             missing_transfers.push((idx, tr));
                         }
-                        Err(e) => {
-                            return WireResponse::Error {
-                                code: "arena_get_failed".into(),
-                                message: e.to_string(),
-                            };
+                    }
+                }
+            }
+
+            if !l2_jobs.is_empty() {
+                let l2_results: Vec<_> = l2_jobs
+                    .into_par_iter()
+                    .map(|(idx, tr, plan)| {
+                        let crate::arena::ReadPlan::L2 {
+                            key,
+                            path,
+                            codec,
+                            channel,
+                            raw_bytes,
+                            compressed_bytes,
+                            payload_blake3,
+                            ..
+                        } = plan
+                        else {
+                            unreachable!("only ReadPlan::L2 queued in l2_jobs");
+                        };
+                        let res = crate::arena::execute_l2_read(
+                            &path,
+                            codec,
+                            channel,
+                            raw_bytes,
+                            compressed_bytes,
+                            payload_blake3,
+                        );
+                        (idx, tr, key, payload_blake3, res)
+                    })
+                    .collect();
+
+                let mut first_io_err: Option<String> = None;
+                {
+                    let mut st = shared.state.lock().unwrap();
+                    for (idx, tr, key, payload_blake3, res) in l2_results {
+                        match res {
+                            Ok(Some(chunk)) => {
+                                st.arena.complete_l2_read(&key, payload_blake3, true, false);
+                                slots[idx] = Some((tr, chunk));
+                            }
+                            Ok(None) => {
+                                st.arena.complete_l2_read(&key, payload_blake3, false, true);
+                                missing_transfers.push((idx, tr));
+                            }
+                            Err(e) => {
+                                st.arena
+                                    .complete_l2_read(&key, payload_blake3, false, false);
+                                if first_io_err.is_none() {
+                                    first_io_err = Some(e.to_string());
+                                }
+                            }
                         }
                     }
+                }
+                if let Some(msg) = first_io_err {
+                    return WireResponse::Error {
+                        code: "arena_get_failed".into(),
+                        message: msg,
+                    };
                 }
             }
 

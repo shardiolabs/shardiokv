@@ -160,6 +160,18 @@ class VllmReqTransfer:
 
 
 @dataclass
+class _InflightPrefillReq:
+    """Scheduler-side tracking for multi-step chunked prefill and PP>=2 microbatches."""
+
+    req_id: str
+    token_ids: List[int]
+    group_block_ids: List[List[int]]
+    cache_salt: bytes
+    saved_end_chunk: int
+    total_prompt_chunks: int
+
+
+@dataclass
 class ShardioKVConnectorMetadata(KVConnectorMetadata):
     requests: List[VllmReqTransfer] = field(default_factory=list)
 
@@ -572,6 +584,8 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._async_loaded_chunks: Dict[str, Tuple[int, bytes]] = {}
         self._requests_skip_store: set[str] = set()
         self._req_salts: Dict[str, bytes] = {}
+        self._inflight_prefill_reqs: Dict[str, _InflightPrefillReq] = {}
+        self._max_tracked_reqs: int = 4096
         self._load_error_block_ids: set[int] = set()
         self._finished_recving: set[str] = set()
         self._failed_recving: set[str] = set()
@@ -1172,11 +1186,13 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             if req_id is not None:
                 if ext_chunks > 0:
                     self._req_load_ranges[req_id] = (local_chunks, matched_chunks, salt)
+                    self._bound_tracking_map(self._req_load_ranges)
                 else:
                     self._req_load_ranges.pop(req_id, None)
                     if matched_chunks >= max_chunks and local_tokens > 0:
                         # Already present in both local GPU prefix cache and shardiokv-daemon; skip redundant re-save.
                         self._requests_skip_store.add(req_id)
+                self._bound_tracking_map(self._req_salts)
 
         is_async_load = bool(ext_chunks > 0 and self._is_multi_group)
         if os.environ.get("SHARDIOKV_DEBUG"):
@@ -1189,12 +1205,43 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return new_matched, is_async_load
 
+    def _clear_req_state(self, req_id: str) -> None:
+        """Release all per-request scheduler tracking entries on finish, abort, or preemption."""
+        self._req_salts.pop(req_id, None)
+        self._req_load_ranges.pop(req_id, None)
+        self._requests_need_load.pop(req_id, None)
+        self._requests_skip_store.discard(req_id)
+        self._async_pending_loads.pop(req_id, None)
+        self._async_loaded_chunks.pop(req_id, None)
+        self._inflight_prefill_reqs.pop(req_id, None)
+
+    def _bound_tracking_map(self, mapping: Dict[str, Any]) -> None:
+        while len(mapping) > self._max_tracked_reqs:
+            oldest = next(iter(mapping))
+            mapping.pop(oldest, None)
+
+    def request_finished(
+        self,
+        request: Any,
+        block_ids: List[int],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Release per-request scheduler tracking state when a request finishes or aborts."""
+        _ = block_ids
+        req_id = getattr(request, "request_id", None)
+        if req_id is not None:
+            self._clear_req_state(str(req_id))
+        return False, None
+
     def request_finished_all_groups(
         self,
         request: Any,
         block_ids: Tuple[List[int], ...],
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
         """SupportsHMA hook: saves dispatch before returning from wait_for_save()."""
+        _ = block_ids
+        req_id = getattr(request, "request_id", None)
+        if req_id is not None:
+            self._clear_req_state(str(req_id))
         return False, None
 
     def update_state_after_alloc(
@@ -1252,6 +1299,14 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         if scheduler_output is None:
             return meta
 
+        # Reclaim per-request tracking for finished or preempted requests before scheduling.
+        for done_id in getattr(scheduler_output, "finished_req_ids", None) or ():
+            self._clear_req_state(str(done_id))
+        for preempt_id in getattr(scheduler_output, "preempted_req_ids", None) or ():
+            self._clear_req_state(str(preempt_id))
+
+        num_sched_map = getattr(scheduler_output, "num_scheduled_tokens", None)
+
         for new_req in scheduler_output.scheduled_new_reqs:
             token_ids = list(new_req.prompt_token_ids or [])
             group_block_ids = [list(g) for g in new_req.block_ids]
@@ -1261,16 +1316,27 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 if self._attn_group_id < len(group_block_ids)
                 else 0
             )
-            total_chunks = min(len(token_ids) // self.chunk_tokens, attn_cap)
+            total_prompt_chunks = len(token_ids) // self.chunk_tokens
+            has_step_sched = isinstance(num_sched_map, dict) and req_id in num_sched_map
+            step_sched_tok = int(num_sched_map[req_id]) if has_step_sched else len(token_ids)
+
             if req_id in self._async_loaded_chunks:
                 loaded_end, salt = self._async_loaded_chunks.pop(req_id)
                 self._req_salts.pop(req_id, None)
                 self._requests_skip_store.discard(req_id)
-                # If async load failed and vLLM reset num_computed_tokens to 0 for recompute,
-                # save all chunks 0..total_chunks after forward instead of skipping loaded_end.
-                computed_tok = getattr(new_req, "num_computed_tokens", loaded_end * self.chunk_tokens)
-                store_start = 0 if int(computed_tok) == 0 else min(loaded_end, total_chunks)
-                if total_chunks > store_start:
+                computed_tok = int(
+                    getattr(new_req, "num_computed_tokens", loaded_end * self.chunk_tokens) or 0
+                )
+                step_end_tok = (
+                    min(len(token_ids), computed_tok + step_sched_tok)
+                    if has_step_sched
+                    else len(token_ids)
+                )
+                step_end_chunk = min(step_end_tok // self.chunk_tokens, total_prompt_chunks, attn_cap)
+                # If async load failed and vLLM reset num_computed_tokens to 0 (or local prefix),
+                # re-save from computed_tok // chunk_tokens instead of skipping loaded_end.
+                store_start = min(loaded_end, computed_tok // self.chunk_tokens, step_end_chunk)
+                if step_end_chunk > store_start:
                     meta.requests.append(
                         VllmReqTransfer(
                             req_id=req_id,
@@ -1280,16 +1346,41 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             load_start_chunk=0,
                             load_chunks=0,
                             store_start_chunk=store_start,
-                            total_chunks=total_chunks,
+                            total_chunks=step_end_chunk,
                             is_async_load=False,
                         )
                     )
+                if step_end_chunk < total_prompt_chunks:
+                    self._inflight_prefill_reqs[req_id] = _InflightPrefillReq(
+                        req_id=req_id,
+                        token_ids=token_ids,
+                        group_block_ids=[list(g) for g in group_block_ids],
+                        cache_salt=salt,
+                        saved_end_chunk=max(store_start, step_end_chunk),
+                        total_prompt_chunks=total_prompt_chunks,
+                    )
+                    self._bound_tracking_map(self._inflight_prefill_reqs)
+                else:
+                    self._inflight_prefill_reqs.pop(req_id, None)
             elif req_id in self._requests_need_load:
                 load_start, load_end, salt = self._requests_need_load.pop(req_id)
                 self._req_salts.pop(req_id, None)
                 self._requests_skip_store.discard(req_id)
                 load_end = min(load_end, attn_cap)
-                if load_end > load_start or total_chunks > load_end:
+                computed_before = max(
+                    int(getattr(new_req, "num_computed_tokens", 0) or 0),
+                    load_end * self.chunk_tokens,
+                )
+                step_end_tok = (
+                    min(len(token_ids), computed_before + step_sched_tok)
+                    if has_step_sched
+                    else len(token_ids)
+                )
+                step_end_chunk = max(
+                    load_end,
+                    min(step_end_tok // self.chunk_tokens, total_prompt_chunks, attn_cap),
+                )
+                if load_end > load_start or step_end_chunk > load_end:
                     meta.requests.append(
                         VllmReqTransfer(
                             req_id=req_id,
@@ -1299,16 +1390,36 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             load_start_chunk=min(load_start, load_end),
                             load_chunks=load_end,
                             store_start_chunk=load_end,
-                            total_chunks=total_chunks,
+                            total_chunks=step_end_chunk,
                             is_async_load=False,
                         )
                     )
+                if step_end_chunk < total_prompt_chunks:
+                    self._inflight_prefill_reqs[req_id] = _InflightPrefillReq(
+                        req_id=req_id,
+                        token_ids=token_ids,
+                        group_block_ids=[list(g) for g in group_block_ids],
+                        cache_salt=salt,
+                        saved_end_chunk=step_end_chunk,
+                        total_prompt_chunks=total_prompt_chunks,
+                    )
+                    self._bound_tracking_map(self._inflight_prefill_reqs)
+                else:
+                    self._inflight_prefill_reqs.pop(req_id, None)
             else:
                 salt = self._req_salts.pop(req_id, self._extract_salt(new_req))
                 if req_id in self._requests_skip_store:
                     self._requests_skip_store.discard(req_id)
+                    self._inflight_prefill_reqs.pop(req_id, None)
                     continue
-                if total_chunks > 0:
+                computed_before = int(getattr(new_req, "num_computed_tokens", 0) or 0)
+                step_end_tok = (
+                    min(len(token_ids), computed_before + step_sched_tok)
+                    if has_step_sched
+                    else len(token_ids)
+                )
+                step_end_chunk = min(step_end_tok // self.chunk_tokens, total_prompt_chunks, attn_cap)
+                if step_end_chunk > 0:
                     meta.requests.append(
                         VllmReqTransfer(
                             req_id=req_id,
@@ -1318,10 +1429,85 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             load_start_chunk=0,
                             load_chunks=0,
                             store_start_chunk=0,
-                            total_chunks=total_chunks,
+                            total_chunks=step_end_chunk,
                             is_async_load=False,
                         )
                     )
+                if step_end_chunk < total_prompt_chunks:
+                    self._inflight_prefill_reqs[req_id] = _InflightPrefillReq(
+                        req_id=req_id,
+                        token_ids=token_ids,
+                        group_block_ids=[list(g) for g in group_block_ids],
+                        cache_salt=salt,
+                        saved_end_chunk=step_end_chunk,
+                        total_prompt_chunks=total_prompt_chunks,
+                    )
+                    self._bound_tracking_map(self._inflight_prefill_reqs)
+                else:
+                    self._inflight_prefill_reqs.pop(req_id, None)
+
+        # Continue saving subsequent chunked-prefill / PP>=2 microbatch steps for in-flight prompts.
+        cached_reqs = getattr(scheduler_output, "scheduled_cached_reqs", None)
+        if cached_reqs is not None and self._inflight_prefill_reqs:
+            cached_ids = getattr(cached_reqs, "req_ids", None) or ()
+            new_blocks_list = getattr(cached_reqs, "new_block_ids", None) or ()
+            num_comp_list = getattr(cached_reqs, "num_computed_tokens", None) or ()
+            resumed_flags = getattr(cached_reqs, "resumed_from_preemption", None)
+            resumed_set = getattr(cached_reqs, "resumed_req_ids", None)
+            for idx, req_id in enumerate(cached_ids):
+                st = self._inflight_prefill_reqs.get(req_id)
+                if st is None:
+                    continue
+                is_resumed = False
+                if isinstance(resumed_set, (set, frozenset)) and req_id in resumed_set:
+                    is_resumed = True
+                elif isinstance(resumed_flags, (list, tuple)) and idx < len(resumed_flags):
+                    is_resumed = bool(resumed_flags[idx])
+                comp_before = int(num_comp_list[idx]) if idx < len(num_comp_list) else 0
+                if idx < len(new_blocks_list) and new_blocks_list[idx] is not None:
+                    incoming = new_blocks_list[idx]
+                    if is_resumed:
+                        st.group_block_ids = [list(g) for g in incoming]
+                        st.saved_end_chunk = min(st.saved_end_chunk, comp_before // self.chunk_tokens)
+                    else:
+                        while len(st.group_block_ids) < len(incoming):
+                            st.group_block_ids.append([])
+                        for gid, added in enumerate(incoming):
+                            if added:
+                                st.group_block_ids[gid].extend(added)
+                step_sched = (
+                    int(num_sched_map.get(req_id, 0))
+                    if isinstance(num_sched_map, dict)
+                    else 0
+                )
+                attn_cap = (
+                    len(st.group_block_ids[self._attn_group_id]) // self._chunk_blocks
+                    if self._attn_group_id < len(st.group_block_ids)
+                    else 0
+                )
+                step_end_tok = min(len(st.token_ids), comp_before + step_sched)
+                step_end_chunk = min(
+                    step_end_tok // self.chunk_tokens,
+                    st.total_prompt_chunks,
+                    attn_cap,
+                )
+                if step_end_chunk > st.saved_end_chunk:
+                    meta.requests.append(
+                        VllmReqTransfer(
+                            req_id=req_id,
+                            token_ids=st.token_ids,
+                            group_block_ids=[list(g) for g in st.group_block_ids],
+                            cache_salt=st.cache_salt,
+                            load_start_chunk=0,
+                            load_chunks=0,
+                            store_start_chunk=st.saved_end_chunk,
+                            total_chunks=step_end_chunk,
+                            is_async_load=False,
+                        )
+                    )
+                    st.saved_end_chunk = step_end_chunk
+                if st.saved_end_chunk >= st.total_prompt_chunks:
+                    self._inflight_prefill_reqs.pop(req_id, None)
 
         self._requests_need_load.clear()
         return meta
