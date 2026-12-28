@@ -1,9 +1,10 @@
 # Installing Shardio KV
 
-Shardio KV ships two clean, independent components:
+Install the native Shardio KV binary on Linux `x86_64` or `aarch64` (glibc `>= 2.35`). It includes the cache service (`shardiokv serve`), one-command launcher (`shardiokv run`), streaming proxy (`shardiokv proxy`), diagnostics (`shardiokv doctor`), C-ABI library (`libshardiokv_client.so` + `shardiokv.h`), and C++17 `llama.cpp` slot CLI (`shardiokv-llamacpp-slot`).
 
-1. **Native Linux CLI & daemon** (`shardiokv`, `shardiokv-daemon` compat alias, `libshardiokv_client.so`, `include/shardiokv.h`, `shardiokv-llamacpp-slot`, and `systemd` service units) — zero Python dependency, glibc `>= 2.35` (`x86_64` and `aarch64`).
-2. **Zero-ABI pure-Python wheel** (`shardiokv`) — stdlib-only connectors for vLLM, SGLang, NVIDIA TensorRT-LLM, `llama.cpp`, `TensorFold`, and `MLX`, plus the `shardiokv-calibrate` CLI.
+If you use **vLLM** or **SGLang**, install the pure-Python connector wheel (`shardiokv`, requires Python `3.10+`) inside the Python environment that runs your engine. **The `llama.cpp` proxy works without Python.**
+
+The installer leaves your existing inference engines, model files, and GPU drivers untouched.
 
 ---
 
@@ -49,7 +50,7 @@ See [examples/systemd/daemon.env.example](../../examples/systemd/daemon.env.exam
 
 ```bash
 # Install a pinned release
-curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.2.0/install.sh | sh -s -- --version v0.2.0
+curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.4.0/install.sh | sh -s -- --version v0.4.0
 
 # Clean uninstall (removes binaries, library, header, and unit; keeps state dirs)
 curl -fsSL https://github.com/shardiolabs/shardiokv/releases/latest/download/install.sh | sh -s -- --uninstall
@@ -62,14 +63,12 @@ curl -fsSL https://github.com/shardiolabs/shardiokv/releases/latest/download/ins
 Install into your engine's Python virtual environment (`vllm`, `sglang`, `tensorrt_llm`, `mlx-lm`, or a dedicated orchestration venv). Because `shardiokv` has **zero compiled extensions and zero required dependencies**, it never touches PyTorch, CUDA, or NumPy versions.
 
 ```bash
-# From a GitHub release wheel (recommended until published on PyPI)
-pip install --no-deps https://github.com/shardiolabs/shardiokv/releases/latest/download/shardiokv-0.4.0-py3-none-any.whl
+# Install from the pinned GitHub release wheel (Python 3.10+, inside your engine venv)
+python -m pip install --no-deps \
+  https://github.com/shardiolabs/shardiokv/releases/download/v0.4.0/shardiokv-0.4.0-py3-none-any.whl
 
-# Or once published to PyPI:
-pip install shardiokv
-
-# Optional: install KVTC calibration dependencies (numpy, torch, transformers)
-pip install "shardiokv[calibrate]"
+# Optional: install KVTC calibration dependencies from a source checkout (numpy, torch, transformers)
+python -m pip install ".[calibrate]"
 ```
 
 Verify imports:
@@ -92,7 +91,7 @@ docker run --rm shardiokv:local --version
 Or pull a multi-arch (`linux/amd64`, `linux/arm64`) image from GHCR once published:
 
 ```bash
-docker pull ghcr.io/shardiolabs/shardiokv:v0.2.0
+docker pull ghcr.io/shardiolabs/shardiokv:v0.4.0
 ```
 
 Mount a shared `0700` runtime directory so host or sidecar engine containers can reach `shardiokv.sock` and `launch.token`:

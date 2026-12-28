@@ -11,8 +11,8 @@ below states explicitly what was proved live on GPU vs. unit-tested.
 ### Live-GPU Verified (`RTX 4090 Laptop`, Frozen `Qwen3-0.6B`, `Fp8E4m3`)
 - **Phase 2 Constant-VRAM Sparse Offload (`ShardioSparseCache` + packed `.sseg` NVMe segments + per-head excess-margin `Super-Box`/`DC-Box` + staggered async NVMe prefetch)**:
   - **32K**: `3,584.0 MiB → 147.7 MiB` active GPU KV (**`24.3×`**), `5,327.0 MiB → 2,191.0 MiB` peak GPU VRAM (`-58.9%`), `p99` latency `511.7 ms → 110.3 ms` (`4.64×` reduction vs sync refresh), `3/4` needles + `multihop=True` + `absent=True`.
-  - **64K**: **`147.3 MiB`** flat GPU KV (**`48.6×`** vs 7.17 GiB Full-KV), `2,191.0 MiB` flat peak VRAM, `98.82%` pruning, `25.1 tok/s`, `p99 = 83.9 ms`.
-  - **128K**: **`147.1 MiB`** flat GPU KV (**`97.5×`** vs 14.34 GiB Full-KV), `2,191.0 MiB` flat peak VRAM, `99.41%` pruning, `21.9 tok/s`, `7.25 GiB` cold `0600` NVMe (`1.97×`).
+  - **64K**: **`147.3 MiB`** flat GPU KV (**`48.6×`** vs `7,168 MiB` / `7.0 GiB` theoretical Full-KV), `2,191.0 MiB` flat peak VRAM, `98.82%` pruning, `25.1 tok/s`, `p99 = 83.9 ms`.
+  - **128K**: **`147.1 MiB`** flat GPU KV (**`97.5×`** vs `14,336 MiB` / `14.0 GiB` theoretical Full-KV), `2,191.0 MiB` flat peak VRAM, `99.41%` pruning, `21.9 tok/s`, `7,252.9 MiB` (`7.08 GiB`) cold `0600` NVMe (`1.97×`).
   - Verified automatically via `benchmarks/verify_receipts.py` against `benchmarks/receipts/phase2_live_receipt.json`.
 - **vLLM `CUDA IPC` opt-in fast path**: `CudaIpcPool` + `use_cuda_ipc` wired into `ShardioKVConnector` with automatic fallback to `MemfdPool`.
 - **`shardiokv proxy` upgrades**: multi-slot LRU manager (`--slots <N>`) for concurrent `llama-server -np N` and built-in Prometheus 0.0.4 `/shardiokv/metrics` endpoint (verified in CI E2E tests).

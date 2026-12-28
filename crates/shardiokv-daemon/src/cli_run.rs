@@ -84,12 +84,19 @@ pub(crate) fn run_usage() -> &'static str {
      \n\
      Examples:\n\
        shardiokv run -- vllm serve Qwen/Qwen3-8B\n\
+       shardiokv run --sparse -- vllm serve Qwen/Qwen3-8B --max-model-len 131072\n\
        shardiokv run --codec fp8 --l1-mib 4096 -- python3 -m sglang.launch_server --model-path Qwen/Qwen3-8B\n\
        shardiokv run --attach -- vllm serve Qwen/Qwen3-8B\n\
        shardiokv run --dry-run -- vllm serve Qwen/Qwen3-8B\n\
      \n\
      Options:\n\
-       --codec <name>                passthrough | fp8 | turboquant35 | turboquant25 | kvtc (default: turboquant35)\n\
+       --sparse                      Enable constant-VRAM sparse offload for long contexts (vLLM)\n\
+       --sparse-sink <N>             Initial sink tokens kept on GPU in --sparse mode (default: 64)\n\
+       --sparse-recent <N>           Recent sliding-window tokens kept on GPU in --sparse mode (default: 512)\n\
+       --sparse-max-blocks <N>       Max retrieved cold blocks per layer in --sparse mode (default: 48)\n\
+       --sparse-refresh <N>          Async NVMe refresh cadence in decode steps (default: 8)\n\
+       --kv-cache-mib <N>            vLLM --kv-cache-memory-bytes pool size in --sparse mode (default: 512)\n\
+       --codec <name>                passthrough | fp8 | turboquant35 | turboquant25 | kvtc (default: turboquant35; fp8 with --sparse)\n\
        --l1-mib <N>                  L1 DRAM capacity in MiB (default: 1024)\n\
        --per-salt-mib <N>            Synchronous per-salt quota cap in MiB\n\
        --l2-dir <path>               Optional L2 NVMe spillover directory\n\
@@ -165,6 +172,30 @@ pub(crate) struct InjectionPlan {
     pub(crate) notes: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SparseRunOpts {
+    pub(crate) enabled: bool,
+    pub(crate) sink_tokens: usize,
+    pub(crate) recent_window: usize,
+    pub(crate) max_cold_blocks: usize,
+    pub(crate) refresh_interval: usize,
+    pub(crate) kv_cache_mib: u64,
+}
+
+impl Default for SparseRunOpts {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            sink_tokens: 64,
+            recent_window: 512,
+            max_cold_blocks: 48,
+            refresh_interval: 8,
+            kv_cache_mib: 512,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_injection_plan(
     engine: EngineKind,
     cmd: &[String],
@@ -173,6 +204,7 @@ pub(crate) fn build_injection_plan(
     codec: CodecId,
     chunk_blocks: usize,
     slot_dir: Option<&Path>,
+    sparse: SparseRunOpts,
 ) -> InjectionPlan {
     let mut argv = cmd.to_vec();
     let mut extra_env: Vec<(String, String)> = Vec::new();
@@ -180,6 +212,42 @@ pub(crate) fn build_injection_plan(
     let wire_codec = codec_wire_name(codec);
 
     match engine {
+        EngineKind::Vllm if sparse.enabled => {
+            if has_flag(&argv, "--attention-backend") {
+                notes.push("keeping existing --attention-backend from command line".to_owned());
+            } else {
+                argv.push("--attention-backend".to_owned());
+                argv.push("CUSTOM".to_owned());
+            }
+            if !has_flag(&argv, "--no-enable-prefix-caching")
+                && !has_flag(&argv, "--enable-prefix-caching")
+            {
+                argv.push("--no-enable-prefix-caching".to_owned());
+            }
+            if has_flag(&argv, "--kv-cache-memory-bytes") {
+                notes.push("keeping existing --kv-cache-memory-bytes from command line".to_owned());
+            } else {
+                argv.push("--kv-cache-memory-bytes".to_owned());
+                argv.push((sparse.kv_cache_mib * 1024 * 1024).to_string());
+            }
+            extra_env.push(("SHARDIOKV_SPARSE".to_owned(), "1".to_owned()));
+            extra_env.push((
+                "SHARDIOKV_SPARSE_SINK".to_owned(),
+                sparse.sink_tokens.to_string(),
+            ));
+            extra_env.push((
+                "SHARDIOKV_SPARSE_RECENT".to_owned(),
+                sparse.recent_window.to_string(),
+            ));
+            extra_env.push((
+                "SHARDIOKV_SPARSE_MAX_BLOCKS".to_owned(),
+                sparse.max_cold_blocks.to_string(),
+            ));
+            extra_env.push((
+                "SHARDIOKV_SPARSE_REFRESH".to_owned(),
+                sparse.refresh_interval.to_string(),
+            ));
+        }
         EngineKind::Vllm => {
             if has_flag(&argv, "--kv-transfer-config") {
                 notes.push("keeping existing --kv-transfer-config from command line".to_owned());
@@ -326,8 +394,15 @@ fn resolve_engine_python(cmd0: &str) -> Option<PathBuf> {
     None
 }
 
-fn run_python_preflight(engine: EngineKind, cmd0: &str) -> Result<(), String> {
+fn run_python_preflight(
+    engine: EngineKind,
+    cmd0: &str,
+    sparse_enabled: bool,
+) -> Result<(), String> {
     let module = match engine {
+        EngineKind::Vllm if sparse_enabled => {
+            "shardiokv_vllm.plugin, shardiokv_vllm.sparse_backend"
+        }
         EngineKind::Vllm => "shardiokv_vllm.connector",
         EngineKind::Sglang => "shardiokv_sglang.hicache",
         _ => return Ok(()),
@@ -373,7 +448,9 @@ fn ephemeral_run_dir() -> PathBuf {
 }
 
 pub(crate) fn run_wrapper(args: &[String]) {
+    let mut codec_explicit = false;
     let mut codec = CodecId::TurboQuant35;
+    let mut sparse = SparseRunOpts::default();
     let mut l1_mib: u64 = 1024;
     let mut per_salt_mib: Option<u64> = None;
     let mut l2_dir: Option<PathBuf> = None;
@@ -401,8 +478,50 @@ pub(crate) fn run_wrapper(args: &[String]) {
                 cmd_start = Some(i + 1);
                 break;
             }
+            "--sparse" => sparse.enabled = true,
+            "--sparse-sink" => {
+                i += 1;
+                sparse.sink_tokens = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&v| v >= 16)
+                    .unwrap_or(64);
+            }
+            "--sparse-recent" => {
+                i += 1;
+                sparse.recent_window = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&v| v >= 32)
+                    .unwrap_or(512);
+            }
+            "--sparse-max-blocks" => {
+                i += 1;
+                sparse.max_cold_blocks = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&v| v >= 1)
+                    .unwrap_or(48);
+            }
+            "--sparse-refresh" => {
+                i += 1;
+                sparse.refresh_interval = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&v| v >= 1)
+                    .unwrap_or(8);
+            }
+            "--kv-cache-mib" => {
+                i += 1;
+                sparse.kv_cache_mib = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&v| v >= 16)
+                    .unwrap_or(512);
+            }
             "--codec" => {
                 i += 1;
+                codec_explicit = true;
                 codec = match args.get(i).map(String::as_str) {
                     Some("passthrough") => CodecId::Passthrough,
                     Some("fp8" | "fp8_e4m3" | "fp8e4m3") => CodecId::Fp8E4m3,
@@ -536,6 +655,16 @@ pub(crate) fn run_wrapper(args: &[String]) {
     }
 
     let engine = engine_override.unwrap_or_else(|| detect_engine(child_cmd));
+    if sparse.enabled && engine != EngineKind::Vllm {
+        eprintln!(
+            "shardiokv run: --sparse is currently supported for vLLM (detected engine: {})",
+            engine.as_str()
+        );
+        std::process::exit(2);
+    }
+    if sparse.enabled && !codec_explicit {
+        codec = CodecId::Fp8E4m3;
+    }
 
     // Resolve paths.
     let mut created_ephemeral_dir: Option<PathBuf> = None;
@@ -573,6 +702,9 @@ pub(crate) fn run_wrapper(args: &[String]) {
                 None
             }
         });
+        if sparse.enabled && l2_dir.is_none() {
+            l2_dir = Some(run_dir.join("l2"));
+        }
         created_ephemeral_dir = Some(run_dir);
         (sock, tok, slots)
     };
@@ -585,6 +717,7 @@ pub(crate) fn run_wrapper(args: &[String]) {
         codec,
         chunk_blocks,
         slot_dir.as_deref(),
+        sparse,
     );
 
     if dry_run {
@@ -610,7 +743,7 @@ pub(crate) fn run_wrapper(args: &[String]) {
         return;
     }
 
-    if !no_preflight && let Err(e) = run_python_preflight(engine, &child_cmd[0]) {
+    if !no_preflight && let Err(e) = run_python_preflight(engine, &child_cmd[0], sparse.enabled) {
         eprintln!("shardiokv run: {e}");
         std::process::exit(1);
     }
@@ -827,6 +960,7 @@ mod tests {
             CodecId::TurboQuant35,
             4,
             None,
+            SparseRunOpts::default(),
         );
         assert!(plan.argv.iter().any(|a| a == "--kv-transfer-config"));
         let cfg_str = plan.argv.last().unwrap();
@@ -849,6 +983,7 @@ mod tests {
             CodecId::Fp8E4m3,
             4,
             None,
+            SparseRunOpts::default(),
         );
         assert_eq!(
             plan2
@@ -867,6 +1002,7 @@ mod tests {
             CodecId::Fp8E4m3,
             4,
             None,
+            SparseRunOpts::default(),
         );
         assert!(sg.argv.iter().any(|a| a == "--enable-hierarchical-cache"));
         assert!(sg.argv.iter().any(|a| a == "--hicache-storage-backend"));
@@ -874,6 +1010,37 @@ mod tests {
             sg.argv
                 .iter()
                 .any(|a| a == "--hicache-storage-backend-extra-config")
+        );
+
+        let sp = build_injection_plan(
+            EngineKind::Vllm,
+            &["vllm".into(), "serve".into(), "Qwen/Qwen3-0.6B".into()],
+            sock,
+            tok,
+            CodecId::Fp8E4m3,
+            4,
+            None,
+            SparseRunOpts {
+                enabled: true,
+                ..SparseRunOpts::default()
+            },
+        );
+        assert!(!sp.argv.iter().any(|a| a == "--kv-transfer-config"));
+        assert!(
+            sp.argv
+                .windows(2)
+                .any(|w| w == ["--attention-backend", "CUSTOM"])
+        );
+        assert!(sp.argv.iter().any(|a| a == "--no-enable-prefix-caching"));
+        assert!(
+            sp.argv
+                .windows(2)
+                .any(|w| w == ["--kv-cache-memory-bytes", "536870912"])
+        );
+        assert!(
+            sp.extra_env
+                .iter()
+                .any(|(k, v)| k == "SHARDIOKV_SPARSE" && v == "1")
         );
     }
 }

@@ -1,0 +1,88 @@
+{
+  "label": "muse-glimmer-15-30b-fp8",
+  "model": "Firworks/Muse-Glimmer-1.5-30B-fp8",
+  "mode": "sparse",
+  "max_model_len": 131072,
+  "mem_idle_mib": 3728,
+  "runs": [
+    {
+      "context_target": 30000,
+      "query": "ALPHA@15%",
+      "prompt_tokens": 30269,
+      "elapsed_s": 24.11,
+      "mem_used_mib": 39309,
+      "mem_delta_from_boot_mib": -215,
+      "l2_sseg_mib": 191.9,
+      "expected": "COBALT-8841-RIDGE",
+      "ok": false,
+      "answer": "to=selfArchival Operations Log:\nLog segment: routine telemetry nominal across storage racks, thermal sensors stable, network queues balanced, checksums verified without anomaly, background scrub idle."
+    },
+    {
+      "context_target": 30000,
+      "query": "BETA@50%",
+      "prompt_tokens": 30271,
+      "elapsed_s": 24.49,
+      "mem_used_mib": 39210,
+      "mem_delta_from_boot_mib": -314,
+      "l2_sseg_mib": 191.9,
+      "expected": "AMBER-5190-NORTH",
+      "ok": false,
+      "answer": "to=selfArchival Operations Log:\nLog segment: routine telemetry nominal across storage racks, thermal sensors stable, network queues balanced, checksums verified without anomaly, background scrub idle."
+    },
+    {
+      "context_target": 30000,
+      "query": "GAMMA@80%",
+      "prompt_tokens": 30271,
+      "elapsed_s": 24.32,
+      "mem_used_mib": 39202,
+      "mem_delta_from_boot_mib": -322,
+      "l2_sseg_mib": 191.9,
+      "expected": "QUARTZ-2073-EAST",
+      "ok": false,
+      "answer": "to=selfArchival Operations Log:\nLog segment: routine telemetry nominal across storage racks, thermal sensors stable, network queues balanced, checksums verified without anomaly, background scrub idle."
+    },
+    {
+      "context_target": 30000,
+      "query": "ABSENT",
+      "prompt_tokens": 30270,
+      "elapsed_s": 24.25,
+      "mem_used_mib": 39198,
+      "mem_delta_from_boot_mib": -326,
+      "l2_sseg_mib": 191.9,
+      "expected": "NOT PRESENT",
+      "ok": false,
+      "answer": "to=selfArchival Operations Log:\nLog segment: routine telemetry nominal across storage racks, thermal sensors stable, network queues balanced, checksums verified without anomaly, background scrub idle."
+    },
+    {
+      "context_target": 64000,
+      "query": "ALPHA@64K",
+      "prompt_tokens": 64261,
+      "elapsed_s": 46.32,
+      "mem_used_mib": 39265,
+      "mem_delta_from_boot_mib": -259,
+      "l2_sseg_mib": 411.2,
+      "expected": "COBALT-8841-RIDGE",
+      "ok": false,
+      "answer": "to=selfArchival Operations Log:\nLog segment: routine telemetry nominal across storage racks, thermal sensors stable, network queues balanced, checksums verified without anomaly, background scrub idle."
+    },
+    {
+      "context_target": 120000,
+      "query": "ALPHA@120K",
+      "prompt_tokens": 120261,
+      "elapsed_s": 83.43,
+      "mem_used_mib": 39340,
+      "mem_delta_from_boot_mib": -184,
+      "l2_sseg_mib": 772.7,
+      "expected": "COBALT-8841-RIDGE",
+      "ok": false,
+      "answer": "to=selfArchival Operations Log:\nLog segment: routine telemetry nominal across storage racks, thermal sensors stable, network queues balanced, checksums verified without anomaly, background scrub idle."
+    }
+  ],
+  "boot_s": 134.1,
+  "mem_boot_mib": 39524,
+  "short": {
+    "elapsed_s": 2.21,
+    "answer": "to=selfWe need to answer: What is the capital of France?\n\nWe",
+    "mem_used_mib": 39453
+  }
+}

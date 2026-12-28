@@ -317,6 +317,7 @@ class ShardioSparseCache(_HfCache):
         layer_idx: int,
         query_states: torch.Tensor,
         scaling: float,
+        is_first_layer: Optional[bool] = None,
     ) -> torch.Tensor:
         """Compute O(1)-VRAM sparse attention over `[sink | cold_retrieved | recent]`."""
         lb = self._layer(layer_idx)
@@ -334,7 +335,8 @@ class ShardioSparseCache(_HfCache):
                     self._refresh_cold_sync(lb, layer_idx, q_probe, device, dtype)
             else:
                 # Live decode step (q_len == 1)
-                if layer_idx == 0:
+                step_leader = (layer_idx == 0) if is_first_layer is None else bool(is_first_layer)
+                if step_leader:
                     self._decode_step += 1
 
                 if self.stagger_async_prefetch:
@@ -350,21 +352,24 @@ class ShardioSparseCache(_HfCache):
                         q_probe = self._build_kv_query(query_states, n_kv_heads)
                         self._refresh_cold_sync(lb, layer_idx, q_probe, device, dtype)
                     elif (self._decode_step + layer_idx) % self.refresh_interval == 0:
-                        # Launch staggered non-blocking double-buffered NVMe prefetch (only
-                        # ceil(N_layers / refresh_interval) layers refresh per step).
+                        # Launch staggered non-blocking NVMe prefetch into a dedicated staging bank
+                        # (falling back cleanly to sync refresh if all async banks are busy).
                         q_probe = self._build_kv_query(query_states, n_kv_heads)
-                        lb.pending_prefetch_id = self.sparse.start_prefetch(
-                            session_id=self.session_id,
-                            layer_id=layer_idx,
-                            query=q_probe,
-                            top_ub=self.top_ub,
-                            top_mid=self.top_mid,
-                            expand_lo=self.expand_lo,
-                            expand_hi=self.expand_hi,
-                            max_blocks=self.max_cold_blocks,
-                            cache_salt=self.cache_salt,
-                        )
-                        self.total_async_prefetches += 1
+                        if self.sparse.has_free_prefetch_bank():
+                            lb.pending_prefetch_id = self.sparse.start_prefetch(
+                                session_id=self.session_id,
+                                layer_id=layer_idx,
+                                query=q_probe,
+                                top_ub=self.top_ub,
+                                top_mid=self.top_mid,
+                                expand_lo=self.expand_lo,
+                                expand_hi=self.expand_hi,
+                                max_blocks=self.max_cold_blocks,
+                                cache_salt=self.cache_salt,
+                            )
+                            self.total_async_prefetches += 1
+                        else:
+                            self._refresh_cold_sync(lb, layer_idx, q_probe, device, dtype)
                 else:
                     if lb.cold_k is None or (self._decode_step % self.refresh_interval == 0):
                         q_probe = self._build_kv_query(query_states, n_kv_heads)

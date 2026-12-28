@@ -1,0 +1,88 @@
+{
+  "label": "qwen38-27b-hybrid-nvfp4",
+  "model": "RadixArk/Qwen3.8-27B-NVFP4-BF16-LMHead",
+  "mode": "sparse",
+  "max_model_len": 131072,
+  "mem_idle_mib": 3761,
+  "runs": [
+    {
+      "context_target": 30000,
+      "query": "ALPHA@15%",
+      "prompt_tokens": 31215,
+      "elapsed_s": 17.48,
+      "mem_used_mib": 44840,
+      "mem_delta_from_boot_mib": 219,
+      "l2_sseg_mib": 965.3,
+      "expected": "COBALT-8841-RIDGE",
+      "ok": false,
+      "answer": "COBALT-8841"
+    },
+    {
+      "context_target": 30000,
+      "query": "BETA@50%",
+      "prompt_tokens": 31217,
+      "elapsed_s": 17.2,
+      "mem_used_mib": 44966,
+      "mem_delta_from_boot_mib": 345,
+      "l2_sseg_mib": 1930.5,
+      "expected": "AMBER-5190-NORTH",
+      "ok": false,
+      "answer": "NOT PRESENT"
+    },
+    {
+      "context_target": 30000,
+      "query": "GAMMA@80%",
+      "prompt_tokens": 31217,
+      "elapsed_s": 18.13,
+      "mem_used_mib": 44936,
+      "mem_delta_from_boot_mib": 315,
+      "l2_sseg_mib": 1930.5,
+      "expected": "QUARTZ-2073-EAST",
+      "ok": false,
+      "answer": "COBALT-8841"
+    },
+    {
+      "context_target": 30000,
+      "query": "ABSENT",
+      "prompt_tokens": 31217,
+      "elapsed_s": 16.81,
+      "mem_used_mib": 44934,
+      "mem_delta_from_boot_mib": 313,
+      "l2_sseg_mib": 1930.5,
+      "expected": "NOT PRESENT",
+      "ok": true,
+      "answer": "NOT PRESENT"
+    },
+    {
+      "context_target": 64000,
+      "query": "ALPHA@64K",
+      "prompt_tokens": 66421,
+      "elapsed_s": 39.27,
+      "mem_used_mib": 45164,
+      "mem_delta_from_boot_mib": 543,
+      "l2_sseg_mib": 3039.5,
+      "expected": "COBALT-8841-RIDGE",
+      "ok": false,
+      "answer": "NOT PRESENT"
+    },
+    {
+      "context_target": 120000,
+      "query": "ALPHA@120K",
+      "prompt_tokens": 124421,
+      "elapsed_s": 75.43,
+      "mem_used_mib": 45557,
+      "mem_delta_from_boot_mib": 936,
+      "l2_sseg_mib": 5976.1,
+      "expected": "COBALT-8841-RIDGE",
+      "ok": true,
+      "answer": "VAULT_CODE_ALPHA: COBALT-8841-RIDGE"
+    }
+  ],
+  "boot_s": 247.1,
+  "mem_boot_mib": 44621,
+  "short": {
+    "elapsed_s": 0.24,
+    "answer": "Paris",
+    "mem_used_mib": 44618
+  }
+}

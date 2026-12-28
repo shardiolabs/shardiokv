@@ -85,6 +85,7 @@ class ShardioSparseOffloadClient:
         head_dim: int,
         tokens_per_block: int = 16,
         max_staging_blocks: int = 64,
+        num_prefetch_banks: int = 8,
         preferred_codec: str = "TurboQuant35",
     ):
         self.model_digest = list(hashlib.sha256(model_id.encode("utf-8")).digest())
@@ -94,6 +95,7 @@ class ShardioSparseOffloadClient:
         # One block = [2, H, tokens_per_block, D] BF16
         self.slot_bytes = 2 * self.n_kv_heads * self.tokens_per_block * self.head_dim * 2
         self.max_staging_blocks = int(max_staging_blocks)
+        self.num_prefetch_banks = max(2, int(num_prefetch_banks))
 
         self.client = ShardioKvClient(socket_path, launch_token_hex)
         self.client.hello(
@@ -110,15 +112,17 @@ class ShardioSparseOffloadClient:
             preferred_codec=preferred_codec,
         )
         self._pool_id = 201
-        # Allocate 2x `max_staging_blocks` so double-buffered async prefetch can ping-pong
-        # Buffer A (`[0 .. max_staging_blocks)`) and Buffer B (`[max_staging_blocks .. 2*max_staging_blocks)`)
-        # without ever overwriting the slots the GPU is currently consuming.
+        # Bank 0 is reserved exclusively for synchronous RPCs (`append_cold_blocks` and
+        # `query_and_load_blocks`). Banks 1..=num_prefetch_banks are dedicated per-request
+        # async prefetch arenas so concurrent staggered prefetches across layers can NEVER
+        # overwrite each other or collide with synchronous evictions.
+        total_slots = self.max_staging_blocks * (1 + self.num_prefetch_banks)
         self._pool = MemfdPool(
-            self.max_staging_blocks * 2, self.slot_bytes, name="shardiokv_sparse_slab"
+            total_slots, self.slot_bytes, name="shardiokv_sparse_slab"
         )
         self.client.register_memfd_pool(self._pool_id, self._pool)
-        self._prefetch_buf_parity = 0
-        self._pending_prefetches: Dict[int, List[int]] = {}
+        self._free_prefetch_banks: List[int] = list(range(1, 1 + self.num_prefetch_banks))
+        self._pending_prefetches: Dict[int, Tuple[int, List[int]]] = {}
 
     @classmethod
     def from_env(
@@ -308,6 +312,10 @@ class ShardioSparseOffloadClient:
             raise ValueError(f"Unsupported vLLM scratch KV shape: {tuple(vllm_scratch_kv.shape)}")
         return resp
 
+    def has_free_prefetch_bank(self) -> bool:
+        """Returns True if a dedicated async prefetch staging bank is currently available."""
+        return len(self._free_prefetch_banks) > 0
+
     def start_prefetch(
         self,
         *,
@@ -321,30 +329,39 @@ class ShardioSparseOffloadClient:
         max_blocks: int = 16,
         cache_salt: bytes = b"",
     ) -> int:
-        """Launches a non-blocking double-buffered NVMe prefetch into the next ping-pong memfd half.
+        """Launches a non-blocking NVMe prefetch into a dedicated free `memfd` staging bank.
 
-        Call at decode step `t` (while the GPU runs attention on the active working set) and collect
-        at step `t + k` via `wait_prefetch_blocks` or `wait_prefetch_into_vllm_scratch` to hide the
-        NVMe refresh stall behind GPU compute.
+        Each in-flight prefetch exclusively owns its staging bank until `wait_prefetch_blocks`
+        finishes copying the decoded tensor out, preventing cross-layer corruption when
+        multiple layers stagger prefetches concurrently.
         """
+        if not self._free_prefetch_banks:
+            raise RuntimeError(
+                f"all {self.num_prefetch_banks} async prefetch staging banks are in use; "
+                "collect pending prefetches before launching another"
+            )
+        bank_id = self._free_prefetch_banks.pop()
         n_slots = min(int(max_blocks), self.max_staging_blocks)
-        base = 0 if self._prefetch_buf_parity == 0 else self.max_staging_blocks
-        self._prefetch_buf_parity ^= 1
+        base = bank_id * self.max_staging_blocks
         dst_slots = [base + i for i in range(n_slots)]
         q_flat = query.detach().cpu().float().reshape(-1).tolist()
-        pid = self.client.sparse_prefetch_start(
-            session_id=session_id,
-            layer_id=layer_id,
-            query=q_flat,
-            top_ub=top_ub,
-            top_mid=top_mid,
-            expand_lo=expand_lo,
-            expand_hi=expand_hi,
-            pool_id=self._pool_id,
-            dst_slot_ids=dst_slots,
-            cache_salt=cache_salt,
-        )
-        self._pending_prefetches[pid] = dst_slots
+        try:
+            pid = self.client.sparse_prefetch_start(
+                session_id=session_id,
+                layer_id=layer_id,
+                query=q_flat,
+                top_ub=top_ub,
+                top_mid=top_mid,
+                expand_lo=expand_lo,
+                expand_hi=expand_hi,
+                pool_id=self._pool_id,
+                dst_slot_ids=dst_slots,
+                cache_salt=cache_salt,
+            )
+        except Exception:
+            self._free_prefetch_banks.append(bank_id)
+            raise
+        self._pending_prefetches[pid] = (bank_id, dst_slots)
         return pid
 
     def wait_prefetch_blocks(
@@ -354,24 +371,27 @@ class ShardioSparseOffloadClient:
         timeout_ms: int = 30000,
         device: Optional[torch.device] = None,
     ) -> Tuple[Dict[str, Any], torch.Tensor]:
-        """Collects a double-buffered async prefetch and returns `(resp, tensor)`."""
-        dst_slots = self._pending_prefetches.pop(int(prefetch_id))
-        resp = self.client.sparse_prefetch_wait(int(prefetch_id), timeout_ms=timeout_ms)
-        n_sel = len(resp["selected_blocks"])
-        if n_sel == 0:
-            empty = torch.empty(
-                (0, 2, self.n_kv_heads, self.tokens_per_block, self.head_dim),
-                dtype=torch.bfloat16,
-                device=device or torch.device("cpu"),
+        """Collects an async prefetch, copies out its tensor, and releases its staging bank."""
+        bank_id, dst_slots = self._pending_prefetches.pop(int(prefetch_id))
+        try:
+            resp = self.client.sparse_prefetch_wait(int(prefetch_id), timeout_ms=timeout_ms)
+            n_sel = len(resp["selected_blocks"])
+            if n_sel == 0:
+                empty = torch.empty(
+                    (0, 2, self.n_kv_heads, self.tokens_per_block, self.head_dim),
+                    dtype=torch.bfloat16,
+                    device=device or torch.device("cpu"),
+                )
+                return resp, empty
+            raw_cat = b"".join(self._pool.read_slot(dst_slots[i]) for i in range(n_sel))
+            tensor = torch.frombuffer(bytearray(raw_cat), dtype=torch.bfloat16).reshape(
+                n_sel, 2, self.n_kv_heads, self.tokens_per_block, self.head_dim
             )
-            return resp, empty
-        raw_cat = b"".join(self._pool.read_slot(dst_slots[i]) for i in range(n_sel))
-        tensor = torch.frombuffer(bytearray(raw_cat), dtype=torch.bfloat16).reshape(
-            n_sel, 2, self.n_kv_heads, self.tokens_per_block, self.head_dim
-        )
-        if device is not None:
-            tensor = tensor.to(device, non_blocking=True)
-        return resp, tensor
+            if device is not None:
+                tensor = tensor.to(device, non_blocking=True)
+            return resp, tensor
+        finally:
+            self._free_prefetch_banks.append(bank_id)
 
     def wait_prefetch_into_vllm_scratch(
         self,

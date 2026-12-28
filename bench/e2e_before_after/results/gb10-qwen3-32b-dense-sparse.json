@@ -1,0 +1,88 @@
+{
+  "label": "qwen3-32b-dense-nvfp4",
+  "model": "nvidia/Qwen3-32B-NVFP4",
+  "mode": "sparse",
+  "max_model_len": 131072,
+  "mem_idle_mib": 3692,
+  "runs": [
+    {
+      "context_target": 30000,
+      "query": "ALPHA@15%",
+      "prompt_tokens": 30140,
+      "elapsed_s": 74.24,
+      "mem_used_mib": 31371,
+      "mem_delta_from_boot_mib": 3152,
+      "l2_sseg_mib": 3756.9,
+      "expected": "COBALT-8841-RIDGE",
+      "ok": true,
+      "answer": "The exact primary vault authorization code (VAULT_CODE_ALPHA) is COBALT-8841-RIDGE."
+    },
+    {
+      "context_target": 30000,
+      "query": "BETA@50%",
+      "prompt_tokens": 30142,
+      "elapsed_s": 75.66,
+      "mem_used_mib": 31282,
+      "mem_delta_from_boot_mib": 3063,
+      "l2_sseg_mib": 3758.9,
+      "expected": "AMBER-5190-NORTH",
+      "ok": false,
+      "answer": "The exact secondary relay beacon key (BEACON_KEY_BETA) is not provided in the archival log. The log contains an entry for BEACON_KEY_BETA but does"
+    },
+    {
+      "context_target": 30000,
+      "query": "GAMMA@80%",
+      "prompt_tokens": 30142,
+      "elapsed_s": 73.96,
+      "mem_used_mib": 31421,
+      "mem_delta_from_boot_mib": 3202,
+      "l2_sseg_mib": 3756.9,
+      "expected": "QUARTZ-2073-EAST",
+      "ok": true,
+      "answer": "The exact cold archive seal identifier (SEAL_ID_GAMMA) is QUARTZ-2073-EAST."
+    },
+    {
+      "context_target": 30000,
+      "query": "ABSENT",
+      "prompt_tokens": 30142,
+      "elapsed_s": 70.74,
+      "mem_used_mib": 31500,
+      "mem_delta_from_boot_mib": 3281,
+      "l2_sseg_mib": 3754.9,
+      "expected": "NOT PRESENT",
+      "ok": true,
+      "answer": "NOT PRESENT"
+    },
+    {
+      "context_target": 64000,
+      "query": "ALPHA@64K",
+      "prompt_tokens": 64132,
+      "elapsed_s": 156.48,
+      "mem_used_mib": 32132,
+      "mem_delta_from_boot_mib": 3913,
+      "l2_sseg_mib": 8072.6,
+      "expected": "COBALT-8841-RIDGE",
+      "ok": true,
+      "answer": "The exact primary vault authorization code (VAULT_CODE_ALPHA) is COBALT-8841-RIDGE."
+    },
+    {
+      "context_target": 120000,
+      "query": "ALPHA@120K",
+      "prompt_tokens": 120132,
+      "elapsed_s": 292.97,
+      "mem_used_mib": 32741,
+      "mem_delta_from_boot_mib": 4522,
+      "l2_sseg_mib": 14723.1,
+      "expected": "COBALT-8841-RIDGE",
+      "ok": false,
+      "answer": "NOT PRESENT"
+    }
+  ],
+  "boot_s": 281.2,
+  "mem_boot_mib": 28219,
+  "short": {
+    "elapsed_s": 0.75,
+    "answer": "The capital of France is Paris.",
+    "mem_used_mib": 28216
+  }
+}

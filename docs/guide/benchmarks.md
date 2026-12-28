@@ -36,6 +36,8 @@ End-to-end orchestrated deployment (`Qwen/Qwen3-0.6B`, `TurboQuant35`, `pool_mib
   - **5/5 exact pass**, **`28.36 s`** total vs `61.96 s` raw (`41.13 s` steady-state), **`6,916 tok/s` (`1.88×`)** on the T5 subagent fork, **`461 MB`** across 4 branching checkpoints (**`6.47×`** vs naive), `0` cross-salt leaks.
 - **Qwen3.8-27B-NVFP4 (vLLM `0.35.0`, 16 full-attn + 48 GDN hybrid):**
   - 4K–32K prefix reuse + 4-tenant 48K GPU LRU thrash ([gb10-qwen38-27b-before-after.json](../../bench/e2e_before_after/results/gb10-qwen38-27b-before-after.json)).
+- **Muse-Glimmer-1.5-30B-fp8 (vLLM `0.35.0`, 39 SWA `sw=2048` + 13 NoPE full-attn, `SupportsHMA`):**
+  - 28K two-turn shared-prefix run (`--no-enable-prefix-caching`, `TurboQuant35`): **`208.00 MiB → 58.72 MiB` (`3.54×`)**, **`416/416` external hits (`0` misses)**, `encode p50 = 3.40 ms` / `decode p50 = 1.01 ms`, exact recall on Turn 1 (`COBALT-8841-RIDGE`) and Turn 2 (`QUARTZ-2073-EAST`).
 
 ---
 
@@ -50,17 +52,47 @@ End-to-end orchestrated deployment (`Qwen/Qwen3-0.6B`, `TurboQuant35`, `pool_mib
 
 ---
 
-## 5. Live GPU — Phase 2 Constant-VRAM Sparse Offload (`v0.4.0`, RTX 4090, Frozen `Qwen3-0.6B`)
+## 5. Live GPU — Constant-VRAM Sparse Offload (RTX 4090, Frozen `Qwen3-0.6B`)
+
+### Live `vLLM 0.36.0` via `shardiokv run --sparse`
+
+Verified end-to-end against unmodified `vllm serve` over the OpenAI `/v1/completions` and `/v1/chat/completions` APIs (`--kv-cache-memory-bytes 67108864`, `Fp8E4m3` packed `.sseg` NVMe with `POSIX_FADV_DONTNEED`, 8 dedicated async prefetch banks):
+
+| Context | Mode | Total GPU VRAM (`nvidia-smi`) | Cold NVMe (`Fp8`) | Elapsed | Notes |
+|---|---|---:|---:|---:|---|
+| **Boot / Short** | `shardiokv run --sparse` | `2,007 MiB` | `0 MiB` | `0.08 s` | `--max-model-len 131072` (YaRN 4×) boots on 16 GiB GPU |
+| **32K (`32,071` tok)** | `shardiokv run --sparse` | **`2,485 MiB`** | `1,750.3 MiB` | `21.72 s` | Flat VRAM |
+| **64K (`64,064` tok)** | `shardiokv run --sparse` | **`2,485 MiB`** (flat) | `3,528.2 MiB` | `45.14 s` | `0 MiB` VRAM growth; slot recycled & old `.sseg` purged |
+| **120K (`120,072` tok)** | `shardiokv run --sparse` | **`2,485 MiB`** (flat) | `6,639.5 MiB` | `99.44 s` | `0 MiB` VRAM growth (theoretical 128K full KV = `14.0 GiB`) |
+| **~30K ChatML (native)** | `shardiokv run --sparse --sparse-refresh 8` | **`2,461 MiB`** | `1,585.0 MiB` | `23.4–24.9 s` | Exact needle recall at 15% (`COBALT-8841-RIDGE`) & 80% (`QUARTZ-2073-EAST`) + absent-fact refusal; 50% needle missed (`2/3` needles + absent guard). GPU returned to `109 MiB` idle on shutdown. |
+
+### Live `vLLM 0.35.0` Large-Model Scaling on GB10 (`121 GiB`, `shardiokv run --sparse`)
+
+Verified end-to-end across dense, hybrid linear+attention, and interleaved SWA+NoPE 27B–32B models (`--sparse-refresh 8`, `Fp8E4m3` packed `.sseg` NVMe, `--max-model-len 131072`):
+
+| Model (Architecture) | Context | Total Mem (`MemUsed`, delta vs boot) | Cold NVMe (`Fp8`) | Elapsed | Live Recall & Notes |
+|---|---|---:|---:|---:|---|
+| **`Qwen3-32B-NVFP4`** (Dense, `64` full-attn, `kvh=8, hd=128`, YaRN 4×) | **30K** (`30,140` tok) | `31,371 MiB` (`+3,152 MiB`) | `3,756.9 MiB` | `70.7–75.7 s` | **`3/4` exact** (`ALPHA@15%`, `GAMMA@80%`, literal `NOT PRESENT`; `BETA@50%` missed code) |
+| **`Qwen3-32B-NVFP4`** | **64K** (`64,132` tok) | `32,132 MiB` (`+3,913 MiB`) | `8,072.6 MiB` | `156.5 s` | **Exact `COBALT-8841-RIDGE`** (vs `16.0 GiB` full BF16 KV) |
+| **`Qwen3-32B-NVFP4`** | **120K** (`120,132` tok) | `32,741 MiB` (`+4,522 MiB`) | `14,723.1 MiB` | `293.0 s` | `NOT PRESENT` (no hallucination; vs `~29.3 GiB` theoretical full BF16 KV). Receipt: [gb10-qwen3-32b-dense-sparse.json](../../bench/e2e_before_after/results/gb10-qwen3-32b-dense-sparse.json) |
+| **`Qwen3.8-27B-NVFP4`** (Hybrid, `48` GDN + `16` full-attn, `kvh=4, hd=256`) | **31K** (`31,215` tok) | `44,840 MiB` (`+219 MiB`) | `965.3 MiB` | `16.8–18.1 s` | `ABSENT` exact (`NOT PRESENT`), `ALPHA@15%` partial (`COBALT-8841`), `BETA@50%` missed |
+| **`Qwen3.8-27B-NVFP4`** | **66K** (`66,421` tok) | `45,164 MiB` (`+543 MiB`) | `3,039.5 MiB` | `39.3 s` | `NOT PRESENT` |
+| **`Qwen3.8-27B-NVFP4`** | **124K** (`124,421` tok) | **`45,557 MiB` (`+936 MiB`)** | `5,976.1 MiB` | **`75.4 s`** (`1,650 tok/s`) | **Exact `VAULT_CODE_ALPHA: COBALT-8841-RIDGE`** at `124,421` tokens! Receipt: [gb10-qwen38-27b-hybrid-sparse.json](../../bench/e2e_before_after/results/gb10-qwen38-27b-hybrid-sparse.json) |
+| **`Muse-Glimmer-1.5-30B-fp8`** (`39` SWA `2048` + `13` NoPE full-attn) | **30K → 64K → 120K** | **`39,309 → 39,265 → 39,340 MiB`** (`0 MiB` growth) | `191.9 → 411.2 → 772.7 MiB` | `24.1 → 46.3 → 83.4 s` | Memory dead-flat across `30K–120K`, **but** Glimmer's `13` full-attention layers are `NoPE` (`layer_rope_theta=0`), degrading `DC-Box` needle recall on repetitive filler (`ABSENT` passed, needles missed). Use standard `shardiokv run` (`SupportsHMA`, `3.54×`, `416/416` hits, exact recall above) for Glimmer 1.5. Receipt: [gb10-muse-glimmer-15-30b-sparse.json](../../bench/e2e_before_after/results/gb10-muse-glimmer-15-30b-sparse.json) |
+
+### Standalone Hugging Face Benchmark Receipts (`ShardioSparseCache`)
 
 Reproducible receipts in [benchmarks/receipts/phase2_live_receipt.json](../../benchmarks/receipts/phase2_live_receipt.json), verified via `python3 benchmarks/verify_receipts.py` (`ShardioSparseCache` + per-head outward-rounded `Super-Box`/`DC-Box` + packed `.sseg` `0600` NVMe `POSIX_FADV_DONTNEED` + `Fp8E4m3`):
 
 | Context | Mode | Active GPU KV | Reduction vs Full-KV | Peak GPU VRAM | Cold NVMe (`Fp8`) | `DC-Box` Prune | Decode `tok/s` | `p99 ms` | Accuracy |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|
 | **32K** | Stock Full-KV | `3,584.0 MiB` | `1.0×` | `5,327.0 MiB` | `0` | `0%` | `35.0` | `69.3 ms` | `4/4` needles, multi-hop ✓, absent ✓ |
-| **32K** | Phase 2 (sync) | `147.1 MiB` | **`24.4×`** | `2,191.0 MiB` | `1,793.0 MiB` (`1.97×`) | `97.62%` | `22.1` | `511.7 ms` | — |
-| **32K** | **Phase 2 (async stagger)** | **`147.7 MiB`** | **`24.3×`** | **`2,191.0 MiB`** (`-58.9%`) | `1,809.0 MiB` (`1.97×`) | **`97.63%`** | `20.2` | **`110.3 ms`** (`4.64×` lower) | `3/4` needles, multi-hop ✓, absent ✓ |
-| **64K** | **Phase 2 (async stagger)** | **`147.3 MiB`** | **`48.6×`** | **`2,191.0 MiB`** (flat) | `3,613.5 MiB` (`1.97×`) | **`98.82%`** | `25.1` | **`83.9 ms`** | — |
-| **128K** | **Phase 2 (async stagger)** | **`147.1 MiB`** | **`97.5×`** | **`2,191.0 MiB`** (flat) | `7,252.9 MiB` (`1.97×`) | **`99.41%`** | `21.9` | `141.7 ms` | — |
+| **32K** | Sparse (sync) | `147.1 MiB` | **`24.4×`** | `2,191.0 MiB` | `1,793.0 MiB` (`1.97×`) | `97.62%` | `22.1` | `511.7 ms` | — |
+| **32K** | **Sparse (async stagger)** | **`147.7 MiB`** | **`24.3×`** | **`2,191.0 MiB`** (`-58.9%`) | `1,809.0 MiB` (`1.97×`) | **`97.63%`** | `20.2` | **`110.3 ms`** (`4.64×` vs sync) | `3/4` needles, multi-hop ✓, absent ✓ |
+| **64K** | **Sparse (async stagger)** | **`147.3 MiB`** | **`48.6×`** | **`2,191.0 MiB`** (flat) | `3,613.5 MiB` (`1.97×`) | **`98.82%`** | `25.1` | **`83.9 ms`** | Unmeasured |
+| **128K** | **Sparse (async stagger)** | **`147.1 MiB`** | **`97.5×`** | **`2,191.0 MiB`** (flat) | `7,252.9 MiB` (`1.97×`) | **`99.41%`** | `21.9` | `141.7 ms` | Unmeasured |
+
+> **Important tradeoffs:** `97.5×` compares active GPU KV (`147.1 MiB`) against a theoretical `14,336 MiB` (`14.0 GiB`) full KV cache at 128K (not total VRAM). `4.64×` compares asynchronous staggered refresh (`110.3 ms`) against synchronous sparse refresh (`511.7 ms`) at 32K; when full KV fits in VRAM, standard full-KV decode still has lower p99 latency (`69.3 ms`), faster initial prefill (`4.82 s` vs `23.76 s`), and higher needle recall.
 
 ---
 
@@ -70,6 +102,6 @@ Reproducible receipts in [benchmarks/receipts/phase2_live_receipt.json](../../be
   - Cross-process GPU-to-GPU IPC (`PoolKind::CudaIpc`) verified via zero-SDK `dlopen`.
   - `Fp8E4m3`: **`1.97×`**, `cos = 0.99966`.
   - `TurboQuant25`: **`5.44×`**, `cos = 0.98253`.
-- **Synthetic Phase 2 Sparse (`Super-Box B=64` + `DC-Box B=16`, *not yet live-served in vLLM*):**
+- **Synthetic Sparse Index Microbenchmarks (`Super-Box B=64` + `DC-Box B=16`):**
   - Exact Top-UB branch-and-bound at 1M tokens: **`4.78 ms`** (`5.30×–6.01×` faster scan, `99.99%` leaf pruning, `0` underestimation).
   - Double-buffered async NVMe prefetch at 64K tokens (RTX 4090): `71.98 ms → 1.19 ms` p99 visible stall (**`60.66×`** reduction).
