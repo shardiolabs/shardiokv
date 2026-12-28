@@ -247,7 +247,11 @@ impl KvArena {
         let mut dirty = false;
 
         if let Some(manifest) = parsed_manifest {
+            // Phase 1: strictly validate the entire manifest (hex fields + global duplicate keys)
+            // BEFORE performing any state mutation, quota eviction, or file deletion.
             let orig_len = manifest.entries.len();
+            let mut seen_keys: HashSet<ChunkKey> = HashSet::with_capacity(orig_len);
+            let mut validated = Vec::with_capacity(orig_len);
             for (idx, item) in manifest.entries.into_iter().enumerate() {
                 let key_bytes = parse_hex32(&item.key_hex).ok_or_else(|| {
                     ArenaError::CorruptManifest(format!("entry {idx} has malformed key_hex"))
@@ -265,15 +269,19 @@ impl KvArena {
                         "entry {idx} has malformed payload_blake3_hex"
                     ))
                 })?;
-
                 let key = ChunkKey(key_bytes);
-                if kept_keys.contains(&key) {
+                if !seen_keys.insert(key) {
                     return Err(ArenaError::CorruptManifest(format!(
                         "entry {idx} duplicates key {}",
                         key.to_hex()
                     )));
                 }
+                validated.push((key, salt_hash, model_digest, payload_blake3, item));
+            }
 
+            // Phase 2: mount validated entries whose on-disk regular `.skv` files match,
+            // enforcing configured per-salt and L2 caps.
+            for (key, salt_hash, model_digest, payload_blake3, item) in validated {
                 // Only accept regular non-symlink `.skv` files whose size matches the manifest.
                 let skv_path = dir.join(format!("{}.skv", key.to_hex()));
                 let Ok(meta) = fs::symlink_metadata(&skv_path) else {

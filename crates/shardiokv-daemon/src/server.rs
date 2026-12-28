@@ -1268,6 +1268,20 @@ fn dispatch(
                 chunks_removed += rc;
                 bytes_freed += rb;
                 failed_peers = failed;
+                // In a 3+ node mesh (>= 2 peers), an already-purged peer could have fetched
+                // from another peer before that second peer processed Round 1. Once Round 1
+                // has purged every reachable peer, run a convergence sweep across peers so no
+                // peer retains a chunk repopulated mid-propagation.
+                if shared.peer_pool.peers().len() >= 2 {
+                    let (rc_conv, rb_conv, failed_conv) = shared.peer_pool.propagate_purge(&scope);
+                    chunks_removed += rc_conv;
+                    bytes_freed += rb_conv;
+                    for fp in failed_conv {
+                        if !failed_peers.contains(&fp) {
+                            failed_peers.push(fp);
+                        }
+                    }
+                }
                 // Re-sweep local store and bump purge_gen AFTER peer propagation completes so
                 // any concurrent remote load that fetched from a peer before it processed the
                 // purge cannot leave revoked data resident locally.
