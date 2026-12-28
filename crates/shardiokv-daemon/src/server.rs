@@ -20,8 +20,10 @@ use shardiokv_core::{
     RetentionMode, WireRequest, WireResponse,
 };
 
-use crate::arena::{ArenaConfig, ArenaError, KvArena, ReadPlan, execute_l2_read};
-use crate::codecs::{decode_with_codec, encode_with_codec};
+use crate::arena::{
+    ArenaConfig, ArenaError, KvArena, ReadPlan, SharedEncodedChunk, execute_l2_read,
+};
+use crate::codecs::{decode_slice_into, decode_with_codec, encode_with_codec_owned};
 use crate::cuda_ipc::CudaIpcPool;
 use crate::kvtc::{KvtcCalibration, KvtcPerLayerRustCodec};
 use crate::peer::{PeerHandler, PeerPool, PeerServer, VerifiedPeerChunk, validate_peer_token};
@@ -74,7 +76,7 @@ pub struct DaemonConfig {
 }
 
 enum PoolBackend {
-    Memfd(MappedPool),
+    Memfd(Arc<MappedPool>),
     CudaIpc(CudaIpcPool),
 }
 
@@ -93,7 +95,7 @@ impl PoolBackend {
         src: &[u8],
     ) -> Result<(), ShmError> {
         match self {
-            Self::Memfd(p) => p.scatter_slots(slot_ids, slot_bytes, src),
+            Self::Memfd(p) => p.scatter_slots_locked(slot_ids, slot_bytes, src),
             Self::CudaIpc(p) => p.scatter_slots(slot_ids, slot_bytes, src),
         }
     }
@@ -328,7 +330,7 @@ impl PeerHandler for SharedDaemon {
                         key: *key,
                         salt_hash: meta.salt_hash,
                         model_digest: meta.model_digest,
-                        chunk,
+                        chunk: chunk.to_owned_chunk(),
                     }));
                 }
                 Some(ReadPlan::L2 {
@@ -843,7 +845,7 @@ fn dispatch(
                         shared.state.lock().unwrap().pools.insert(
                             (conn_id, pool_id),
                             RegisteredPool {
-                                pool: PoolBackend::Memfd(pool),
+                                pool: PoolBackend::Memfd(Arc::new(pool)),
                                 slot_bytes: slot_bytes.filter(|&s| s > 0).map(|s| s as usize),
                             },
                         );
@@ -920,22 +922,44 @@ fn dispatch(
                 }
             }
 
-            // 1. Synchronously gather raw bytes out of memfd so the caller can reuse slots immediately.
-            let mut gathered = Vec::with_capacity(transfers.len());
-            let mut batch_raw_bytes: usize = 0;
+            // 1. Gather raw bytes out of memfd in parallel off the mutex so the caller can reuse
+            //    slots immediately after `StartSave` returns `Ok`.
+            enum GatherPlan {
+                Memfd {
+                    tr: shardiokv_core::TransferSpec,
+                    pool: Arc<MappedPool>,
+                    slot_bytes: usize,
+                },
+                Ready {
+                    tr: shardiokv_core::TransferSpec,
+                    raw: Vec<u8>,
+                },
+            }
+            let mut plans = Vec::with_capacity(transfers.len());
             {
                 let st = shared.state.lock().unwrap();
                 for tr in transfers {
-                    let raw = match st.pools.get(&(conn_id, tr.pool_id)) {
+                    match st.pools.get(&(conn_id, tr.pool_id)) {
                         Some(reg) => {
                             let slot_bytes = reg.slot_bytes.unwrap_or(default_slot_bytes);
-                            match reg.pool.gather_slots(&tr.slot_ids, slot_bytes) {
-                                Ok(b) => b,
-                                Err(e) => {
-                                    return WireResponse::Error {
-                                        code: "gather_failed".into(),
-                                        message: e.to_string(),
-                                    };
+                            match &reg.pool {
+                                PoolBackend::Memfd(p) => {
+                                    plans.push(GatherPlan::Memfd {
+                                        tr,
+                                        pool: Arc::clone(p),
+                                        slot_bytes,
+                                    });
+                                }
+                                PoolBackend::CudaIpc(p) => {
+                                    match p.gather_slots(&tr.slot_ids, slot_bytes) {
+                                        Ok(raw) => plans.push(GatherPlan::Ready { tr, raw }),
+                                        Err(e) => {
+                                            return WireResponse::Error {
+                                                code: "gather_failed".into(),
+                                                message: e.to_string(),
+                                            };
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -945,11 +969,38 @@ fn dispatch(
                                 message: format!("pool {} not registered", tr.pool_id),
                             };
                         }
-                    };
-                    batch_raw_bytes = batch_raw_bytes.saturating_add(raw.len());
-                    gathered.push((tr, raw));
+                    }
                 }
             }
+
+            let gathered_res: Result<Vec<(shardiokv_core::TransferSpec, Vec<u8>)>, String> = plans
+                .into_par_iter()
+                .map(|plan| match plan {
+                    GatherPlan::Memfd {
+                        tr,
+                        pool,
+                        slot_bytes,
+                    } => {
+                        let raw = pool
+                            .gather_slots(&tr.slot_ids, slot_bytes)
+                            .map_err(|e| e.to_string())?;
+                        Ok((tr, raw))
+                    }
+                    GatherPlan::Ready { tr, raw } => Ok((tr, raw)),
+                })
+                .collect();
+            let gathered = match gathered_res {
+                Ok(g) => g,
+                Err(msg) => {
+                    return WireResponse::Error {
+                        code: "gather_failed".into(),
+                        message: msg,
+                    };
+                }
+            };
+            let batch_raw_bytes: usize = gathered
+                .iter()
+                .fold(0usize, |acc, (_, raw)| acc.saturating_add(raw.len()));
 
             if codec_id == CodecId::KvtcPerLayer
                 && gathered
@@ -992,10 +1043,10 @@ fn dispatch(
                                 )
                                 .map_err(|e| e.to_string())?
                         } else {
-                            encode_with_codec(
+                            encode_with_codec_owned(
                                 codec_id,
                                 tr.channel,
-                                &raw,
+                                raw,
                                 conn_head_dim,
                                 conn_n_kv_heads,
                             )
@@ -1098,11 +1149,45 @@ fn dispatch(
             // remote promotion from repopulating revoked chunks.
             let purge_gen_before = shared.purge_gen.load(Ordering::Acquire);
 
-            // 1. Plan local L1/L2 reads under the lock, then execute L2 NVMe reads lock-free
-            // in parallel across Rayon workers so NVMe latency never stalls concurrent RPCs.
-            let mut slots: Vec<Option<(shardiokv_core::TransferSpec, EncodedChunk)>> =
-                vec![None; transfers.len()];
+            // 1. Plan local L1/L2 reads under the lock (zero-copy Arc clone for L1), and capture
+            //    contiguous Memfd output ranges so Rayon can decode directly into `memfd` with
+            //    zero per-chunk output Vec allocations and zero serial scatter under the mutex.
+            enum LoadedChunk {
+                Shared(SharedEncodedChunk),
+                Owned(EncodedChunk),
+            }
+            impl LoadedChunk {
+                fn codec(&self) -> CodecId {
+                    match self {
+                        Self::Shared(c) => c.codec,
+                        Self::Owned(c) => c.codec,
+                    }
+                }
+                fn raw_bytes(&self) -> usize {
+                    match self {
+                        Self::Shared(c) => c.raw_bytes,
+                        Self::Owned(c) => c.raw_bytes,
+                    }
+                }
+                fn payload(&self) -> &[u8] {
+                    match self {
+                        Self::Shared(c) => &c.payload,
+                        Self::Owned(c) => &c.payload,
+                    }
+                }
+                fn to_owned_chunk(&self) -> EncodedChunk {
+                    match self {
+                        Self::Shared(c) => c.to_owned_chunk(),
+                        Self::Owned(c) => c.clone(),
+                    }
+                }
+            }
+
+            let mut slots: Vec<Option<(shardiokv_core::TransferSpec, LoadedChunk)>> =
+                (0..transfers.len()).map(|_| None).collect();
             let mut expected_sizes: Vec<usize> = vec![0; transfers.len()];
+            let mut direct_targets: Vec<Option<(Arc<MappedPool>, usize, usize)>> =
+                vec![None; transfers.len()];
             let mut missing_transfers: Vec<(usize, shardiokv_core::TransferSpec)> = Vec::new();
             let mut l2_jobs: Vec<(usize, shardiokv_core::TransferSpec, crate::arena::ReadPlan)> =
                 Vec::new();
@@ -1117,9 +1202,23 @@ fn dispatch(
                     };
                     let slot_bytes = reg.slot_bytes.unwrap_or(default_slot_bytes);
                     expected_sizes[idx] = tr.slot_ids.len().saturating_mul(slot_bytes);
+                    if let PoolBackend::Memfd(pool_arc) = &reg.pool {
+                        match pool_arc.contiguous_slot_range(&tr.slot_ids, slot_bytes) {
+                            Ok(Some((start, end))) => {
+                                direct_targets[idx] = Some((Arc::clone(pool_arc), start, end));
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                return WireResponse::Error {
+                                    code: "scatter_failed".into(),
+                                    message: e.to_string(),
+                                };
+                            }
+                        }
+                    }
                     match st.arena.plan_read(&tr.key) {
                         Some(crate::arena::ReadPlan::L1 { chunk, .. }) => {
-                            slots[idx] = Some((tr, chunk));
+                            slots[idx] = Some((tr, LoadedChunk::Shared(chunk)));
                         }
                         Some(plan @ crate::arena::ReadPlan::L2 { .. }) => {
                             l2_jobs.push((idx, tr, plan));
@@ -1168,7 +1267,7 @@ fn dispatch(
                         match res {
                             Ok(Some(chunk)) => {
                                 st.arena.complete_l2_read(&key, payload_blake3, true, false);
-                                slots[idx] = Some((tr, chunk));
+                                slots[idx] = Some((tr, LoadedChunk::Owned(chunk)));
                             }
                             Ok(None) => {
                                 st.arena.complete_l2_read(&key, payload_blake3, false, true);
@@ -1238,7 +1337,7 @@ fn dispatch(
                             vchunk.chunk.clone(),
                         ));
                     }
-                    slots[orig_idx] = Some((tr, vchunk.chunk));
+                    slots[orig_idx] = Some((tr, LoadedChunk::Owned(vchunk.chunk)));
                 }
             } else if let Some((_, tr)) = missing_transfers.first() {
                 return WireResponse::Error {
@@ -1248,35 +1347,115 @@ fn dispatch(
             }
 
             let mut fetched = Vec::with_capacity(slots.len());
-            for (idx, item) in slots.into_iter().enumerate() {
+            for (idx, (item, target)) in slots.into_iter().zip(direct_targets).enumerate() {
                 let Some((tr, encoded)) = item else {
                     return WireResponse::Error {
                         code: "cache_miss".into(),
                         message: "chunk not found".into(),
                     };
                 };
-                if encoded.codec == CodecId::KvtcPerLayer && shared.kvtc.is_none() {
+                if encoded.codec() == CodecId::KvtcPerLayer && shared.kvtc.is_none() {
                     return WireResponse::Error {
                         code: "missing_calib".into(),
                         message: "KVTC chunk cannot decode without loaded .skvcalib".into(),
                     };
                 }
-                fetched.push((tr, encoded, expected_sizes[idx]));
+                fetched.push((tr, encoded, expected_sizes[idx], target));
             }
 
-            // 2. Decode all chunks in parallel across CPU cores (or cuBLAS for KVTC) without holding state lock.
+            // Check whether every transfer targets a pairwise-disjoint contiguous Memfd range
+            // and uses a direct-into-slice codec (eliminating all per-chunk output Vec allocs!).
+            let can_direct_memfd = !fetched.is_empty()
+                && fetched.iter().all(|(_, enc, exp_len, tgt)| {
+                    enc.codec() != CodecId::KvtcPerLayer
+                        && matches!(tgt, Some((_, s, e)) if e.saturating_sub(*s) == *exp_len)
+                })
+                && {
+                    let mut ranges: Vec<(usize, usize, usize)> = fetched
+                        .iter()
+                        .map(|(_, _, _, tgt)| {
+                            let (p, s, e) = tgt.as_ref().expect("checked");
+                            (p.base_addr(), *s, *e)
+                        })
+                        .collect();
+                    ranges.sort_unstable();
+                    ranges
+                        .windows(2)
+                        .all(|w| w[0].0 != w[1].0 || w[0].2 <= w[1].1)
+                };
+
+            if can_direct_memfd {
+                // 2a. Zero-allocation parallel Rayon decode directly into disjoint Memfd slices!
+                let decode_times_res: Result<Vec<u64>, String> = fetched
+                    .into_par_iter()
+                    .map(|(_, encoded, exp_len, target)| {
+                        let (pool_arc, start, end) = target.expect("checked");
+                        let t0 = Instant::now();
+                        if encoded.raw_bytes() != exp_len {
+                            return Err(format!(
+                                "decoded byte length {} != expected slot size {exp_len}",
+                                encoded.raw_bytes()
+                            ));
+                        }
+                        // SAFETY: All `(pool_arc.base_addr(), start, end)` ranges in this batch
+                        // were verified pairwise disjoint above, and `pool_arc` keeps the mmap
+                        // alive for the full duration of this Rayon task.
+                        let dst = unsafe { pool_arc.disjoint_range_mut(start, end) }
+                            .map_err(|e| e.to_string())?;
+                        decode_slice_into(
+                            encoded.codec(),
+                            encoded.payload(),
+                            exp_len,
+                            head_dim,
+                            n_kv_heads,
+                            dst,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        Ok(t0.elapsed().as_micros() as u64)
+                    })
+                    .collect();
+                let decode_times = match decode_times_res {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return WireResponse::Error {
+                            code: "decode_failed".into(),
+                            message: msg,
+                        };
+                    }
+                };
+                let mut st = shared.state.lock().unwrap();
+                let promo_fenced = st
+                    .promote_blocked_until
+                    .is_some_and(|until| Instant::now() < until);
+                if !pending_promotions.is_empty()
+                    && !promo_fenced
+                    && shared.purge_gen.load(Ordering::Acquire) == purge_gen_before
+                    && !shared.shutting_down.load(Ordering::Acquire)
+                {
+                    for (key, salt, md, chunk) in pending_promotions {
+                        let _ = st.arena.insert(key, &salt, md, chunk);
+                    }
+                }
+                for elapsed_us in decode_times {
+                    st.arena.record_decode_us(elapsed_us);
+                }
+                return WireResponse::Ok;
+            }
+
+            // 2b. Fallback path (CudaIpc, KvtcPerLayer, non-contiguous or overlapping slots).
             let kvtc_ref = shared.kvtc.as_ref();
             let decoded_res: Result<Vec<_>, String> = fetched
                 .into_par_iter()
-                .map(|(tr, encoded, exp_len)| {
+                .map(|(tr, encoded, exp_len, _)| {
                     let t0 = Instant::now();
-                    let decoded = if encoded.codec == CodecId::KvtcPerLayer {
+                    let owned = encoded.to_owned_chunk();
+                    let decoded = if owned.codec == CodecId::KvtcPerLayer {
                         kvtc_ref
                             .expect("checked above")
-                            .decode_layer(&encoded, Some(tr.rope_offset))
+                            .decode_layer(&owned, Some(tr.rope_offset))
                             .map_err(|e| e.to_string())?
                     } else {
-                        decode_with_codec(&encoded, head_dim, n_kv_heads)
+                        decode_with_codec(&owned, head_dim, n_kv_heads)
                             .map_err(|e| e.to_string())?
                     };
                     if decoded.len() != exp_len {

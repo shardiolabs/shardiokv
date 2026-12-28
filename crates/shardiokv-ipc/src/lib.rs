@@ -89,8 +89,89 @@ impl MappedPool {
         self.len == 0
     }
 
+    /// Unique base address of this mapping (for pairwise-disjoint range checks).
+    #[must_use]
+    pub fn base_addr(&self) -> usize {
+        self.ptr.as_ptr() as usize
+    }
+
+    /// Validates all `slot_ids` are within bounds and returns `Some((start, end))` when they
+    /// form a non-empty strictly contiguous ascending slot range `[s0, s0+1, ...]`.
+    pub fn contiguous_slot_range(
+        &self,
+        slot_ids: &[u32],
+        slot_bytes: usize,
+    ) -> Result<Option<(usize, usize)>, ShmError> {
+        if slot_ids.is_empty() || slot_bytes == 0 {
+            return Ok(None);
+        }
+        let mut contiguous = true;
+        let first = slot_ids[0];
+        for (i, &slot_id) in slot_ids.iter().enumerate() {
+            let start =
+                (slot_id as usize)
+                    .checked_mul(slot_bytes)
+                    .ok_or(ShmError::SlotOutOfBounds {
+                        slot_id,
+                        slot_bytes,
+                        pool_len: self.len,
+                    })?;
+            let end = start
+                .checked_add(slot_bytes)
+                .ok_or(ShmError::SlotOutOfBounds {
+                    slot_id,
+                    slot_bytes,
+                    pool_len: self.len,
+                })?;
+            if end > self.len {
+                return Err(ShmError::SlotOutOfBounds {
+                    slot_id,
+                    slot_bytes,
+                    pool_len: self.len,
+                });
+            }
+            if contiguous && slot_id != first.wrapping_add(i as u32) {
+                contiguous = false;
+            }
+        }
+        if contiguous {
+            let start = (first as usize) * slot_bytes;
+            let end = start + slot_ids.len() * slot_bytes;
+            Ok(Some((start, end)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Returns a mutable slice over `[start, end)` inside the `mmap`.
+    ///
+    /// # Safety
+    /// Caller must ensure no concurrent read or write aliases `[start, end)` across threads.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn disjoint_range_mut(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Result<&mut [u8], ShmError> {
+        if start > end || end > self.len {
+            return Err(ShmError::SlotOutOfBounds {
+                slot_id: 0,
+                slot_bytes: end.saturating_sub(start),
+                pool_len: self.len,
+            });
+        }
+        // SAFETY: `self.ptr` is valid for `self.len` bytes and caller guarantees exclusive access
+        // to `[start, end)`.
+        Ok(unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr().add(start), end - start) })
+    }
+
     /// Reads concatenated slot payloads into a contiguous buffer (bounds-checked).
     pub fn gather_slots(&self, slot_ids: &[u32], slot_bytes: usize) -> Result<Vec<u8>, ShmError> {
+        if let Some((start, end)) = self.contiguous_slot_range(slot_ids, slot_bytes)? {
+            // SAFETY: `self.ptr` is valid for `self.len` bytes and `end <= self.len`.
+            let slab = unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) };
+            return Ok(slab[start..end].to_vec());
+        }
         let mut out = Vec::with_capacity(slot_ids.len().saturating_mul(slot_bytes));
         // SAFETY: `self.ptr` is valid for `self.len` bytes for the lifetime of `self`.
         let slab = unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) };
@@ -120,6 +201,69 @@ impl MappedPool {
             out.extend_from_slice(&slab[start..end]);
         }
         Ok(out)
+    }
+
+    /// Scatters a contiguous decoded buffer back into the requested `slot_ids` while the caller
+    /// holds the daemon state lock synchronizing pool writes.
+    pub fn scatter_slots_locked(
+        &self,
+        slot_ids: &[u32],
+        slot_bytes: usize,
+        src: &[u8],
+    ) -> Result<(), ShmError> {
+        if let Some((start, end)) = self.contiguous_slot_range(slot_ids, slot_bytes)? {
+            let need = end - start;
+            if src.len() < need {
+                return Err(ShmError::TruncatedPool {
+                    actual: src.len() as u64,
+                    requested: need,
+                });
+            }
+            // SAFETY: Caller holds exclusive pool write lock and `end <= self.len`.
+            unsafe {
+                let dst = slice::from_raw_parts_mut(self.ptr.as_ptr().add(start), need);
+                dst.copy_from_slice(&src[..need]);
+            }
+            return Ok(());
+        }
+        let total = slot_ids.len().saturating_mul(slot_bytes);
+        if src.len() < total {
+            return Err(ShmError::TruncatedPool {
+                actual: src.len() as u64,
+                requested: total,
+            });
+        }
+        for (idx, &slot_id) in slot_ids.iter().enumerate() {
+            let start =
+                (slot_id as usize)
+                    .checked_mul(slot_bytes)
+                    .ok_or(ShmError::SlotOutOfBounds {
+                        slot_id,
+                        slot_bytes,
+                        pool_len: self.len,
+                    })?;
+            let end = start
+                .checked_add(slot_bytes)
+                .ok_or(ShmError::SlotOutOfBounds {
+                    slot_id,
+                    slot_bytes,
+                    pool_len: self.len,
+                })?;
+            if end > self.len {
+                return Err(ShmError::SlotOutOfBounds {
+                    slot_id,
+                    slot_bytes,
+                    pool_len: self.len,
+                });
+            }
+            let src_off = idx * slot_bytes;
+            // SAFETY: Caller holds exclusive pool write lock and `end <= self.len`.
+            unsafe {
+                let dst = slice::from_raw_parts_mut(self.ptr.as_ptr().add(start), slot_bytes);
+                dst.copy_from_slice(&src[src_off..src_off + slot_bytes]);
+            }
+        }
+        Ok(())
     }
 
     /// Scatters a contiguous decoded buffer back into the requested `slot_ids` (bounds-checked).

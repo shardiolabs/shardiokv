@@ -1405,6 +1405,97 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_prefix_key_chaining_and_zero_copy_memfd_close(self) -> None:
+        """Verify O(N) prefix digests are order/salt sensitive, v1 key parity holds, and memfd closes cleanly."""
+        import hashlib
+        import struct
+
+        from shardiokv_vllm.client import (
+            MemfdPool,
+            compute_prefix_token_digests,
+            derive_chunk_key,
+            derive_chunk_key_from_prefix_digest,
+        )
+
+        m = b"\x11" * 32
+        l = b"\x22" * 32
+        toks_a = list(range(100, 356))  # 4 chunks of 64
+        toks_b = list(toks_a)
+        toks_b[10] ^= 1  # flip one token in chunk 0
+
+        # 1. derive_chunk_key must remain bit-identical to the reference v1 wire formula
+        ref = hashlib.sha256()
+        ref.update(b"shardiokv:pykey:v1")
+        ref.update(m)
+        ref.update(l)
+        ref.update(b"AttentionKv")
+        ref.update(b"TurboQuant35")
+        ref.update(b"\x00" * 32)
+        ref.update(struct.pack("<HIQ", 3, 64, len(toks_a[:128])))
+        for tid in toks_a[:128]:
+            ref.update(struct.pack("<I", tid))
+        ref.update(struct.pack("<Q", len(b"salt-x")))
+        ref.update(b"salt-x")
+        self.assertEqual(
+            derive_chunk_key(
+                model_digest=m,
+                layout_digest=l,
+                channel_kind="AttentionKv",
+                codec_id="TurboQuant35",
+                layer_group_id=3,
+                token_ids=toks_a[:128],
+                cache_salt=b"salt-x",
+                chunk_token_offset=64,
+            ),
+            list(ref.digest()),
+        )
+
+        # 2. Chained v2 prefix digests commit to every preceding chunk & isolate salts
+        da = compute_prefix_token_digests(toks_a, chunk_tokens=64)
+        db = compute_prefix_token_digests(toks_b, chunk_tokens=64)
+        self.assertEqual(len(da), 4)
+        for ci in range(4):
+            self.assertNotEqual(da[ci], db[ci])
+        ka_s1 = derive_chunk_key_from_prefix_digest(
+            model_digest=m,
+            layout_digest=l,
+            channel_kind="AttentionKv",
+            codec_id="TurboQuant35",
+            layer_group_id=0,
+            prefix_digest=da[3],
+            prefix_token_len=256,
+            cache_salt=b"tenant-1",
+            chunk_token_offset=192,
+        )
+        ka_s2 = derive_chunk_key_from_prefix_digest(
+            model_digest=m,
+            layout_digest=l,
+            channel_kind="AttentionKv",
+            codec_id="TurboQuant35",
+            layer_group_id=0,
+            prefix_digest=da[3],
+            prefix_token_len=256,
+            cache_salt=b"tenant-2",
+            chunk_token_offset=192,
+        )
+        self.assertNotEqual(ka_s1, ka_s2)
+
+        # 3. Zero-copy torch view over MemfdPool reads/writes directly and closes without BufferError
+        pool = MemfdPool(4, 4096, name="skv_zerocopy_test")
+        try:
+            try:
+                import torch
+            except Exception:
+                torch = None
+            if torch is not None:
+                view = pool.as_torch_u8()
+                self.assertEqual(view.numel(), 16384)
+                view[:16].copy_(torch.arange(16, dtype=torch.uint8))
+                self.assertEqual(pool.read_slot(0)[:16], bytes(range(16)))
+                del view
+        finally:
+            pool.close()
+
 
 if __name__ == "__main__":
     unittest.main()
