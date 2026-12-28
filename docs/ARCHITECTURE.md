@@ -4,7 +4,10 @@
 **Scope:** Engineering feasibility spike for an engine-independent, Rust + CUDA external KV-cache daemon for Shardio Labs (`Keystone`), modeled on the LMCache decoupling pattern while eliminating Python/PyTorch ABI fragility and adding compression-at-rest and future sparse-offload support.
 
 > [!NOTE]
-> The analytical tables in Part B were produced ahead of implementation; live GPU validation results on RTX 4090 and GB10 hardware are recorded in `README.md` and `bench/`. Wire protocol v1 ships as length-prefixed JSON frames over UDS + zero-copy `memfd` (`SCM_RIGHTS`); `CUDA IPC` GPU-to-GPU pools are deferred to `v0.2.0`.
+> **Historical feasibility note (2026-12-26):** The analytical tables and projections below were written ahead of implementation. For shipped `v0.5.0` behavior and live GPU measurements, see [README.md](../README.md) and [docs/guide/benchmarks.md](guide/benchmarks.md). Notably:
+> - `CUDA IPC` pools shipped in `v0.2.0` (`dlopen` runtime CUDA lookup with explicit D2H/H2D transfers, not zero-copy GPU-to-GPU).
+> - Standard external loads currently complete synchronously (`WaitLayer` returns immediately); background compression runs on saves.
+> - Python vLLM/SGLang connectors hash chunk keys with SHA-256 (native Rust components use BLAKE3); Python model identity derives from model identifier strings rather than weight digests.
 
 ---
 

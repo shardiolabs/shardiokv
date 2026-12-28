@@ -106,7 +106,7 @@ Runnable example: [examples/tensorfold/prompt_cache_bridge.py](../../examples/te
 ## 5. NVIDIA `TensorRT-LLM` (`1.2+` PyTorch Backend) — *Preview (Daemon E2E Tested)*
 
 `shardiokv_trtllm` implements TensorRT-LLM's `KvCacheConnectorScheduler` (`ShardioTrtLlmScheduler`) and `KvCacheConnectorWorker` (`ShardioTrtLlmWorker`) with zero compiled ABI dependency:
-- Supports both Linux `memfd` pools and `v0.2` zero-copy `CUDA IPC` pools (`use_cuda_ipc=True`).
+- Supports both Linux `memfd` pools and opt-in `v0.2` `CUDA IPC` pools (`use_cuda_ipc=True`, runtime `dlopen` with explicit D2H/H2D host transfers).
 - Supports `TurboQuant35`, `TurboQuant25`, `Fp8E4m3`, `KvtcPerLayer`, and `Passthrough` plus per-request `cache_salt` isolation and `purge_salt`.
 
 Runnable example: [examples/trtllm/trtllm_connector_example.py](../../examples/trtllm/trtllm_connector_example.py).
