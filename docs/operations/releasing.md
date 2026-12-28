@@ -13,13 +13,15 @@ Only the owner publishes a release. Contributors and automation stop at a draft.
 ## Release steps
 
 1. **Sync repository docs & verify locally with `scripts/ci-local.sh`.**
-   Ensure `Cargo.toml`, `pyproject.toml`, `Cargo.lock`, `README.md`,
-   `docs/guide/install.md`, `docs/guide/getting-started.md`,
-   `docs/guide/benchmarks.md`, `docs/guide/engines.md`, `CHANGELOG.md`,
-   `docs/runbooks/current-status.md`, and `docs/operations/release-notes-<version>.md`
-   are up to date and pass every gate in `scripts/ci-local.sh` (including
-   `scripts/check-release-docs.sh`, reproducible double-build packaging, and
-   `install.sh` roundtrip).
+   Note that `scripts/check-release-docs.sh` runs on every PR, so bumping
+   `[workspace.package].version` in `Cargo.toml` immediately requires updating
+   `pyproject.toml`, `Cargo.lock`, `README.md`, `docs/guide/install.md`,
+   `docs/guide/getting-started.md`, `docs/guide/benchmarks.md`,
+   `docs/guide/engines.md`, `CHANGELOG.md`, `docs/runbooks/current-status.md`,
+   and `docs/operations/release-notes-<version>.md` in the same release-prep PR.
+   Run `scripts/ci-local.sh` so `scripts/check-release-docs.sh` (plus its
+   regression tests), reproducible double-build packaging, and `install.sh`
+   roundtrip all pass before tagging.
 
 2. **Build both Linux architectures (`x86_64` and `aarch64`) + Python wheel**
    from the exact tested commit via either:
@@ -29,9 +31,10 @@ Only the owner publishes a release. Contributors and automation stop at a draft.
      builds twice and byte-compares the archives, runs `scripts/verify-packaging.sh`,
      checks the `glibc <= 2.35` floor, builds the universal pure-Python wheel,
      generates `SHA256SUMS`, and uploads `release-assets` (it never publishes).
-   - Or building locally via `packaging/release.sh dist`, building the wheel via
-     `python3 -m pip wheel --no-deps -w dist .`, and running
-     `packaging/release.sh --sums dist`.
+   - Or building locally on each target architecture (`x86_64` and `aarch64`
+     separately) via `packaging/release.sh dist`, combining both architecture
+     tarballs with the universal wheel (`python3 -m pip wheel --no-deps -w dist .`),
+     and running `packaging/release.sh --sums dist`.
 
 3. **Verify packaging & privacy scan locally.**
    ```bash
@@ -49,9 +52,18 @@ Only the owner publishes a release. Contributors and automation stop at a draft.
    directory via `SHARDIOKV_INSTALL_BASE_URL=file:///path/to/dist sh install.sh --version v<version>`,
    starting `shardiokv-daemon`, and running a real inference request.
 
-6. **Owner publishes** the draft release when ready, and runs the multi-arch
-   container workflow (`.github/workflows/container.yml` with `tag=v<version>`)
-   to publish `ghcr.io/shardiolabs/shardiokv:v<version>`.
+6. **Owner publishes** the draft release when ready, and dispatches the
+   multi-arch container workflow from the release tag with publishing enabled:
+   ```bash
+   gh workflow run container.yml \
+     --repo shardiolabs/shardiokv \
+     --ref v<version> \
+     -f tag=v<version> \
+     -f push=true
+   ```
+   (`push` defaults to `false` for dry-run builds.) Once green, verify that both
+   `linux/amd64` and `linux/arm64` manifests are present for
+   `ghcr.io/shardiolabs/shardiokv:v<version>`.
 
 7. **Sync the Shardio Labs website (`shardioai/platform`, `apps/labs`) in the
    same release cycle.**

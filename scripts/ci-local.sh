@@ -140,6 +140,7 @@ step_python() {
 }
 step_docs() {
   bash scripts/check-release-docs.sh
+  python3 -m unittest discover -s "$root/python/tests" -p 'test_check_release_docs.py' -v
 }
 step_shellcheck() {
   local sc

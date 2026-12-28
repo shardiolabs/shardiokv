@@ -96,7 +96,7 @@ Or pull a multi-arch (`linux/amd64`, `linux/arm64`) image from GHCR once publish
 docker pull ghcr.io/shardiolabs/shardiokv:v0.5.0
 ```
 
-Mount a shared `0700` runtime directory so host or sidecar engine containers can reach `shardiokv.sock` and `launch.token`:
+Mount shared `0700` runtime and state directories writable by container UID `10001` so host or sidecar engine containers can reach `shardiokv.sock` and `launch.token`. When passing `--token-file` explicitly, pre-create that `0600` token file on the host (omit `--token-file` to let `shardiokv serve` auto-create a `0600` token at its default state path):
 
 ```bash
 docker run --rm \
