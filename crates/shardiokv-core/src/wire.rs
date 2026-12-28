@@ -197,6 +197,12 @@ pub struct ShardioKvMetrics {
     pub peer_errors: u64,
     #[serde(default)]
     pub peers_configured: u32,
+    #[serde(default)]
+    pub process_rss_bytes: u64,
+    #[serde(default)]
+    pub l2_spills_total: u64,
+    #[serde(default)]
+    pub l2_reads_total: u64,
 }
 
 /// Control-plane responses returned by `shardiokv`.

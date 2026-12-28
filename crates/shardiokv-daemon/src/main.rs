@@ -422,17 +422,35 @@ fn run_status(args: &[String]) {
         .get("decode_p50_us")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let rss_bytes = metrics
+        .get("process_rss_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let l2_spills = metrics
+        .get("l2_spills_total")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let l2_reads = metrics
+        .get("l2_reads_total")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
 
     println!("Shardio KV ({})", socket_path.display());
     println!("  Codec        {codec}");
     println!("  L1 DRAM      {} / {}", fmt_mib(l1_used), fmt_mib(l1_cap));
+    if rss_bytes > 0 {
+        println!("  Process RSS  {}", fmt_mib(rss_bytes));
+    }
     if l2_durable {
         println!(
-            "  L2 Disk      {} (durable, recovered {l2_recovered} chunks)",
+            "  L2 Disk      {} (durable, recovered {l2_recovered} chunks, {l2_spills} spills / {l2_reads} reads)",
             fmt_mib(l2_used)
         );
     } else {
-        println!("  L2 Disk      {}", fmt_mib(l2_used));
+        println!(
+            "  L2 Disk      {} ({l2_spills} spills / {l2_reads} reads)",
+            fmt_mib(l2_used)
+        );
     }
     println!(
         "  Stored       {} raw -> {} compressed ({ratio})",

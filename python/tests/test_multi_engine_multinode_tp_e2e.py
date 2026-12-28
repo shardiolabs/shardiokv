@@ -1205,6 +1205,206 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
         finally:
             conn2.close()
 
+    def test_vllm_chunked_prefill_multistep_saves_and_abort_cleanup(self) -> None:
+        from types import SimpleNamespace
+
+        token = secrets.token_hex(32)
+        _, sock, _ = self._spawn_daemon("chunked_prefill", token_hex=token)
+
+        conn = ShardioKVConnector(
+            socket_path=sock,
+            launch_token_hex=token,
+            model_id="Qwen/Qwen3-4B",
+            n_layers=2,
+            n_kv_heads=4,
+            head_dim=128,
+            chunk_tokens=64,
+            slot_bytes=16384,
+            preferred_codec="TurboQuant35",
+        )
+        try:
+            conn.register_kv_caches()
+            conn._chunk_blocks = 4
+            tokens = list(range(2000, 2260))  # 260 tokens -> 4 full 64-token chunks
+            salt = b"chunked-tenant"
+
+            # Step 1: vLLM chunked prefill schedules only the first 128 tokens (chunks 0..2, blocks 1..8).
+            req = SimpleNamespace(request_id="req-cp-1", prompt_token_ids=tokens, cache_salt=salt)
+            self.assertEqual(conn.get_num_new_matched_tokens(req, 0), (0, False))
+            sched_step1 = SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="req-cp-1",
+                        prompt_token_ids=tokens,
+                        block_ids=[list(range(1, 9))],
+                        cache_salt=salt,
+                        num_computed_tokens=0,
+                    )
+                ],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[], new_block_ids=[], num_computed_tokens=[]
+                ),
+                num_scheduled_tokens={"req-cp-1": 128},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+            )
+            meta1 = conn.build_connector_meta(sched_step1)
+            self.assertEqual(len(meta1.requests), 1)
+            self.assertEqual(meta1.requests[0].store_start_chunk, 0)
+            self.assertEqual(meta1.requests[0].total_chunks, 2)
+            self.assertIn("req-cp-1", conn._inflight_prefill_reqs)
+
+            # Step 2: vLLM schedules the next 128 tokens (chunks 2..4) via scheduled_cached_reqs.
+            sched_step2 = SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=["req-cp-1"],
+                    new_block_ids=[(list(range(9, 17)),)],
+                    num_computed_tokens=[128],
+                ),
+                num_scheduled_tokens={"req-cp-1": 132},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+            )
+            meta2 = conn.build_connector_meta(sched_step2)
+            self.assertEqual(len(meta2.requests), 1)
+            self.assertEqual(meta2.requests[0].load_chunks, 0)
+            self.assertEqual(meta2.requests[0].store_start_chunk, 2)
+            self.assertEqual(meta2.requests[0].total_chunks, 4)
+            self.assertEqual(meta2.requests[0].group_block_ids[0], list(range(1, 17)))
+            # Prompt fully saved -> evicted from _inflight_prefill_reqs so decode has zero overhead!
+            self.assertNotIn("req-cp-1", conn._inflight_prefill_reqs)
+
+            # Step 3 (decode): scheduled_cached_reqs emits zero transfers.
+            sched_decode = SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=["req-cp-1"],
+                    new_block_ids=[None],
+                    num_computed_tokens=[260],
+                ),
+                num_scheduled_tokens={"req-cp-1": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+            )
+            meta3 = conn.build_connector_meta(sched_decode)
+            self.assertEqual(len(meta3.requests), 0)
+
+            # Step 4 (abort / preemption cleanup): per-request tracking dicts must not leak!
+            req_abort = SimpleNamespace(request_id="req-aborted", prompt_token_ids=tokens, cache_salt=salt)
+            conn.get_num_new_matched_tokens(req_abort, 0)
+            self.assertIn("req-aborted", conn._req_salts)
+            conn.request_finished(req_abort, [])
+            self.assertNotIn("req-aborted", conn._req_salts)
+            self.assertNotIn("req-aborted", conn._req_load_ranges)
+
+            # Preempted mid-prefill request cleaned up via scheduler_output.preempted_req_ids.
+            req_preempt = SimpleNamespace(request_id="req-preempt", prompt_token_ids=tokens, cache_salt=salt)
+            conn.get_num_new_matched_tokens(req_preempt, 0)
+            conn.build_connector_meta(
+                SimpleNamespace(
+                    scheduled_new_reqs=[
+                        SimpleNamespace(
+                            req_id="req-preempt",
+                            prompt_token_ids=tokens,
+                            block_ids=[list(range(1, 9))],
+                            cache_salt=salt,
+                            num_computed_tokens=0,
+                        )
+                    ],
+                    scheduled_cached_reqs=SimpleNamespace(
+                        req_ids=[], new_block_ids=[], num_computed_tokens=[]
+                    ),
+                    num_scheduled_tokens={"req-preempt": 128},
+                    finished_req_ids=set(),
+                    preempted_req_ids=set(),
+                )
+            )
+            self.assertIn("req-preempt", conn._inflight_prefill_reqs)
+            conn.build_connector_meta(
+                SimpleNamespace(
+                    scheduled_new_reqs=[],
+                    scheduled_cached_reqs=SimpleNamespace(
+                        req_ids=[], new_block_ids=[], num_computed_tokens=[]
+                    ),
+                    num_scheduled_tokens={},
+                    finished_req_ids=set(),
+                    preempted_req_ids={"req-preempt"},
+                )
+            )
+            self.assertNotIn("req-preempt", conn._inflight_prefill_reqs)
+
+            # Step 5 (same-step resume): req_id present in BOTH preempted_req_ids AND scheduled_new_reqs
+            # MUST preserve its newly planned load [0, 2) and tenant salt (never drop load or revert to b"")!
+            blob = bytes([(i * 19 + 3) & 0xFF for i in range(16384)])
+            for end_tok in (64, 128):
+                conn.save_kv_layer(
+                    layer_group_id=0,
+                    tensor_bytes=blob,
+                    token_ids=tokens[:end_tok],
+                    cache_salt=b"tenantA",
+                    slot_id=0,
+                    channel="AttentionKv",
+                )
+            conn.wait_for_save()
+
+            req_resume = SimpleNamespace(
+                request_id="req-same-step-resume",
+                prompt_token_ids=tokens,
+                cache_salt=b"tenantA",
+            )
+            self.assertEqual(conn.get_num_new_matched_tokens(req_resume, 0), (128, False))
+            conn.update_state_after_alloc(req_resume, blocks=[list(range(1, 17))], num_external_tokens=128)
+            meta_resume = conn.build_connector_meta(
+                SimpleNamespace(
+                    scheduled_new_reqs=[
+                        SimpleNamespace(
+                            req_id="req-same-step-resume",
+                            prompt_token_ids=tokens,
+                            block_ids=[list(range(1, 17))],
+                            num_computed_tokens=128,
+                        )
+                    ],
+                    scheduled_cached_reqs=SimpleNamespace(
+                        req_ids=[], new_block_ids=[], num_computed_tokens=[]
+                    ),
+                    num_scheduled_tokens={"req-same-step-resume": 132},
+                    finished_req_ids=set(),
+                    preempted_req_ids={"req-same-step-resume"},
+                )
+            )
+            self.assertEqual(len(meta_resume.requests), 1)
+            tr_res = meta_resume.requests[0]
+            self.assertEqual(tr_res.load_start_chunk, 0)
+            self.assertEqual(tr_res.load_chunks, 2)
+            self.assertEqual(tr_res.store_start_chunk, 2)
+            self.assertEqual(tr_res.total_chunks, 4)
+            self.assertEqual(tr_res.cache_salt, b"tenantA")
+
+            # Step 6 (fail-closed unknown salt): NewRequestData without cache_salt attribute and
+            # missing from _req_salts MUST NOT store under default b"" salt.
+            meta_unknown = conn.build_connector_meta(
+                SimpleNamespace(
+                    scheduled_new_reqs=[
+                        SimpleNamespace(
+                            req_id="req-unknown-salt",
+                            prompt_token_ids=tokens,
+                            block_ids=[list(range(1, 17))],
+                            num_computed_tokens=0,
+                        )
+                    ],
+                    scheduled_cached_reqs=SimpleNamespace(
+                        req_ids=[], new_block_ids=[], num_computed_tokens=[]
+                    ),
+                    num_scheduled_tokens={"req-unknown-salt": 260},
+                    finished_req_ids=set(),
+                    preempted_req_ids=set(),
+                )
+            )
+            self.assertEqual(len(meta_unknown.requests), 0)
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
