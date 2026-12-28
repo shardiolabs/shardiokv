@@ -40,21 +40,37 @@ class SparseNoPeGuardTests(unittest.TestCase):
         )
         self.assertIsNone(detect_nope_reason(qwen3))
 
-        # All-1 no_rope_layers mask means every layer has RoPE.
+        # Explicit all-1 no_rope_layers mask takes precedence even when Transformers retains
+        # the default `no_rope_layer_interval=4` (e.g. Llama4TextConfig / SmolLM3Config).
         all_rope = SimpleNamespace(
             num_hidden_layers=4,
             no_rope_layers=[1, 1, 1, 1],
-            no_rope_layer_interval=0,
+            no_rope_layer_interval=4,
         )
         self.assertIsNone(detect_nope_reason(all_rope))
 
-        # Sliding layer with theta=0 while full-attention layers use RoPE is allowed.
+        # Shallow 2-layer model with default interval=4 has zero NoPE layers.
+        shallow_interval = SimpleNamespace(
+            num_hidden_layers=2,
+            no_rope_layer_interval=4,
+        )
+        self.assertIsNone(detect_nope_reason(shallow_interval))
+
+        # Sliding layer with theta=0 or mask=0 while full-attention layers use RoPE is allowed.
         swa_only_zero = SimpleNamespace(
             num_hidden_layers=2,
             layer_types=["sliding_attention", "full_attention"],
             layer_rope_theta=[0, 10000.0],
         )
         self.assertIsNone(detect_nope_reason(swa_only_zero))
+
+        swa_only_mask = SimpleNamespace(
+            num_hidden_layers=2,
+            layer_types=["sliding_attention", "full_attention"],
+            no_rope_layers=[0, 1],
+            no_rope_layer_interval=4,
+        )
+        self.assertIsNone(detect_nope_reason(swa_only_mask))
 
         vllm_cfg = SimpleNamespace(
             model_config=SimpleNamespace(model="Qwen/Qwen3-8B", hf_text_config=qwen3, hf_config=qwen3)
@@ -83,12 +99,26 @@ class SparseNoPeGuardTests(unittest.TestCase):
                 ),
             ),
             (
+                "flat_rope_parameters_theta_zero",
+                SimpleNamespace(rope_parameters={"rope_theta": 0}),
+            ),
+            (
+                "nested_rope_parameters_partial_rotary_zero",
+                SimpleNamespace(
+                    rope_parameters={"full_attention": {"partial_rotary_factor": 0.0}}
+                ),
+            ),
+            (
                 "llama4_no_rope_layer_interval",
                 SimpleNamespace(num_hidden_layers=16, no_rope_layer_interval=4),
             ),
             (
                 "smollm3_no_rope_layers_mask",
                 SimpleNamespace(num_hidden_layers=4, no_rope_layers=[1, 1, 1, 0]),
+            ),
+            (
+                "explicit_no_rope_layer_index_list",
+                SimpleNamespace(num_hidden_layers=16, no_rope_layers=[3, 7, 11]),
             ),
             (
                 "explicit_use_rope_false",
@@ -115,9 +145,16 @@ class SparseNoPeGuardTests(unittest.TestCase):
                     self.assertIn("--sparse-allow-nope", msg)
                     self.assertIn("SupportsHMA", msg)
 
-                # Explicit env override allows launch for research use.
-                with mock.patch.dict(os.environ, {"SHARDIOKV_SPARSE_ALLOW_NOPE": "1"}):
-                    enforce_sparse_nope_guard(vllm_cfg)
+                # Malformed or unrecognized env values MUST NOT bypass the guard.
+                for bad_val in ("", " ", "0", "false", "flase", "disabled", "no"):
+                    with mock.patch.dict(os.environ, {"SHARDIOKV_SPARSE_ALLOW_NOPE": bad_val}):
+                        with self.assertRaises(ValueError):
+                            enforce_sparse_nope_guard(vllm_cfg)
+
+                # Explicit affirmative env override allows launch for research use.
+                for ok_val in ("1", "true", "YES", " on "):
+                    with mock.patch.dict(os.environ, {"SHARDIOKV_SPARSE_ALLOW_NOPE": ok_val}):
+                        enforce_sparse_nope_guard(vllm_cfg)
 
     def test_cli_sparse_allow_nope_flag_and_validation(self) -> None:
         cli = _find_cli()

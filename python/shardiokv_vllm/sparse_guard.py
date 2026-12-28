@@ -12,9 +12,9 @@ from typing import Any, Mapping, Optional, Sequence
 
 def _env_allow_nope() -> bool:
     raw = os.environ.get("SHARDIOKV_SPARSE_ALLOW_NOPE")
-    if raw is None or raw == "":
+    if raw is None:
         return False
-    return raw.strip().lower() not in ("0", "false", "no", "off")
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _get_field(obj: Any, name: str, default: Any = None) -> Any:
@@ -104,22 +104,21 @@ def detect_nope_reason(hf_config: Any) -> Optional[str]:
                     if hit:
                         return hit
 
-        # Llama-4 / SmolLM3 iRoPE interval (every Nth layer omits RoPE).
-        interval = _get_field(cfg, "no_rope_layer_interval")
-        if isinstance(interval, int) and not isinstance(interval, bool) and interval > 0:
-            return f"no_rope_layer_interval={interval}"
-
-        # Explicit `no_rope_layers` mask (0 = NoPE, 1 = RoPE when length == num_hidden_layers)
-        # or explicit list of NoPE layer indices.
+        # Explicit `no_rope_layers` takes precedence over `no_rope_layer_interval` (HuggingFace
+        # Llama4TextConfig / SmolLM3Config keep `no_rope_layer_interval=4` as a default even when
+        # `no_rope_layers=[1, 1, ...]` explicitly enables RoPE on every layer).
+        layer_types = _get_field(cfg, "layer_types")
+        num_layers = _get_field(cfg, "num_hidden_layers")
         no_rope_layers = _get_field(cfg, "no_rope_layers")
-        if (
+        has_explicit_no_rope_layers = (
             isinstance(no_rope_layers, Sequence)
             and not isinstance(no_rope_layers, (str, bytes))
             and len(no_rope_layers) > 0
-        ):
-            num_layers = _get_field(cfg, "num_hidden_layers")
+        )
+        if has_explicit_no_rope_layers:
             is_binary_mask = (
                 isinstance(num_layers, int)
+                and not isinstance(num_layers, bool)
                 and len(no_rope_layers) == num_layers
                 and all(
                     isinstance(v, (bool, int)) and v in (0, 1, False, True)
@@ -127,11 +126,45 @@ def detect_nope_reason(hf_config: Any) -> Optional[str]:
                 )
             )
             if is_binary_mask:
-                nope_count = sum(1 for v in no_rope_layers if not bool(v))
-                if nope_count > 0:
-                    return f"no_rope_layers mask has {nope_count}/{num_layers} NoPE layers"
+                nope_full_count = 0
+                for idx, v in enumerate(no_rope_layers):
+                    is_sliding = (
+                        isinstance(layer_types, Sequence)
+                        and not isinstance(layer_types, (str, bytes))
+                        and idx < len(layer_types)
+                        and "sliding" in str(layer_types[idx]).lower()
+                    )
+                    if not is_sliding and not bool(v):
+                        nope_full_count += 1
+                if nope_full_count > 0:
+                    return f"no_rope_layers mask has {nope_full_count}/{num_layers} NoPE full-attention layers"
             else:
                 return f"no_rope_layers={list(no_rope_layers)[:8]}"
+        else:
+            # Llama-4 / SmolLM3 iRoPE interval (every Nth layer `(i + 1) % interval == 0` omits RoPE).
+            interval = _get_field(cfg, "no_rope_layer_interval")
+            if isinstance(interval, int) and not isinstance(interval, bool) and interval > 0:
+                if (
+                    isinstance(num_layers, int)
+                    and not isinstance(num_layers, bool)
+                    and num_layers >= 0
+                ):
+                    has_full_nope = False
+                    for idx in range(num_layers):
+                        if (idx + 1) % interval == 0:
+                            is_sliding = (
+                                isinstance(layer_types, Sequence)
+                                and not isinstance(layer_types, (str, bytes))
+                                and idx < len(layer_types)
+                                and "sliding" in str(layer_types[idx]).lower()
+                            )
+                            if not is_sliding:
+                                has_full_nope = True
+                                break
+                    if has_full_nope:
+                        return f"no_rope_layer_interval={interval}"
+                else:
+                    return f"no_rope_layer_interval={interval}"
 
     return None
 
