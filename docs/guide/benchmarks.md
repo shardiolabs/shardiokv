@@ -6,7 +6,7 @@
 
 ## 0. `v0.6.0` Live GPU Benchmarks (Data Plane, Durable L2, Peer Pool, `TP=2`/`PP=2`, and LMCache Comparison)
 
-### 0A. GB10 Unified Memory (`121 GiB`) — `Muse-Glimmer-1.5-30B-fp8` (`vLLM 0.35.0`, `27,960`-Token Shared Prefix)
+### 0A. GB10 Unified Memory (`121 GiB`): `Muse-Glimmer-1.5-30B-fp8` (`vLLM 0.35.0`, `27,960`-Token Shared Prefix)
 
 Verified end-to-end with `--language-model-only --max-model-len 36864 --max-num-batched-tokens 8192 --no-enable-prefix-caching --enforce-eager` across 5 unique 28K prompts (`139,800` tokens total, `39` SWA `sw=2048` + `13` NoPE `head_dim=512` full-attention layers, `SupportsHMA`). Receipt: [gb10-muse-glimmer-15-30b-v060.json](../../bench/e2e_before_after/results/gb10-muse-glimmer-15-30b-v060.json).
 
@@ -18,7 +18,7 @@ Verified end-to-end with `--language-model-only --max-model-len 36864 --max-num-
 | **Shardio KV `TurboQuant35`** (`--l1-mib 8192`) | **`2.83 MiB`** | **`19.21 s`** (`-0.12 s`) | **`0.344 s` / `0.350 s`** (**`56.5×`**) | **`0.365 s`** | **`2,191.3 MiB`** (`2.14 GiB`) | `1.67 GiB` (**`4.14×`**) | `4.90 GiB` RSS saved vs Passthrough (`3,458/3,458` hits, `decode p50 = 195 µs`); Turn 1 (`warm2`) exact, Turn 2 (`warm1` / post-restart) missed on this raw-completion prompt under 3.5-bit lossy quantization on NoPE `head_dim=512` layers |
 | **Shardio KV Durable NVMe L2** (`--l1-mib 64 --l2-durable`, `turboquant35`) | — | `22.14 s` | — | **`0.445 s`** after daemon `SIGTERM` + engine restart (**`43.6×`**) | `86.5 MiB` (post-restart) | `5,668/5,668` chunks recovered | `1,729/1,729` parallel NVMe L2 reads (`4,577` spills before stop, `L1 = 63.94/64 MiB`, `L2 = 278.21 MiB`); Turn 2 missed under `turboquant35` |
 
-### 0B. RTX 4090 Laptop (`16 GiB`) — Apples-to-Apples vs. `LMCache 0.6.0rc2 MP` (`vLLM 0.36.0`, `Qwen/Qwen3-0.6B`, `7,944` Tokens)
+### 0B. 16 GiB Discrete GPU (`RTX 4090 Mobile`): Apples-to-Apples vs. `LMCache 0.6.0rc2 MP` (`vLLM 0.36.0`, `Qwen/Qwen3-0.6B`, `7,944` Tokens)
 
 Executed inside a single shared `vLLM 0.36.0` + `LMCache 0.6.0rc2` Python environment with `--max-model-len 10240 --max-num-batched-tokens 8192 --gpu-memory-utilization 0.35 --no-enable-prefix-caching --enforce-eager` across 4×8K (`31,776` tokens). Receipt: [rtx4090-shardiokv-vs-lmcache-060rc2.json](../../bench/e2e_before_after/results/rtx4090-shardiokv-vs-lmcache-060rc2.json).
 
@@ -32,7 +32,7 @@ Executed inside a single shared `vLLM 0.36.0` + `LMCache 0.6.0rc2` Python enviro
 
 > **Honest caveat:** This script sent raw `/v1/completions` prompts with `max_tokens=20`, and the Turn 2 string check did not pass on any engine (including Stock vLLM `0.36.0`). TTFT, hit counts, and RSS are directly comparable; accuracy is verified separately on GB10 Glimmer 1.5 (`0A`) and the RTX 4090 NVMe soak (`0D`).
 
-### 0C. Two-Host GB10 (`200 GbE`, `0.56 ms` RTT) — Durable L2, Peer KV Pool, `TP=2`, and `PP=2` (`vLLM 0.35.0`, `Qwen/Qwen3-4B`)
+### 0C. Two-Host GB10 (`200 GbE`, `0.56 ms` RTT): Durable L2, Peer KV Pool, `TP=2`, and `PP=2` (`vLLM 0.35.0`, `Qwen/Qwen3-4B`)
 
 Four-suite live GPU qualification on `11,992`-token prompts (`TurboQuant35`, `chunk_blocks=4`, `--no-enable-prefix-caching --enforce-eager --max-num-batched-tokens 16384`; run on `386515a` ahead of the data-plane rewrite). Receipt: [gb10-two-host-v060-qual.json](../../bench/e2e_before_after/results/gb10-two-host-v060-qual.json).
 
@@ -43,7 +43,7 @@ Four-suite live GPU qualification on `11,992`-token prompts (`TurboQuant35`, `ch
 | **3. Two-Host `TP=2` (`--tensor-parallel-size 2 --nnodes 2`)** | Cold `3.42 s` → warm **`2.92 s`** (`1.17×`); exact 50/50 shard split (`211.04 MiB` / `1,656` hits per host) | Exact needle (`SPARK-TP2-5319`) |
 | **4. Two-Host `PP=2` (`--pipeline-parallel-size 2 --nnodes 2`)** | Cold `3.51 s` → warm **`3.39 s`** (`1.03×`); exact 50/50 stage split (`110.82 MiB` / `414` hits per host) | Exact needle (`SPARK-PP2-6194`) |
 
-### 0D. RTX 4090 Laptop (`16 GiB`) — Chunked Prefill & 16-Tenant Bounded NVMe/RSS Soak (`vLLM 0.36.0`, `Qwen/Qwen3-0.6B`)
+### 0D. 16 GiB Discrete GPU (`RTX 4090 Mobile`): Chunked Prefill & 16-Tenant Bounded NVMe/RSS Soak (`vLLM 0.36.0`, `Qwen/Qwen3-0.6B`)
 
 Verified under default `--max-num-batched-tokens 2048 --no-enable-prefix-caching --enforce-eager` with `--l1-mib 16 --l2-max-mib 512 --l2-durable` (run on `611f1fc` ahead of the final review and data-plane commits). Receipt: [rtx4090-memory-nvme-soak.json](../../bench/e2e_before_after/results/rtx4090-memory-nvme-soak.json).
 
@@ -52,7 +52,7 @@ Verified under default `--max-num-batched-tokens 2048 --no-enable-prefix-caching
 
 ---
 
-## 1. Live GPU — vLLM `0.36.0` on RTX 4090 Laptop (`Qwen/Qwen3-1.7B`)
+## 1. Live GPU: vLLM `0.36.0` on 16 GiB Discrete GPU (`RTX 4090 Mobile`, `Qwen/Qwen3-1.7B`)
 
 Verified end-to-end with `enable_prefix_caching=False` (forcing all prefix hits through `shardiokv-daemon`), chunk 0 verbatim sink protection:
 
@@ -69,7 +69,7 @@ Verified end-to-end with `enable_prefix_caching=False` (forcing all prefix hits 
 
 ---
 
-## 2. Live GPU — Keystone Standalone + Published `shardiokv v0.1.0` + vLLM `0.36.0` (RTX 4090 Laptop)
+## 2. Live GPU: Keystone Standalone + Published `shardiokv v0.1.0` + vLLM `0.36.0` (16 GiB Discrete GPU, `RTX 4090 Mobile`)
 
 End-to-end orchestrated deployment (`Qwen/Qwen3-0.6B`, `TurboQuant35`, `pool_mib: 512`):
 - Supervised `shardiokv-daemon 0.1.0` spawned via `keystone deploy model --activate --wait`.
@@ -78,7 +78,7 @@ End-to-end orchestrated deployment (`Qwen/Qwen3-0.6B`, `TurboQuant35`, `pool_mib
 
 ---
 
-## 3. Live GPU — GB10 Unified Memory (`aarch64`, 121 GiB)
+## 3. Live GPU: GB10 Unified Memory (`aarch64`, 121 GiB)
 
 - **Qwen4-35B-A3B-NVFP4 (vLLM `0.35.0`, 30 GDN + 10 QSA + PLE hybrid):**
   - 5-turn 38K agentic coding + subagent fork with forced GPU prefix-cache resets between turns ([gb10-qwen4-35b-agentic-before-after.json](../../bench/e2e_before_after/results/gb10-qwen4-35b-agentic-before-after.json)):
@@ -91,7 +91,7 @@ End-to-end orchestrated deployment (`Qwen/Qwen3-0.6B`, `TurboQuant35`, `pool_mib
 
 ---
 
-## 4. Live GPU — SGLang `1.0.1` & `llama.cpp` `v1.2.0` (RTX 4090 Laptop)
+## 4. Live GPU: SGLang `1.0.1` & `llama.cpp` `v1.2.0` (16 GiB Discrete GPU, `RTX 4090 Mobile`)
 
 - **SGLang `1.0.1` (`ShardioHiCacheStorage` dynamic L3, `Qwen/Qwen3-1.7B`):**
   - BF16: **`4.33×`** (`58.22 MiB / 252 MiB`), `21/21` warm L3 hits after `/flush_cache`.
@@ -103,7 +103,7 @@ End-to-end orchestrated deployment (`Qwen/Qwen3-0.6B`, `TurboQuant35`, `pool_mib
 
 ---
 
-## 5. Live GPU — Bounded Active GPU KV Sparse Offload (RTX 4090 Laptop, Frozen `Qwen3-0.6B`)
+## 5. Live GPU: Bounded Active GPU KV Sparse Offload (16 GiB Discrete GPU, `RTX 4090 Mobile`, Frozen `Qwen3-0.6B`)
 
 ### Live `vLLM 0.36.0` via `shardiokv run --sparse`
 
@@ -149,10 +149,10 @@ Reproducible receipts in [benchmarks/receipts/phase2_live_receipt.json](../../be
 
 ## 6. `v0.2` Codecs, CUDA IPC & Microbenchmarks
 
-- **RTX 4090 Laptop `CUDA IPC` (explicit D2H/H2D host transfers) & Synthetic Tensor Codecs (`torch.randn`, `test_cuda_ipc_and_codecs_e2e.py`):**
+- **16 GiB Discrete GPU (`RTX 4090 Mobile`) `CUDA IPC` (explicit D2H/H2D host transfers) & Synthetic Tensor Codecs (`torch.randn`, `test_cuda_ipc_and_codecs_e2e.py`):**
   - Cross-process CUDA IPC pool transport (`PoolKind::CudaIpc`) verified via runtime `dlopen` (`cudaMemcpy` D2H/H2D transfers).
   - `Fp8E4m3`: **`1.97×`**, `cos = 0.99966`.
   - `TurboQuant25`: **`5.44×`**, `cos = 0.98253`.
 - **Synthetic Sparse Index Microbenchmarks (`Super-Box B=64` + `DC-Box B=16`):**
   - Exact Top-UB branch-and-bound at 1M tokens: **`4.78 ms`** (`5.30×–6.01×` faster scan, `99.99%` leaf pruning, `0` underestimation).
-  - Double-buffered async NVMe prefetch at 64K tokens (RTX 4090 Laptop): `71.98 ms → 1.19 ms` p99 visible stall (**`60.66×`** reduction).
+  - Double-buffered async NVMe prefetch at 64K tokens (16 GiB discrete GPU, `RTX 4090 Mobile`): `71.98 ms → 1.19 ms` p99 visible stall (**`60.66×`** reduction).
