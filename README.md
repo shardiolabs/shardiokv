@@ -82,7 +82,7 @@ Full hardware configs, standalone Hugging Face full-KV vs. sparse comparisons, a
 |---|---|---|
 | `passthrough` | None | `1.00×`, bit-exact (`0.296 s` warm on GB10 Glimmer 1.5; forced for `RecurrentState`, `SinkTailVerbatim`, and `llama.cpp` slots) |
 | `fp8e4m3` | None | `1.91×–1.97×`, `cos = 0.99966` (fastest compressed codec: `0.164 s` warm on 16 GiB discrete GPU, `0.310 s` warm & exact recall on GB10 Glimmer 1.5) |
-| `turboquant35` *(default)* | None | `3.29×–4.33×` (`4.14×` on GB10 Glimmer 1.5, `3.86×` on 16 GiB discrete GPU Qwen3-0.6B; see NoPE raw-completion caveat in `benchmarks.md`) |
+| `turboquant35` *(default)* | None | `2.91×–4.33×` (`4.14×` on GB10 Glimmer 1.5, `3.86×` on 16 GiB discrete GPU Qwen3-0.6B; see NoPE raw-completion caveat in `benchmarks.md`) |
 | `turboquant25` | None | `5.44×`, `cos = 0.98253` (synthetic GPU tensor test) |
 | `kvtc` | Per-model `.skvcalib` | `7.63×` overall (`17.04×` compressed non-sink chunks) on `Qwen3-1.7B` |
 
