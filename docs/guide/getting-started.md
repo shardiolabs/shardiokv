@@ -11,8 +11,8 @@ Serve one long prefix twice, confirm an external hit in `shardiokv status`, and 
 Installs `shardiokv`, `shardiokv-daemon` (compatibility alias), `libshardiokv_client.so`, `shardiokv.h`, and `shardiokv-llamacpp-slot` under `~/.local`. Leaves existing engines, weights, and drivers untouched.
 
 ```bash
-curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.5.0/install.sh \
-  | sh -s -- --version v0.5.0
+curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.6.0/install.sh \
+  | sh -s -- --version v0.6.0
 ```
 
 ### Python connector wheel (vLLM & SGLang only; skip for `llama.cpp`)
@@ -21,7 +21,7 @@ Activate your engine's Python `>= 3.10` environment. The wheel has zero required
 
 ```bash
 python -m pip install --no-deps \
-  https://github.com/shardiolabs/shardiokv/releases/download/v0.5.0/shardiokv-0.5.0-py3-none-any.whl
+  https://github.com/shardiolabs/shardiokv/releases/download/v0.6.0/shardiokv-0.6.0-py3-none-any.whl
 ```
 
 Run `shardiokv doctor` to verify the binary, CUDA runtime discovery, and Python connector imports. *(If `shardiokv serve` is not running yet, `doctor` reporting no active daemon is expected.)*
@@ -121,7 +121,8 @@ Verify cold-restart persistence (use non-streaming `"stream": false` so buffered
 | Goal | Command | Key Behavior & Limits |
 |---|---|---|
 | Ephemeral external cache (vLLM / SGLang) | `shardiokv run -- vllm serve ...` | Private daemon exits with engine; zero cross-restart persistence. |
-| Persistent cache across engine restarts | `shardiokv serve` + `shardiokv run --attach -- ...` | Survives engine restarts while daemon runs; daemon restart clears L1 and standard L2 `.skv` spill files. |
+| Persistent cache across engine & daemon restarts | `shardiokv serve --l2-dir /path/on/nvme --l2-durable` + `shardiokv run --attach -- ...` | Survives both engine restarts and graceful daemon `SIGTERM` restarts via BLAKE3-checksummed binary snapshot + WAL (`manifest.v2.bin` + `manifest.v2.wal`). Omit `--l2-durable` for ephemeral overflow-only L2. |
+| Opt-in multi-node peer KV pool (private LAN/tunnel) | `shardiokv serve --peer-listen <ip:port> --peer <host:port> --peer-token-file <path>` | Shares compressed KV chunks across hosts over authenticated TCP (plaintext TCP — run on private VLAN/WireGuard/Tailscale/TLS tunnel) with `shardiokv purge --propagate`. Single-host daemons open zero network sockets by default. |
 | Bounded active GPU KV on long contexts (vLLM only) | `shardiokv run --sparse --l2-dir /path/on/nvme -- vllm serve ...` | Separate `CUSTOM` backend; **disables prefix caching** (no cross-request reuse); approximate retrieval with latency/recall tradeoffs. Pass `--l2-dir` on local NVMe/SSD so cold `.sseg` files do not land on tmpfs. |
 | Zero-Python `llama.cpp` slot persistence | `shardiokv serve --codec passthrough` + `shardiokv proxy --engine llamacpp` | Restores opaque slot snapshots across `llama-server` restarts. |
 | Per-tenant `cache_salt` from API keys (vLLM) | `shardiokv proxy --engine vllm --salt-from-bearer` | Derives a BLAKE3 `cache_salt` from `Authorization: Bearer <key>` unless overridden by explicit salt headers or request body. Cache namespace isolation only — authenticate clients upstream. |

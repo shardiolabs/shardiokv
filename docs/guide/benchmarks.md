@@ -4,6 +4,54 @@
 
 ---
 
+## 0. `v0.6.0` Live GPU Benchmarks (Data Plane, Durable L2, Peer Pool, `TP=2`/`PP=2`, and LMCache Comparison)
+
+### 0A. GB10 Unified Memory (`121 GiB`) — `Muse-Glimmer-1.5-30B-fp8` (`vLLM 0.35.0`, `27,960`-Token Shared Prefix)
+
+Verified end-to-end with `--language-model-only --max-model-len 36864 --max-num-batched-tokens 8192 --no-enable-prefix-caching --enforce-eager` across 5 unique 28K prompts (`139,800` tokens total, `39` SWA `sw=2048` + `13` NoPE `head_dim=512` full-attention layers, `SupportsHMA`). Receipt: [gb10-muse-glimmer-15-30b-v060.json](../../bench/e2e_before_after/results/gb10-muse-glimmer-15-30b-v060.json).
+
+| Setup | Boot RSS | Cold TTFT | Warm TTFT (Turn 2 / Turn 1) | Post-Engine Restart | 5×28K Daemon RSS | Stored Bytes (`5×28K`) | Recall & Notes |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **Stock vLLM `0.35.0`** (no prefix cache) | `0 MiB` | `19.33 s` | `19.42 s` / `19.38 s` | — | `0 MiB` | — | Exact on all turns |
+| **Shardio KV `Passthrough`** (`--l1-mib 8192`) | **`2.80 MiB`** | `19.88 s` | **`0.326 s` / `0.296 s`** (**`65.4×`**) | **`0.372 s`** | `7,210.5 MiB` (`7.04 GiB`) | `6.92 GiB` (`1.00×`) | Exact on all turns (`3,458/3,458` hits, `decode p50 = 27 µs`, `0` cross-tenant hits) |
+| **Shardio KV `Fp8E4m3`** (`--l1-mib 8192`) | **`2.83 MiB`** | **`19.33 s`** (`+0.00 s`) | **`0.310 s` / `0.319 s`** (**`62.7×`**) | **`0.346 s`** | **`4,404.8 MiB`** (`4.30 GiB`) | `3.55 GiB` (**`1.95×`**) | Exact on all turns (`3,458/3,458` hits, `decode p50 = 37 µs`, `2.74 GiB` RSS saved vs Passthrough) |
+| **Shardio KV `TurboQuant35`** (`--l1-mib 8192`) | **`2.83 MiB`** | **`19.21 s`** (`-0.12 s`) | **`0.344 s` / `0.350 s`** (**`56.5×`**) | **`0.365 s`** | **`2,191.3 MiB`** (`2.14 GiB`) | `1.67 GiB` (**`4.14×`**) | `4.90 GiB` RSS saved vs Passthrough (`3,458/3,458` hits, `decode p50 = 195 µs`); Turn 1 (`warm2`) exact, Turn 2 (`warm1` / post-restart) missed on this raw-completion prompt under 3.5-bit lossy quantization on NoPE `head_dim=512` layers |
+| **Shardio KV Durable NVMe L2** (`--l1-mib 64 --l2-durable`, `turboquant35`) | — | `22.14 s` | — | **`0.445 s`** after daemon `SIGTERM` + engine restart (**`43.6×`**) | `86.5 MiB` (post-restart) | `5,668/5,668` chunks recovered | `1,729/1,729` parallel NVMe L2 reads (`4,577` spills before stop, `L1 = 63.94/64 MiB`, `L2 = 278.21 MiB`); Turn 2 missed under `turboquant35` |
+
+### 0B. RTX 4090 Laptop (`16 GiB`) — Apples-to-Apples vs. `LMCache 0.6.0rc2 MP` (`vLLM 0.36.0`, `Qwen/Qwen3-0.6B`, `7,944` Tokens)
+
+Executed inside a single shared `vLLM 0.36.0` + `LMCache 0.6.0rc2` Python environment with `--max-model-len 10240 --max-num-batched-tokens 8192 --gpu-memory-utilization 0.35 --no-enable-prefix-caching --enforce-eager` across 4×8K (`31,776` tokens). Receipt: [rtx4090-shardiokv-vs-lmcache-060rc2.json](../../bench/e2e_before_after/results/rtx4090-shardiokv-vs-lmcache-060rc2.json).
+
+| Setup | Boot RSS | Cold TTFT | Warm TTFT (Turn 2 / Turn 1) | Post-Engine Restart | 1×8K RSS | 4×8K RSS | Stored Bytes (`4×8K`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Stock vLLM `0.36.0`** | `0 MiB` | `0.279 s` | `0.252 s` / `0.241 s` | — | `0 MiB` | `0 MiB` | — |
+| **LMCache `0.6.0rc2` MP** (`--l1-size-gb 2`) | `3,141.9 MiB` (`3.07 GiB`) | **`0.293 s`** | **`0.147 s` / `0.149 s`** (`1.64×` vs stock) | `0.292 s` | `4,985.8 MiB` (`4.87 GiB`) | `4,986.6 MiB` (`4.87 GiB`) | `1.00×` (uncompressed) |
+| **Shardio KV `Fp8E4m3`** (`--l1-mib 4096`) | **`3.96 MiB`** | `0.454 s` | **`0.194 s` / `0.164 s`** (**`1.47×`** vs stock) | **`0.182 s`** (`1.61×` faster than LMCache) | **`650.7 MiB`** | **`2,279.8 MiB`** (`2.23 GiB`) | `1,832.5 MiB` (`1.91×`, `decode p50 = 0.95 ms`, `1,708` hits) |
+| **Shardio KV `Passthrough`** (`--l1-mib 4096`) | **`4.02 MiB`** | `0.684 s` | **`0.201 s` / `0.173 s`** (`1.39×` vs stock) | **`0.181 s`** | `939.8 MiB` | `3,583.3 MiB` (`3.50 GiB`) | `3,500.0 MiB` (`1.00×`, `1,708` hits) |
+| **Shardio KV `TurboQuant35`** (`--l1-mib 4096`) | **`4.03 MiB`** | `0.421 s` | `0.380 s` / `0.346 s` | `0.383 s` | **`411.1 MiB`** | **`1,241.2 MiB`** (`1.21 GiB`) | `906.1 MiB` (**`3.86×`**, `1,708` hits) |
+
+> **Honest caveat:** This script sent raw `/v1/completions` prompts with `max_tokens=20`, and the Turn 2 string check did not pass on any engine (including Stock vLLM `0.36.0`). TTFT, hit counts, and RSS are directly comparable; accuracy is verified separately on GB10 Glimmer 1.5 (`0A`) and the RTX 4090 NVMe soak (`0D`).
+
+### 0C. Two-Host GB10 (`200 GbE`, `0.56 ms` RTT) — Durable L2, Peer KV Pool, `TP=2`, and `PP=2` (`vLLM 0.35.0`, `Qwen/Qwen3-4B`)
+
+Four-suite live GPU qualification on `11,992`-token prompts (`TurboQuant35`, `chunk_blocks=4`, `--no-enable-prefix-caching --enforce-eager --max-num-batched-tokens 16384`; run on `386515a` ahead of the data-plane rewrite). Receipt: [gb10-two-host-v060-qual.json](../../bench/e2e_before_after/results/gb10-two-host-v060-qual.json).
+
+| Suite | Measurement | Result |
+|---|---|---|
+| **1. Durable L2 (`--l1-mib 16 --l2-durable`, `SIGTERM` + restart)** | Cold `21.11 s` → post-restart warm **`6.61 s`** (`3.20×`); `1,656/1,656` chunks (`415.72 MiB`) recovered from `manifest.v2.bin` | Exact needle (`SPARK-DURABLE-7429`) |
+| **2. Two-Host Peer KV Pool (Host A → Host B)** | Host A cold `7.04 s` → Host B remote peer hit **`4.36 s`** (`1.61×`, `1,656` remote hits, `415.72 MiB` transferred & promoted); cross-tenant `tenant-beta`: `0` hits; `purge --propagate` freed `3,312` chunks across both hosts (`0` post-purge hits) | Exact needle (`SPARK-PEER-8841`) |
+| **3. Two-Host `TP=2` (`--tensor-parallel-size 2 --nnodes 2`)** | Cold `3.42 s` → warm **`2.92 s`** (`1.17×`); exact 50/50 shard split (`211.04 MiB` / `1,656` hits per host) | Exact needle (`SPARK-TP2-5319`) |
+| **4. Two-Host `PP=2` (`--pipeline-parallel-size 2 --nnodes 2`)** | Cold `3.51 s` → warm **`3.39 s`** (`1.03×`); exact 50/50 stage split (`110.82 MiB` / `414` hits per host) | Exact needle (`SPARK-PP2-6194`) |
+
+### 0D. RTX 4090 Laptop (`16 GiB`) — Chunked Prefill & 16-Tenant Bounded NVMe/RSS Soak (`vLLM 0.36.0`, `Qwen/Qwen3-0.6B`)
+
+Verified under default `--max-num-batched-tokens 2048 --no-enable-prefix-caching --enforce-eager` with `--l1-mib 16 --l2-max-mib 512 --l2-durable` (run on `611f1fc` ahead of the final review and data-plane commits). Receipt: [rtx4090-memory-nvme-soak.json](../../bench/e2e_before_after/results/rtx4090-memory-nvme-soak.json).
+
+- **4-step `8,007`-token chunked prefill:** cached `868/868` chunks (`4.36 s` cold → **`3.02 s`** warm, `800` parallel NVMe L2 reads, exact needle).
+- **16-tenant NVMe churn soak (`14,688` spills, `12,687` evictions):** GPU VRAM stayed flat at `5,627 MiB` (`109 MiB` idle on shutdown), `L1 = 15.94 / 16 MiB`, `L2 = 511.89 / 512 MiB`, daemon RSS stayed bounded with zero drift (`183.3 → 170.1 MiB`, dropping `193.4 → 114.1 MiB` on `purge --all` with `0` `.skv` files remaining), and post-churn NVMe replays hit `868/868` (`2.87 s` / `2.97 s`, exact needle).
+
+---
+
 ## 1. Live GPU — vLLM `0.36.0` on RTX 4090 Laptop (`Qwen/Qwen3-1.7B`)
 
 Verified end-to-end with `enable_prefix_caching=False` (forcing all prefix hits through `shardiokv-daemon`), chunk 0 verbatim sink protection:

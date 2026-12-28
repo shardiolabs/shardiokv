@@ -1,21 +1,21 @@
 # Shardio KV (`shardiokv`)
 
-**A single-node external KV cache daemon in Rust for vLLM, SGLang and llama.cpp — no compiled PyTorch extensions.**
+**An external KV cache daemon in Rust for vLLM, SGLang and llama.cpp — no compiled PyTorch extensions, `~4 MiB` boot RSS, built-in compression, durable NVMe L2, and opt-in TCP peer pooling.**
 
-Inference engines evict KV cache when VRAM fills up and lose it when the engine process exits. Shardio KV stores reusable prefix blocks out-of-process in host DRAM (with optional local disk spill) and loads matching blocks back instead of running prefill again.
+Inference engines evict KV cache when VRAM fills up and lose it when the engine process exits. Shardio KV stores reusable prefix blocks out-of-process in host DRAM and optional durable NVMe L2 (or shares them across hosts via an opt-in peer pool), loading matching blocks back over CUDA-pinned `memfd` instead of running prefill again.
 
-The Python connector wheel has zero required dependencies and ships no compiled PyTorch C++ extensions (it uses the `torch` already installed in your engine environment). The `llama.cpp` proxy and C-ABI client library require no Python at all.
+The Python connector wheel has zero required dependencies and ships no compiled PyTorch C++ extensions (it uses the `torch` already installed in your engine environment and pins `memfd` via stdlib `ctypes` `cudaHostRegister`). The `llama.cpp` proxy and C-ABI client library require no Python at all.
 
 ```bash
 # 1. Install native binary, C-ABI library, and llama.cpp slot CLI (~/.local)
-curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.5.0/install.sh \
-  | sh -s -- --version v0.5.0
+curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.6.0/install.sh \
+  | sh -s -- --version v0.6.0
 
 # 2. vLLM / SGLang only: install the pure-Python connector wheel in your engine venv
 python -m pip install --no-deps \
-  https://github.com/shardiolabs/shardiokv/releases/download/v0.5.0/shardiokv-0.5.0-py3-none-any.whl
+  https://github.com/shardiolabs/shardiokv/releases/download/v0.6.0/shardiokv-0.6.0-py3-none-any.whl
 
-# 3. Verify and launch (or use `shardiokv serve` + `shardiokv run --attach` for restart persistence)
+# 3. Verify and launch (or use `shardiokv serve --l2-dir ... --l2-durable` + `shardiokv run --attach`)
 shardiokv doctor
 shardiokv run -- vllm serve Qwen/Qwen3-0.6B --host 127.0.0.1
 ```
@@ -24,26 +24,26 @@ shardiokv run -- vllm serve Qwen/Qwen3-0.6B --host 127.0.0.1
 
 ## Architecture
 
-![Shardio KV v0.5.0 architecture](docs/assets/shardiokv-architecture.svg)
+![Shardio KV v0.6.0 architecture](docs/assets/shardiokv-architecture.svg)
 
-- **Control plane:** Authenticated Unix domain socket (`AF_UNIX`) with peer UID verification, `0600` launch token, and connection-scoped pools.
-- **Data plane:** Linux `memfd` mappings transferred via `SCM_RIGHTS`, plus opt-in `CUDA IPC` (`dlopen`, explicit D2H/H2D transfers). L1 holds compressed blocks in host RAM; optional L2 spills to `0600` files (`POSIX_FADV_DONTNEED`) when `--l2-dir` points to local disk/NVMe.
-- **Channel-enforced codecs:** Lossy codecs (`turboquant35`, `turboquant25`, `fp8e4m3`, calibrated `kvtc`) apply only to attention KV. On `RecurrentState` (Mamba/GDN) and `SinkTailVerbatim`, the daemon automatically forces `passthrough` storage and Rust key derivation rejects lossy codecs with `LossyCodecOnLosslessChannel`.
-- **Two distinct vLLM paths:** Standard `shardiokv run` wires the V1 KV connector for cross-request prefix reuse. `shardiokv run --sparse` installs a separate vLLM `CUSTOM` attention backend (`vllm.general_plugins`), disables prefix caching (`--no-enable-prefix-caching`), and bounds active GPU KV per sequence with approximate retrieval (no cross-request prefix reuse).
+- **Control plane:** Authenticated Unix domain socket (`AF_UNIX`) with peer UID verification, `0600` launch token, and connection-scoped pools. Zero network listeners open by default; optional multi-node peer serving (`--peer-listen` / `--peer`) uses constant-time shared-token auth over private networks or tunnels.
+- **Data plane:** Double-buffered Linux `memfd` pools transferred via `SCM_RIGHTS` and page-locked via stdlib `ctypes` `cudaHostRegister` (`10.8 GB/s` H2D on RTX 4090 Laptop, matching `torch.empty(..., pin_memory=True)`), GPU-side pack/unpack, async CUDA copy stream overlapping saves with forward layers, zero-copy `Arc<Vec<u8>>` L1 arena, parallel direct-into-`memfd` Rayon decode, plus opt-in `CUDA IPC`. Optional L2 spills to `0600` files (`POSIX_FADV_DONTNEED`, parallel lock-free NVMe reads); `--l2-durable` adds a BLAKE3-checksummed binary snapshot (`manifest.v2.bin`) + WAL (`manifest.v2.wal`) surviving graceful daemon restarts.
+- **Channel-enforced codecs:** Lossy codecs (`fp8e4m3`, `turboquant35`, `turboquant25`, calibrated `kvtc`) apply only to attention KV. On `RecurrentState` (Mamba/GDN/PLE) and `SinkTailVerbatim`, the daemon automatically forces `passthrough` storage and Rust key derivation rejects lossy codecs with `LossyCodecOnLosslessChannel`.
+- **Two distinct vLLM paths:** Standard `shardiokv run` wires the V1 KV connector for cross-request prefix reuse (supporting `TP >= 2`, `PP >= 2`, chunked prefill, and `SupportsHMA`). `shardiokv run --sparse` installs a separate vLLM `CUSTOM` attention backend (`vllm.general_plugins`), disables prefix caching (`--no-enable-prefix-caching`), and bounds active GPU KV per sequence with approximate retrieval (no cross-request prefix reuse).
 
 ---
 
 ## Measured Results
 
-### Standard External Prefix Caching
+### Standard External Prefix Caching (`v0.6.0`)
 
 | Workload | Measurement | Outcome & Caveats |
 |---|---|---|
-| **GB10, vLLM `0.35.0`, `Qwen3.8-27B-NVFP4` (32,751 tok)** | Baseline cold/warm `25.73 s / 25.69 s` (GPU cache reset) → `Passthrough` `28.37 s / 4.88 s`; `TurboQuant35` **`43.73 s / 4.88 s`** (`2,174.81 → 645.03 MiB`) | `672` external hits, exact passkey. Cold write adds latency (default codec saves memory, not cold time); see `benchmarks.md` for the 4-tenant thrash caveat (`0` external hits under that config). |
-| **RTX 4090 Laptop, vLLM `0.36.0`, `Qwen3-1.7B`** | `Passthrough`: `95.42 MB` (`1.00×`, `~0.05 ms` decode p50); `TurboQuant35`: **`29.02 MB` (`3.29×`, `3.02 ms`)**; `KvtcPerLayer` (cuBLAS): **`12.51 MB` (`7.63×`, `0.85 ms`)** | `364/364` hits, exact recall, `0` cross-salt leaks. `cumem` sleep `8.12 → 0.45 GiB`, wake `0.33 s`, `196/196` warm hits, `PURGE(Salt)` cleared all `196`. |
-| **GB10, vLLM `0.35.0`, `Muse-Glimmer-1.5-30B-fp8` (HMA)** | `208.00 → 58.72 MiB` (`3.54×`, `TurboQuant35`) | `416/416` external hits, `0` misses, exact recall at 28K. |
-| **RTX 4090 Laptop, SGLang `1.0.1`, `Qwen3-1.7B`** | `252 → 58.22 MiB` (`4.33×`, `ShardioHiCacheStorage` L3) | `21/21` warm hits after `/flush_cache`; `fp8_e4m3`: `35/35` bit-exact hits. |
-| **RTX 4090 Laptop, `llama.cpp v1.2.0`, `Qwen3-0.6B-Q8`** | Restored `1,937` tokens after cold `llama-server` restart; server prompt eval **`77.9 ms → 26.6 ms`** | Different Bearer token missed. Server prompt-eval timing excludes full proxy/restore latency. |
+| **GB10, vLLM `0.35.0`, `Muse-Glimmer-1.5-30B-fp8` (27,960 tok, HMA)** | Stock `19.33 s` cold / `19.38–19.42 s` warm → `Passthrough` `19.88 s` / **`0.296–0.326 s`** (**`65×`**); `Fp8E4m3` (`1.95×`) **`19.33 s` / `0.310–0.319 s`** (**`63×`**, `37 µs` decode p50); `TurboQuant35` (`4.14×`) `19.21 s` / `0.344–0.350 s` (`2.14 GiB` vs `7.04 GiB` 5×28K RSS); Durable NVMe L2 (`--l1-mib 64 --l2-durable` across `SIGTERM`) **`0.445 s`** (**`44×`**) | `2.8 MiB` boot RSS, `3,458/3,458` hits (`0` cross-tenant). `Passthrough` and `Fp8E4m3` passed 100% of needle turns; under aggressive 3.5-bit `TurboQuant35` on Glimmer's NoPE `head_dim=512` layers, Turn 1 passed while Turn 2 missed on raw completions. |
+| **RTX 4090 Laptop, vLLM `0.36.0`, `Qwen3-0.6B` (7,944 tok) vs. `LMCache 0.6.0rc2 MP`** | Stock `0.279 s` / `0.241–0.252 s`; **LMCache MP** (`3.07 GiB` boot / `4.87 GiB` loaded RSS): `0.293 s` / **`0.147–0.149 s`** (`0.292 s` post-restart); **Shardio KV `Fp8E4m3`** (`3.96 MiB` boot / `2.23 GiB` 4×8K RSS): `0.454 s` / **`0.164–0.194 s`** (`1.47×` vs stock, **`0.182 s`** post-restart); `Passthrough`: **`0.173–0.201 s`** (`0.181 s` post-restart); `TurboQuant35` (`3.86×`, `1.21 GiB` 4×8K RSS): `0.421 s` / `0.346–0.380 s` | `1,708` hits, zero compiled PyTorch extensions and zero required wheel dependencies. Raw `/v1/completions` prompt without `/no_think` did not pass Turn 2 string extraction on any engine including Stock; TTFT and RSS are directly comparable. |
+| **2× GB10 (200 GbE), vLLM `0.35.0`, `Qwen3-4B` (11,992 tok, `TurboQuant35`)** | Durable L2 (`--l1-mib 16`, `SIGTERM` + restart): `21.11 s → 6.61 s` (`1,656/1,656` recovered); Two-host Peer Pool: `7.04 s → 4.36 s` (`1,656` remote hits, `purge --propagate` cleared `3,312` chunks); `TP=2`: `3.42 s → 2.92 s`; `PP=2`: `3.51 s → 3.39 s` | Exact needle recall across all four suites, exact 50/50 shard/stage split, `0` cross-tenant hits. *(Run on `386515a` ahead of the `v0.6.0` data-plane rewrite.)* |
+| **RTX 4090 Laptop, vLLM `0.36.0`, `Qwen3-0.6B` 16-Tenant NVMe & Chunked-Prefill Soak** | 4-step 8,007-tok chunked prefill (`--max-num-batched-tokens 2048`): `4.36 s → 3.02 s` (`868/868` hits, `800` NVMe reads); 16-tenant churn (`14,688` spills, `12,687` evictions): GPU VRAM flat `5,627 MiB`, `L1 = 15.94/16 MiB`, `L2 = 511.89/512 MiB`, daemon RSS `183 → 170 MiB` (`114 MiB` after `purge --all`, `0` `.skv` left) | Exact needle recall on cold, warm, and post-churn NVMe replays (`2.87 s` / `2.97 s`). |
+| **RTX 4090 Laptop, vLLM `0.36.0`, `Qwen3-1.7B` & SGLang `1.0.1` & `llama.cpp v1.2.0`** | vLLM `KvtcPerLayer` (cuBLAS): **`7.63×`** (`95.42 → 12.51 MB`, `0.85 ms` decode p50, `364/364` hits, `cumem` sleep/wake); SGLang `HiCache` L3: **`4.33×`** (`252 → 58.22 MiB`, `21/21` hits); `llama.cpp` cold restart: `1,937` tokens restored, prompt eval **`77.9 ms → 26.6 ms`** | Exact recall, `0` cross-salt leaks. Server prompt-eval timing on `llama.cpp` excludes full proxy/restore latency. |
 
 ### vLLM `--sparse` Mode (Bounded Active GPU KV, Approximate Retrieval)
 
@@ -61,8 +61,8 @@ Full hardware configs, standalone Hugging Face full-KV vs. sparse comparisons, a
 ## Use Something Else When
 
 - **Your prefixes already fit in GPU VRAM:** engine-native prefix caching has lower latency and zero serialization overhead.
-- **You need multi-node shared KV, RDMA transfer, GPUDirect Storage, or P/D disaggregation:** use **LMCache**, **Mooncake**, or **NVIDIA Dynamo / NIXL**. Shardio KV is intentionally single-host today.
-- **You need durable storage across daemon restarts:** standard L2 `.skv` disk spill is overflow capacity; restarting `shardiokv` clears L1 and deletes old `.skv` spill files on startup.
+- **You need RDMA fabric transfers, GPUDirect Storage, CacheBlend non-prefix reuse, or prefill/decode disaggregation:** use **LMCache**, **Mooncake**, or **NVIDIA Dynamo / NIXL**. Shardio KV's opt-in peer pool uses plaintext TCP over private networks or tunnels for small clusters without RDMA/GDS infrastructure.
+- **You need cross-engine KV interchange:** blocks written by vLLM are read by compatible vLLM configs; SGLang and `llama.cpp` maintain their own layouts.
 - **You need exact long-context recall:** do not use `--sparse`; sparse retrieval is approximate, slower when full KV fits, and turns off cross-request prefix caching.
 
 ---
@@ -72,32 +72,33 @@ Full hardware configs, standalone Hugging Face full-KV vs. sparse comparisons, a
 | Command | Use Case | Notes |
 |---|---|---|
 | `shardiokv run -- vllm serve ...` | Single-command external KV cache | Private temporary daemon; exits with the engine. |
-| `shardiokv serve` + `shardiokv run --attach -- ...` | Persist cache across engine restarts + `shardiokv status` | Survives engine restarts while `shardiokv serve` stays up. |
-| `shardiokv run --sparse -- vllm serve ...` | Bounded active GPU KV on long contexts (vLLM only) | Disables prefix caching; pass `--l2-dir` on local NVMe/SSD for cold `.sseg` spill. |
+| `shardiokv serve --l2-dir /nvme/skv --l2-durable` + `shardiokv run --attach -- ...` | Persist cache across engine **and** daemon restarts | WAL + BLAKE3 binary snapshot (`manifest.v2.bin`) survives graceful `SIGTERM`; omit `--l2-durable` for ephemeral overflow. |
+| `shardiokv serve --peer-listen ... --peer ... --peer-token-file ...` | Multi-node peer KV pool (private LAN/tunnel) | Shares compressed chunks over authenticated TCP with `Locate` affinity and `shardiokv purge --propagate`. |
+| `shardiokv run --sparse --l2-dir /nvme/skv -- vllm serve ...` | Bounded active GPU KV on long contexts (vLLM only) | Disables prefix caching; approximate retrieval; pass `--l2-dir` on local NVMe/SSD for cold `.sseg` spill. |
 | `shardiokv serve --codec passthrough` + `shardiokv proxy --engine llamacpp` | Cold-restart slot restore for `llama-server` | Zero Python; shares `--slot-save-path` with `llama-server --slots`. |
 | `shardiokv proxy --engine vllm --salt-from-bearer` | Derive per-tenant `cache_salt` from Bearer keys | Cache namespace isolation only — not client authentication. |
 
 | Codec | Calibration | Observed Ratio / Scope |
 |---|---|---|
-| `passthrough` | None | `1.00×`, bit-exact (forced for `RecurrentState`, `SinkTailVerbatim`, and `llama.cpp` slots) |
-| `fp8e4m3` | None | `1.97×`, `cos = 0.99966` (synthetic GPU tensor test) |
-| `turboquant35` *(default)* | None | `3.29×` on `Qwen3-1.7B`, `3.54×` on `Muse-Glimmer-1.5-30B-fp8` |
+| `passthrough` | None | `1.00×`, bit-exact (`0.296 s` warm on GB10 Glimmer 1.5; forced for `RecurrentState`, `SinkTailVerbatim`, and `llama.cpp` slots) |
+| `fp8e4m3` | None | `1.91×–1.97×`, `cos = 0.99966` (fastest compressed codec: `0.164 s` warm on RTX 4090, `0.310 s` warm & exact recall on GB10 Glimmer 1.5) |
+| `turboquant35` *(default)* | None | `3.29×–4.33×` (`4.14×` on GB10 Glimmer 1.5, `3.86×` on RTX 4090 Qwen3-0.6B; see NoPE raw-completion caveat in `benchmarks.md`) |
 | `turboquant25` | None | `5.44×`, `cos = 0.98253` (synthetic GPU tensor test) |
 | `kvtc` | Per-model `.skvcalib` | `7.63×` overall (`17.04×` compressed non-sink chunks) on `Qwen3-1.7B` |
 
 ---
 
-## `v0.5.0` Support Matrix
+## `v0.6.0` Support Matrix
 
 CPU and synthetic daemon tests do not establish live GPU engine qualification.
 
-### Live-GPU Verified (`TP=1`)
+### Live-GPU Verified (`TP=1` and Two-Host `TP=2` / `PP=2`)
 
 | Engine | Integration | Tested Versions & Hardware | Scope & Limits |
 |---|---|---|---|
-| **vLLM** | V1 `KVConnector` (`shardiokv_vllm.connector`) | `0.35.0`, `0.36.0` (RTX 4090 Laptop, GB10) | Per-request `cache_salt`, `SupportsHMA`, `fp8`, `cumem` sleep/wake, `PURGE(Salt)`. |
+| **vLLM** | V1 `KVConnector` (`shardiokv_vllm.connector`) | `0.35.0`, `0.36.0` (RTX 4090 Laptop, 1× & 2× GB10) | Per-request `cache_salt`, `SupportsHMA`, `fp8`, `cumem` sleep/wake, `PURGE(Salt)`, chunked prefill, durable L2, 2-host peer pool, `TP=2`, `PP=2`. |
 | **vLLM (`--sparse`)** | `vllm.general_plugins` (`CUSTOM` backend) | `0.35.0`, `0.36.0` (RTX 4090 Laptop, GB10) | Dense & hybrid models; no cross-request prefix reuse; approximate recall (not for NoPE models). |
-| **SGLang** | Dynamic `HiCacheStorage` L3 (`shardiokv_sglang.hicache`) | `1.0.1` (RTX 4090 Laptop) | Deployment-scoped salt; BF16 & `fp8_e4m3`. |
+| **SGLang** | Dynamic `HiCacheStorage` L3 (`shardiokv_sglang.hicache`) | `1.0.1` (RTX 4090 Laptop, `TP=1`) | Deployment-scoped salt; BF16 & `fp8_e4m3`. Multi-rank `batch_exists_all_ranks()` / `locate()` CPU-tested only. |
 | **`llama.cpp`** | Native `shardiokv proxy` + C++17 `shardiokv-llamacpp-slot` | `v1.2.0` (RTX 4090 Laptop) | Opaque passthrough slot snapshots; requires shared `--slot-save-path`. |
 
 ### Preview (Daemon-E2E Tested; Live Target-Engine GPU Runs Pending)
@@ -115,12 +116,12 @@ CPU and synthetic daemon tests do not establish live GPU engine qualification.
 
 | Guide | Contents |
 |---|---|
-| [Quickstart](docs/guide/getting-started.md) | Verify a vLLM external hit, restart-only-vLLM test, zero-Python `llama.cpp` proxy |
+| [Quickstart](docs/guide/getting-started.md) | Verify a vLLM external hit, restart-only-vLLM test, durable L2, zero-Python `llama.cpp` proxy |
 | [Installation & systemd](docs/guide/install.md) | `install.sh`, `--systemd`, `--system`, wheel, GHCR container, source builds |
 | [Engine Integrations](docs/guide/engines.md) | vLLM, SGLang, `llama.cpp`, TensorFold, TensorRT-LLM, MLX, C-ABI, Keystone opt-in |
-| [Codecs, CUDA IPC & Tuning](docs/guide/codecs-and-tuning.md) | Codec selection, `kvtc` calibration, CUDA IPC, L1/L2 sizing |
-| [Security & Isolation](docs/guide/security-and-isolation.md) | UDS peer UID, launch tokens, `cache_salt`, `--per-salt-mib`, `PURGE(Salt)` |
-| [Benchmarks & Receipts](docs/guide/benchmarks.md) | Full hardware configs, cold/warm timings, sparse tradeoffs, JSON receipts |
+| [Codecs, CUDA IPC & Tuning](docs/guide/codecs-and-tuning.md) | Codec selection, `kvtc` calibration, CUDA-pinned `memfd` & CUDA IPC, durable L2, peer pools |
+| [Security & Isolation](docs/guide/security-and-isolation.md) | UDS peer UID, launch tokens, `cache_salt`, `--per-salt-mib`, `PURGE(Salt)`, `--propagate` |
+| [Benchmarks & Receipts](docs/guide/benchmarks.md) | Full hardware configs, cold/warm timings, LMCache comparison, sparse tradeoffs, JSON receipts |
 | [Architecture Notes](docs/ARCHITECTURE.md) | Design rationale and historical codec feasibility tables |
 | [Releasing](docs/operations/releasing.md) | Reproducible builds, release-docs CI guard, GHCR & Labs sync checklist |
 
