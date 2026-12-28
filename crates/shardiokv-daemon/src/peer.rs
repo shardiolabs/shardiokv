@@ -77,7 +77,7 @@ pub trait PeerHandler: Send + Sync + 'static {
         keys: &[ChunkKey],
         max_total_bytes: usize,
     ) -> Vec<Option<VerifiedPeerChunk>>;
-    fn handle_purge(&self, scope: &PurgeScope) -> Result<(u64, u64), String>;
+    fn handle_purge(&self, scope: &PurgeScope, fence_ms: u64) -> Result<(u64, u64), String>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +100,10 @@ enum PeerOp {
     },
     Purge {
         scope: PurgeScope,
+        /// Duration (ms) for which the receiving peer suppresses remote promotions after purging
+        /// so no in-flight cross-peer fetch can repopulate a revoked scope during propagation.
+        #[serde(default)]
+        fence_ms: u64,
     },
 }
 
@@ -190,6 +194,11 @@ impl PeerPool {
     #[must_use]
     pub fn promote_to_local(&self) -> bool {
         self.promote_to_local
+    }
+
+    #[must_use]
+    pub fn timeout_ms(&self) -> u64 {
+        self.timeout.as_millis() as u64
     }
 
     #[must_use]
@@ -359,15 +368,18 @@ impl PeerPool {
         out
     }
 
-    /// Fans out `PeerOp::Purge` in parallel across all peers and returns
-    /// `(chunks_removed, bytes_freed, failed_peers)`.
-    pub fn propagate_purge(&self, scope: &PurgeScope) -> (u64, u64, Vec<String>) {
+    /// Fans out `PeerOp::Purge` in parallel across all peers (with a promotion-suppression
+    /// `fence_ms` window) and returns `(chunks_removed, bytes_freed, failed_peers)`.
+    pub fn propagate_purge(&self, scope: &PurgeScope, fence_ms: u64) -> (u64, u64, Vec<String>) {
         if self.peers.is_empty() {
             return (0, 0, Vec::new());
         }
         let deadline = Instant::now() + self.timeout;
         let results = fanout_bounded(&self.peers, |addr| {
-            (addr.clone(), self.rpc_purge(addr, scope, deadline))
+            (
+                addr.clone(),
+                self.rpc_purge(addr, scope, fence_ms, deadline),
+            )
         });
         let mut total_chunks = 0u64;
         let mut total_bytes = 0u64;
@@ -521,7 +533,13 @@ impl PeerPool {
         }
     }
 
-    fn rpc_purge(&self, addr: &str, scope: &PurgeScope, deadline: Instant) -> Option<(u64, u64)> {
+    fn rpc_purge(
+        &self,
+        addr: &str,
+        scope: &PurgeScope,
+        fence_ms: u64,
+        deadline: Instant,
+    ) -> Option<(u64, u64)> {
         let res = (|| -> io::Result<(u64, u64)> {
             let mut stream = self.connect(addr, deadline)?;
             let req = PeerRequest {
@@ -529,6 +547,7 @@ impl PeerPool {
                 token_hex: self.token_hex.clone(),
                 op: PeerOp::Purge {
                     scope: scope.clone(),
+                    fence_ms,
                 },
             };
             write_json_frame_deadline(&mut stream, &req, deadline)?;
@@ -758,7 +777,7 @@ fn handle_peer_connection(
             }
             stream.flush()?;
         }
-        PeerOp::Purge { scope } => match handler.handle_purge(&scope) {
+        PeerOp::Purge { scope, fence_ms } => match handler.handle_purge(&scope, fence_ms) {
             Ok((chunks_removed, bytes_freed)) => {
                 write_json_frame(
                     &mut stream,

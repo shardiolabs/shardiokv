@@ -181,6 +181,9 @@ struct DaemonState {
     /// Per-connection scoped `memfd` pools (`(conn_id, pool_id)`) so multi-GPU TP ranks and
     /// concurrent C-ABI clients registering identical `pool_id`s never collide.
     pools: HashMap<(u64, u32), RegisteredPool>,
+    /// Until this deadline, remote peer promotions are suppressed so in-flight cross-peer
+    /// fetches cannot repopulate a scope while a propagated purge converges across the mesh.
+    promote_blocked_until: Option<Instant>,
 }
 
 struct SharedDaemon {
@@ -234,7 +237,7 @@ impl SharedDaemon {
         }
     }
 
-    fn execute_local_purge(&self, scope: &PurgeScope) -> (u64, u64) {
+    fn execute_local_purge(&self, scope: &PurgeScope, fence_ms: u64) -> (u64, u64) {
         self.wait_all_saves();
         self.wait_all_prefetches();
         let mut st = self.state.lock().unwrap();
@@ -250,9 +253,16 @@ impl SharedDaemon {
                 chunks_removed += st.sparse.purge_all();
             }
         }
-        // Advance purge generation while holding state lock so any in-flight remote fetch
-        // started before this purge is fenced from promoting revoked chunks back into local L1/L2.
+        // Advance purge generation and extend the remote-promotion suppression fence while
+        // holding state lock so no in-flight cross-peer load can resurrect revoked chunks.
         self.purge_gen.fetch_add(1, Ordering::AcqRel);
+        if fence_ms > 0 {
+            let until = Instant::now() + Duration::from_millis(fence_ms);
+            st.promote_blocked_until = Some(match st.promote_blocked_until {
+                Some(prev) if prev > until => prev,
+                _ => until,
+            });
+        }
         (chunks_removed, bytes_freed)
     }
 }
@@ -374,11 +384,12 @@ impl PeerHandler for SharedDaemon {
         out
     }
 
-    fn handle_purge(&self, scope: &PurgeScope) -> Result<(u64, u64), String> {
+    fn handle_purge(&self, scope: &PurgeScope, fence_ms: u64) -> Result<(u64, u64), String> {
         let Some(_guard) = self.try_begin_dispatch() else {
             return Err("peer daemon is shutting down".into());
         };
-        Ok(self.execute_local_purge(scope))
+        let eff_fence = fence_ms.max(self.peer_pool.timeout_ms().saturating_mul(2));
+        Ok(self.execute_local_purge(scope, eff_fence))
     }
 }
 
@@ -530,6 +541,7 @@ impl ShardioKvServer {
                 arena,
                 sparse,
                 pools: HashMap::new(),
+                promote_blocked_until: None,
             }),
             saves: (Mutex::new(SaveTracker::default()), Condvar::new()),
             prefetches: (Mutex::new(PrefetchTracker::default()), Condvar::new()),
@@ -1231,9 +1243,14 @@ fn dispatch(
                 }
             };
 
-            // 3. Re-lock state: promote validated remote chunks (fenced by purge_gen) and scatter into pools.
+            // 3. Re-lock state: promote validated remote chunks (fenced by purge_gen and
+            // cluster purge promotion-suppression window) and scatter into pools.
             let mut st = shared.state.lock().unwrap();
+            let promo_fenced = st
+                .promote_blocked_until
+                .is_some_and(|until| Instant::now() < until);
             if !pending_promotions.is_empty()
+                && !promo_fenced
                 && shared.purge_gen.load(Ordering::Acquire) == purge_gen_before
                 && !shared.shutting_down.load(Ordering::Acquire)
             {
@@ -1261,19 +1278,28 @@ fn dispatch(
         }
         WireRequest::WaitLayer { .. } => WireResponse::Ok,
         WireRequest::Purge { scope, propagate } => {
-            let (mut chunks_removed, mut bytes_freed) = shared.execute_local_purge(&scope);
+            let fence_ms = if propagate && !shared.peer_pool.is_empty() {
+                shared.peer_pool.timeout_ms().saturating_mul(2).max(1000)
+            } else {
+                0
+            };
+            let (mut chunks_removed, mut bytes_freed) =
+                shared.execute_local_purge(&scope, fence_ms);
             let mut failed_peers = Vec::new();
             if propagate && !shared.peer_pool.is_empty() {
-                let (rc, rb, failed) = shared.peer_pool.propagate_purge(&scope);
+                // Round 1: purge every peer and install the promotion-suppression fence (>= 2x
+                // peer timeout) across the entire mesh so no peer can promote stale chunks from
+                // an in-flight cross-peer fetch.
+                let (rc, rb, failed) = shared.peer_pool.propagate_purge(&scope, fence_ms);
                 chunks_removed += rc;
                 bytes_freed += rb;
                 failed_peers = failed;
-                // In a 3+ node mesh (>= 2 peers), an already-purged peer could have fetched
-                // from another peer before that second peer processed Round 1. Once Round 1
-                // has purged every reachable peer, run a convergence sweep across peers so no
-                // peer retains a chunk repopulated mid-propagation.
+                // Round 2 (3+ node mesh): now that every reachable peer holds an active promotion
+                // fence, sweep any chunk that could have been promoted on an early-purged peer
+                // during Round 1 before all peers had installed their fences.
                 if shared.peer_pool.peers().len() >= 2 {
-                    let (rc_conv, rb_conv, failed_conv) = shared.peer_pool.propagate_purge(&scope);
+                    let (rc_conv, rb_conv, failed_conv) =
+                        shared.peer_pool.propagate_purge(&scope, fence_ms);
                     chunks_removed += rc_conv;
                     bytes_freed += rb_conv;
                     for fp in failed_conv {
@@ -1282,10 +1308,8 @@ fn dispatch(
                         }
                     }
                 }
-                // Re-sweep local store and bump purge_gen AFTER peer propagation completes so
-                // any concurrent remote load that fetched from a peer before it processed the
-                // purge cannot leave revoked data resident locally.
-                let (rc2, rb2) = shared.execute_local_purge(&scope);
+                // Final local sweep after all peers have purged and fenced promotions.
+                let (rc2, rb2) = shared.execute_local_purge(&scope, fence_ms);
                 chunks_removed += rc2;
                 bytes_freed += rb2;
             }
