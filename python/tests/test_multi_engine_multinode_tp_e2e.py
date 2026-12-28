@@ -570,9 +570,11 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
             # 2. Peer A dies BEFORE start_load_kv runs on Node B!
             _stop_daemon(proc_a)
 
-            # 3. Exercise live-mode start_load_kv path: must record every failed destination block!
+            # 3a. Single-group model: start_load_kv reports block-level errors via
+            # get_block_ids_with_load_errors() and leaves failed_recving empty.
             reader.register_kv_caches()
             reader._standalone = False
+            reader._is_multi_group = False
             grp = AttnGroupSpec(
                 group_id=0,
                 block_size=16,
@@ -590,21 +592,48 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
             reader._connector_metadata = ShardioKVConnectorMetadata(
                 requests=[
                     VllmReqTransfer(
-                        req_id="req-peer-died",
+                        req_id="req-single-group-died",
+                        token_ids=tokens,
+                        group_block_ids=[[11, 12]],
+                        cache_salt=salt,
+                        load_chunks=1,
+                        store_start_chunk=1,
+                        total_chunks=1,
+                        is_async_load=False,
+                    )
+                ]
+            )
+            reader.start_load_kv(forward_context=None)
+            self.assertEqual(reader.get_block_ids_with_load_errors(), {11, 12})
+            self.assertEqual(reader.get_block_ids_with_load_errors(), set())
+
+            # 3b. Multi-group (hybrid) model: MUST report request-level failure via
+            # get_transfer_results() (both finished_recving & failed_recving) and MUST keep
+            # get_block_ids_with_load_errors() empty (otherwise vLLM 0.36.0 raises RuntimeError!).
+            reader._is_multi_group = True
+            reader._connector_metadata = ShardioKVConnectorMetadata(
+                requests=[
+                    VllmReqTransfer(
+                        req_id="req-hybrid-died",
                         token_ids=tokens,
                         group_block_ids=[[11, 12], [25]],
                         cache_salt=salt,
                         load_chunks=1,
                         store_start_chunk=1,
                         total_chunks=1,
+                        is_async_load=True,
                     )
                 ]
             )
             reader.start_load_kv(forward_context=None)
-            failed = reader.get_block_ids_with_load_errors()
-            self.assertEqual(failed, {11, 12, 25})
-            # Second call returns empty set (cleared after reporting).
             self.assertEqual(reader.get_block_ids_with_load_errors(), set())
+            res = reader.get_transfer_results(set())
+            self.assertEqual(res.finished_recving, {"req-hybrid-died"})
+            self.assertEqual(res.failed_recving, {"req-hybrid-died"})
+            # Cleared on subsequent poll.
+            res2 = reader.get_transfer_results(set())
+            self.assertEqual(res2.finished_recving, set())
+            self.assertEqual(res2.failed_recving, set())
         finally:
             writer.close()
             reader.close()

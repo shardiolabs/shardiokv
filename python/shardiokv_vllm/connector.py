@@ -56,6 +56,16 @@ try:
     except ImportError:
         class SupportsHMA:  # type: ignore[no-redef]
             pass
+    try:
+        from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+            KVConnectorTransferResults,
+        )
+    except ImportError:
+        @dataclass
+        class KVConnectorTransferResults:  # type: ignore[no-redef]
+            finished_sending: set[str] = field(default_factory=set)
+            finished_recving: set[str] = field(default_factory=set)
+            failed_recving: set[str] = field(default_factory=set)
     from vllm.utils.gpu_sync_debug import gpu_sync_allowed
     from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -70,6 +80,12 @@ except Exception:  # Standalone mode without vLLM imported
 
     class SupportsHMA:  # type: ignore[no-redef]
         pass
+
+    @dataclass
+    class KVConnectorTransferResults:  # type: ignore[no-redef]
+        finished_sending: set[str] = field(default_factory=set)
+        finished_recving: set[str] = field(default_factory=set)
+        failed_recving: set[str] = field(default_factory=set)
 
     class KVConnectorRole:  # type: ignore[no-redef]
         SCHEDULER = 0
@@ -139,6 +155,7 @@ class VllmReqTransfer:
     load_chunks: int
     store_start_chunk: int
     total_chunks: int
+    is_async_load: bool = False
 
 
 @dataclass
@@ -224,6 +241,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._aux_slot_bytes: int = 0
         self._aux_pool_slots: int = 64
         self._next_attn_pool_id: int = 1
+        self._is_multi_group: bool = False
         self._extra_pool_slots_override: Optional[int] = None
         self._use_cuda_ipc: bool = os.environ.get("SHARDIOKV_USE_CUDA_IPC", "").lower() in (
             "1",
@@ -319,6 +337,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             # Inspect ALL KV cache groups: pure attention, SWA + global heterogeneous head_dim,
             # FP8/NVFP4, 3D MLA, hybrid GDN/Mamba/PLE, QSA indexer, and speculative draft groups.
             groups = getattr(kv_cache_config, "kv_cache_groups", None) or []
+            self._is_multi_group = len(groups) > 1
             if os.environ.get("SHARDIOKV_DEBUG"):
                 g_summary = [
                     (
@@ -547,9 +566,13 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._active_save_ops: List[int] = []
         self._saved_attn_layers_this_step: set[str] = set()
         self._requests_need_load: Dict[str, Tuple[int, bytes]] = {}
+        self._async_pending_loads: Dict[str, VllmReqTransfer] = {}
+        self._async_loaded_chunks: Dict[str, Tuple[int, bytes]] = {}
         self._requests_skip_store: set[str] = set()
         self._req_salts: Dict[str, bytes] = {}
         self._load_error_block_ids: set[int] = set()
+        self._finished_recving: set[str] = set()
+        self._failed_recving: set[str] = set()
 
         if not self._standalone and role == KVConnectorRole.WORKER:
             self.register_kv_caches()
@@ -1137,14 +1160,15 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             if req_id is not None and new_matched == 0 and matched_chunks >= max_chunks and int(num_computed_tokens) > 0:
                 # Already present in both local GPU prefix cache and shardiokv-daemon; skip redundant re-save.
                 self._requests_skip_store.add(req_id)
+        is_async_load = bool(new_matched > 0 and self._is_multi_group)
         if os.environ.get("SHARDIOKV_DEBUG"):
             print(
                 f"[SHARDIOKV_DBG match] len={len(token_ids)} chunk_tok={self.chunk_tokens} "
                 f"probe_lid={self._probe_layer_id} attn_matched={attn_matched}/{len(present)} "
-                f"matched_chunks={matched_chunks} new_matched={new_matched}",
+                f"matched_chunks={matched_chunks} new_matched={new_matched} async={is_async_load}",
                 flush=True,
             )
-        return new_matched, False
+        return new_matched, is_async_load
 
     def request_finished_all_groups(
         self,
@@ -1164,13 +1188,35 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             req_id = getattr(request, "request_id", str(request))
             n_chunks = num_external_tokens // self.chunk_tokens
             if n_chunks > 0:
-                self._requests_need_load[req_id] = (n_chunks, self._extract_salt(request))
+                salt = self._extract_salt(request)
+                if self._is_multi_group:
+                    raw_blocks = blocks.get_block_ids() if hasattr(blocks, "get_block_ids") else blocks
+                    group_block_ids = [list(g) for g in raw_blocks]
+                    token_ids = list(getattr(request, "prompt_token_ids", None) or [])
+                    self._async_pending_loads[req_id] = VllmReqTransfer(
+                        req_id=req_id,
+                        token_ids=token_ids,
+                        group_block_ids=group_block_ids,
+                        cache_salt=salt,
+                        load_chunks=n_chunks,
+                        store_start_chunk=n_chunks,
+                        total_chunks=n_chunks,
+                        is_async_load=True,
+                    )
+                    self._async_loaded_chunks[req_id] = (n_chunks, salt)
+                else:
+                    self._requests_need_load[req_id] = (n_chunks, salt)
 
     def build_connector_meta(
         self,
         scheduler_output: Any = None,
     ) -> ShardioKVConnectorMetadata:
         meta = ShardioKVConnectorMetadata()
+        # Emit pending async multi-group loads (WAITING_FOR_REMOTE_KVS) first.
+        if self._async_pending_loads:
+            for tr in self._async_pending_loads.values():
+                meta.requests.append(tr)
+            self._async_pending_loads.clear()
         if scheduler_output is None:
             return meta
 
@@ -1184,7 +1230,28 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 else 0
             )
             total_chunks = min(len(token_ids) // self.chunk_tokens, attn_cap)
-            if req_id in self._requests_need_load:
+            if req_id in self._async_loaded_chunks:
+                loaded_chunks, salt = self._async_loaded_chunks.pop(req_id)
+                self._req_salts.pop(req_id, None)
+                self._requests_skip_store.discard(req_id)
+                # If async load failed and vLLM reset num_computed_tokens to 0 for recompute,
+                # save all chunks 0..total_chunks after forward instead of skipping loaded_chunks.
+                computed_tok = getattr(new_req, "num_computed_tokens", loaded_chunks * self.chunk_tokens)
+                store_start = 0 if int(computed_tok) == 0 else min(loaded_chunks, total_chunks)
+                if total_chunks > store_start:
+                    meta.requests.append(
+                        VllmReqTransfer(
+                            req_id=req_id,
+                            token_ids=token_ids,
+                            group_block_ids=group_block_ids,
+                            cache_salt=salt,
+                            load_chunks=0,
+                            store_start_chunk=store_start,
+                            total_chunks=total_chunks,
+                            is_async_load=False,
+                        )
+                    )
+            elif req_id in self._requests_need_load:
                 load_chunks, salt = self._requests_need_load.pop(req_id)
                 self._req_salts.pop(req_id, None)
                 self._requests_skip_store.discard(req_id)
@@ -1199,6 +1266,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             load_chunks=load_chunks,
                             store_start_chunk=load_chunks,
                             total_chunks=total_chunks,
+                            is_async_load=False,
                         )
                     )
             else:
@@ -1216,6 +1284,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             load_chunks=0,
                             store_start_chunk=0,
                             total_chunks=total_chunks,
+                            is_async_load=False,
                         )
                     )
 
@@ -1600,24 +1669,47 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             raw_blocks = [self._aux_pool.read_slot(bi) for bi in range(len(transfers))]
                             self._unpack_recurrent_blocks(layer_cache, dst_b, raw_blocks)
             except Exception as exc:
-                # Record EVERY non-zero destination block across all KV groups so vLLM V1 knows
-                # these blocks were NOT loaded (prevents computing on uninitialized KV memory).
-                for grp_blocks in req.group_block_ids:
-                    for b in grp_blocks:
+                if req.is_async_load or self._is_multi_group or len(req.group_block_ids) > 1:
+                    # Multi-group models MUST report request-level failures via
+                    # `KVConnectorTransferResults.failed_recving` (vLLM 0.36.0 raises RuntimeError
+                    # if block-level `invalid_block_ids` is non-empty when len(kv_cache_groups) > 1).
+                    self._finished_recving.add(req.req_id)
+                    self._failed_recving.add(req.req_id)
+                elif req.group_block_ids:
+                    # Single-group model: report non-zero failed block IDs for block-level recovery.
+                    for b in req.group_block_ids[0]:
                         if b != 0:
                             self._load_error_block_ids.add(int(b))
                 self._warn_fail_open(f"start_load_kv({req.req_id})", exc)
                 continue
 
+            if req.is_async_load:
+                self._finished_recving.add(req.req_id)
+
             if torch is not None and torch.cuda.is_available():
                 with gpu_sync_allowed():
                     torch.cuda.synchronize()
 
-    def get_block_ids_with_load_errors(self) -> set[int]:
-        """Return and clear GPU block IDs whose external KV load failed in `start_load_kv`.
+    def get_transfer_results(
+        self, finished_req_ids: set[str]
+    ) -> KVConnectorTransferResults:
+        """Return and clear async receive completions and multi-group receive failures."""
+        _ = finished_req_ids
+        done = set(self._finished_recving)
+        failed = set(self._failed_recving)
+        self._finished_recving.clear()
+        self._failed_recving.clear()
+        return KVConnectorTransferResults(
+            finished_sending=set(),
+            finished_recving=done,
+            failed_recving=failed,
+        )
 
-        Required by vLLM V1 (`KVConnectorBase_V1`): with `kv_load_failure_policy="recompute"`,
-        vLLM safely recomputes these blocks instead of running attention over unloaded KV memory.
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        """Return and clear GPU block IDs whose external KV load failed (single-group models only).
+
+        Multi-group (hybrid SWA/GDN/Mamba/PLE) models report failures via
+        `get_transfer_results().failed_recving` instead, matching vLLM 0.36.0's scheduler contract.
         """
         failed = set(self._load_error_block_ids)
         self._load_error_block_ids.clear()

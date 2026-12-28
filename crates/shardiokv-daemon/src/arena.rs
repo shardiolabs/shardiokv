@@ -231,10 +231,11 @@ impl KvArena {
 
     fn recover_durable_l2(&mut self, dir: &Path) -> Result<(), ArenaError> {
         // Phase 1: purely read-only validation of snapshot + WAL before any mutation or deletion.
+        // Uses monotonic sequence numbers (`O(n log n)` total) instead of `O(n^2)` queue retains.
         let snapshot_path = dir.join(SNAPSHOT_FILENAME);
         let wal_path = dir.join(WAL_FILENAME);
-        let mut ordered: VecDeque<ChunkKey> = VecDeque::new();
-        let mut by_key: HashMap<ChunkKey, DiskEntryRecord> = HashMap::new();
+        let mut by_key: HashMap<ChunkKey, (u64, DiskEntryRecord)> = HashMap::new();
+        let mut next_seq: u64 = 0;
         let mut had_wal = false;
 
         match read_bounded_nofollow(&snapshot_path, MAX_DURABLE_FILE_BYTES) {
@@ -247,8 +248,8 @@ impl KvArena {
                             rec.key.to_hex()
                         )));
                     }
-                    ordered.push_back(rec.key);
-                    by_key.insert(rec.key, rec);
+                    by_key.insert(rec.key, (next_seq, rec));
+                    next_seq += 1;
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -262,16 +263,11 @@ impl KvArena {
                 for op in ops {
                     match op {
                         WalOp::Put(rec) => {
-                            if by_key.contains_key(&rec.key) {
-                                ordered.retain(|k| *k != rec.key);
-                            }
-                            ordered.push_back(rec.key);
-                            by_key.insert(rec.key, rec);
+                            by_key.insert(rec.key, (next_seq, rec));
+                            next_seq += 1;
                         }
                         WalOp::Del(key) => {
-                            if by_key.remove(&key).is_some() {
-                                ordered.retain(|k| *k != key);
-                            }
+                            by_key.remove(&key);
                         }
                     }
                 }
@@ -280,16 +276,17 @@ impl KvArena {
             Err(e) => return Err(ArenaError::Io(e)),
         }
 
+        let mut ordered_recs: Vec<(u64, DiskEntryRecord)> = by_key.into_values().collect();
+        ordered_recs.sort_unstable_by_key(|(seq, _)| *seq);
+
         // Phase 2: mount validated entries whose on-disk regular `.skv` files match size,
         // enforcing configured per-salt quota, L2 byte cap, and L2 entry cap.
-        let orig_len = ordered.len();
+        let orig_len = ordered_recs.len();
         let mut kept_keys: HashSet<ChunkKey> = HashSet::with_capacity(orig_len);
         let mut dirty = had_wal;
 
-        for key in ordered {
-            let Some(rec) = by_key.get(&key).copied() else {
-                continue;
-            };
+        for (_, rec) in ordered_recs {
+            let key = rec.key;
             let skv_path = dir.join(format!("{}.skv", key.to_hex()));
             let Ok(meta) = fs::symlink_metadata(&skv_path) else {
                 dirty = true;
@@ -458,7 +455,8 @@ impl KvArena {
         Ok(())
     }
 
-    /// O(1) append of one WAL record (`Put` or `Del`), compacting periodically.
+    /// O(1) append of one WAL record (`Put` or `Del`), truncating back on partial write failure
+    /// so mid-file garbage is never left behind, and compacting periodically.
     fn append_wal_op(&mut self, op: &WalOp) -> Result<(), ArenaError> {
         if !self.cfg.l2_durable {
             return Ok(());
@@ -473,9 +471,12 @@ impl KvArena {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&wal_path)?;
+        let prev_len = f.metadata()?.len();
         let encoded = encode_wal_op(op);
-        f.write_all(&encoded)?;
-        f.sync_data()?;
+        if let Err(e) = f.write_all(&encoded).and_then(|()| f.sync_data()) {
+            let _ = f.set_len(prev_len);
+            return Err(ArenaError::Io(e));
+        }
         drop(f);
         self.wal_ops_since_compact += 1;
         let compact_threshold = self.l2_lru.len().max(1024);
@@ -490,9 +491,9 @@ impl KvArena {
         self.flush_l1_to_l2_with_deadline(Instant::now() + Duration::from_secs(60))
     }
 
-    /// Flushes L1-resident entries to durable L2 storage up to `deadline`, batching directory
-    /// `fsync` and snapshot checkpoints every [`SHUTDOWN_CHECKPOINT_BATCH`] chunks so shutdown
-    /// completes cleanly within systemd's `TimeoutStopSec` and survives a mid-flush `SIGKILL`.
+    /// Flushes hottest (newest) L1-resident entries first up to `deadline`, preserving oldest-to-newest
+    /// LRU order in the durable snapshot and batching directory `fsync` + snapshot checkpoints every
+    /// [`SHUTDOWN_CHECKPOINT_BATCH`] chunks.
     pub fn flush_l1_to_l2_with_deadline(&mut self, deadline: Instant) -> Result<usize, ArenaError> {
         if !self.cfg.l2_durable {
             return Ok(0);
@@ -500,11 +501,13 @@ impl KvArena {
         let Some(dir) = self.cfg.l2_dir.clone() else {
             return Ok(0);
         };
-        let l1_keys: Vec<ChunkKey> = self.l1_lru.drain(..).collect();
+        // Pop from back (MRU / hottest first) so hitting the deadline retains the hottest chunks.
         let mut flushed = 0usize;
-        let mut pending_in_batch = 0usize;
-        for key in l1_keys {
+        let mut batch_flushed: Vec<ChunkKey> = Vec::with_capacity(SHUTDOWN_CHECKPOINT_BATCH);
+        let mut all_flushed: Vec<ChunkKey> = Vec::new();
+        while let Some(key) = self.l1_lru.pop_back() {
             if Instant::now() >= deadline {
+                self.l1_lru.push_back(key);
                 eprintln!(
                     "shardiokv: shutdown L2 flush deadline reached after {flushed} chunks; checkpointing durable state"
                 );
@@ -512,21 +515,39 @@ impl KvArena {
             }
             if self.spill_to_l2_inner(&key, false, false).is_ok() {
                 flushed += 1;
-                pending_in_batch += 1;
-                if pending_in_batch >= SHUTDOWN_CHECKPOINT_BATCH {
+                batch_flushed.push(key);
+                all_flushed.push(key);
+                if batch_flushed.len() >= SHUTDOWN_CHECKPOINT_BATCH {
+                    self.restore_flushed_lru_order(&all_flushed);
                     sync_dir(&dir)?;
                     self.compact_snapshot()?;
-                    pending_in_batch = 0;
+                    batch_flushed.clear();
                 }
             } else {
                 let _ = self.remove_entry_inner(&key, false);
             }
         }
-        if pending_in_batch > 0 || self.wal_ops_since_compact > 0 {
+        if !batch_flushed.is_empty() || self.wal_ops_since_compact > 0 {
+            self.restore_flushed_lru_order(&all_flushed);
             sync_dir(&dir)?;
             self.compact_snapshot()?;
         }
         Ok(flushed)
+    }
+
+    /// Re-orders newly flushed keys (collected newest-first) at the MRU tail of `l2_lru` in
+    /// oldest-to-newest order so LRU order in the compacted snapshot matches prior L1 recency.
+    fn restore_flushed_lru_order(&mut self, newest_first: &[ChunkKey]) {
+        if newest_first.len() <= 1 {
+            return;
+        }
+        let flushed_set: HashSet<ChunkKey> = newest_first.iter().copied().collect();
+        self.l2_lru.retain(|k| !flushed_set.contains(k));
+        for key in newest_first.iter().rev() {
+            if self.entries.get(key).is_some_and(|e| e.l2_path.is_some()) {
+                self.l2_lru.push_back(*key);
+            }
+        }
     }
 
     pub fn record_encode_us(&mut self, us: u64) {
@@ -1018,6 +1039,16 @@ impl KvArena {
             return Err(ArenaError::Io(e));
         }
 
+        // Commit entry transition to L2 state BEFORE appending to WAL so if `append_wal_op`
+        // triggers periodic snapshot compaction, this key is included in the compacted snapshot.
+        let prev_payload = self.entries.get_mut(key).and_then(|e| e.l1_payload.take());
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.l2_path = Some(final_path.clone());
+        }
+        self.l1_used_bytes = self.l1_used_bytes.saturating_sub(comp_bytes);
+        self.l2_used_bytes += comp_bytes;
+        self.l2_lru.push_back(*key);
+
         if append_wal && self.cfg.l2_durable {
             let rec = DiskEntryRecord {
                 key: *key,
@@ -1030,18 +1061,18 @@ impl KvArena {
                 channel,
             };
             if let Err(e) = self.append_wal_op(&WalOp::Put(rec)) {
+                // Roll back L2 state cleanly on WAL/compaction error.
                 let _ = fs::remove_file(&final_path);
+                self.l2_lru.retain(|k| k != key);
+                self.l2_used_bytes = self.l2_used_bytes.saturating_sub(comp_bytes);
+                self.l1_used_bytes += comp_bytes;
+                if let Some(entry) = self.entries.get_mut(key) {
+                    entry.l2_path = None;
+                    entry.l1_payload = prev_payload;
+                }
                 return Err(e);
             }
         }
-
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.l1_payload = None;
-            entry.l2_path = Some(final_path);
-        }
-        self.l1_used_bytes = self.l1_used_bytes.saturating_sub(comp_bytes);
-        self.l2_used_bytes += comp_bytes;
-        self.l2_lru.push_back(*key);
         Ok(())
     }
 
@@ -1050,6 +1081,16 @@ impl KvArena {
         key: &ChunkKey,
         append_wal: bool,
     ) -> Result<Option<StoredEntry>, io::Error> {
+        // Attempt L2 file unlink FIRST before dropping in-memory tracking so if unlink fails,
+        // the entry stays tracked for a subsequent retry instead of leaking an unreferenced `.skv`!
+        let l2_path_opt = self.entries.get(key).and_then(|e| e.l2_path.clone());
+        if let Some(ref path) = l2_path_opt
+            && let Err(e) = fs::remove_file(path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
+
         let Some(entry) = self.entries.remove(key) else {
             return Ok(None);
         };
@@ -1060,13 +1101,7 @@ impl KvArena {
             self.l1_used_bytes = self.l1_used_bytes.saturating_sub(entry.compressed_bytes);
         }
         let had_l2 = entry.l2_path.is_some();
-        let mut unlink_err: Option<io::Error> = None;
-        if let Some(path) = &entry.l2_path {
-            if let Err(e) = fs::remove_file(path)
-                && e.kind() != io::ErrorKind::NotFound
-            {
-                unlink_err = Some(e);
-            }
+        if had_l2 {
             self.l2_used_bytes = self.l2_used_bytes.saturating_sub(entry.compressed_bytes);
         }
         self.raw_bytes_stored = self.raw_bytes_stored.saturating_sub(entry.raw_bytes as u64);
@@ -1081,9 +1116,6 @@ impl KvArena {
         }
         if append_wal && had_l2 && self.cfg.l2_durable {
             let _ = self.append_wal_op(&WalOp::Del(*key));
-        }
-        if let Some(e) = unlink_err {
-            return Err(e);
         }
         Ok(Some(entry))
     }

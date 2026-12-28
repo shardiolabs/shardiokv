@@ -255,7 +255,8 @@ impl PeerPool {
     }
 
     /// Probes active (non-cooldown) peers in parallel for `keys` (with pinning) and returns OR.
-    /// Unreachable or timed-out peers fail open as misses and enter a short cooldown.
+    /// Each peer worker loops over 4096-key slices independently so one black-holed peer cannot
+    /// consume the deadline for a healthy peer's subsequent slices.
     pub fn batch_exists_any(&self, keys: &[ChunkKey]) -> Vec<bool> {
         let mut combined = vec![false; keys.len()];
         if self.peers.is_empty() || keys.is_empty() {
@@ -271,18 +272,17 @@ impl PeerPool {
             return combined;
         }
         let deadline = Instant::now() + self.timeout;
-        for (chunk_start, key_slice) in keys
-            .chunks(MAX_PEER_KEYS_PER_REQ)
-            .enumerate()
-            .map(|(i, s)| (i * MAX_PEER_KEYS_PER_REQ, s))
-        {
-            let per_peer = fanout_bounded(&active_peers, |addr| {
-                self.rpc_exists(addr, key_slice, true, deadline)
-            });
-            for res in per_peer.into_iter().flatten() {
-                for (offset, hit) in res.into_iter().enumerate() {
-                    combined[chunk_start + offset] |= hit;
-                }
+        let per_peer = fanout_bounded(&active_peers, |addr| {
+            let mut acc = Vec::with_capacity(keys.len());
+            for key_slice in keys.chunks(MAX_PEER_KEYS_PER_REQ) {
+                let part = self.rpc_exists(addr, key_slice, true, deadline)?;
+                acc.extend(part);
+            }
+            Some(acc)
+        });
+        for res in per_peer.into_iter().flatten() {
+            for (dst, src) in combined.iter_mut().zip(res) {
+                *dst |= src;
             }
         }
         combined
@@ -404,12 +404,24 @@ impl PeerPool {
             }
         }
 
-        // Round-robin fallback over candidate owner rank (attempt 0 = primary owner, attempt 1+ = fallbacks).
+        // Round-robin fallback over candidate owner rank, dividing remaining deadline across
+        // remaining attempts so a stalled primary owner leaves budget for secondary fallback owners.
         let max_attempts = owners_per_key.iter().map(Vec::len).max().unwrap_or(0);
         for attempt in 0..max_attempts {
-            if Instant::now() >= deadline {
+            let now_attempt = Instant::now();
+            if now_attempt >= deadline {
                 break;
             }
+            let remaining_attempts = (max_attempts - attempt) as u32;
+            let rem_total = deadline.saturating_duration_since(now_attempt);
+            let attempt_deadline = if remaining_attempts > 1 {
+                let slice = (rem_total / remaining_attempts)
+                    .max(Duration::from_millis(100))
+                    .min(rem_total);
+                now_attempt + slice
+            } else {
+                deadline
+            };
             let mut per_peer_assignments: HashMap<usize, Vec<(usize, ChunkKey)>> = HashMap::new();
             for (kidx, owners) in owners_per_key.iter().enumerate() {
                 if out[kidx].is_some() {
@@ -434,7 +446,7 @@ impl PeerPool {
                     Vec::with_capacity(items.len());
                 for slice in items.chunks(MAX_PEER_KEYS_PER_REQ) {
                     let keys: Vec<ChunkKey> = slice.iter().map(|(_, k)| *k).collect();
-                    if let Some(resp) = self.rpc_get(&self.peers[*pidx], &keys, deadline) {
+                    if let Some(resp) = self.rpc_get(&self.peers[*pidx], &keys, attempt_deadline) {
                         for ((orig_idx, _), item) in slice.iter().zip(resp) {
                             results.push((*orig_idx, item));
                         }
@@ -508,6 +520,11 @@ impl PeerPool {
         pin: bool,
         deadline: Instant,
     ) -> Option<Vec<bool>> {
+        // Do not penalize a peer with cooldown if the caller's deadline had already expired before
+        // this RPC even started (e.g., queued behind a slow earlier fanout batch).
+        if Instant::now() >= deadline {
+            return None;
+        }
         let res = (|| -> io::Result<Vec<bool>> {
             let mut stream = self.connect(addr, deadline)?;
             let req = PeerRequest {
@@ -550,6 +567,9 @@ impl PeerPool {
         keys: &[ChunkKey],
         deadline: Instant,
     ) -> Option<Vec<Option<VerifiedPeerChunk>>> {
+        if Instant::now() >= deadline {
+            return None;
+        }
         let res = (|| -> io::Result<Vec<Option<VerifiedPeerChunk>>> {
             let mut stream = self.connect(addr, deadline)?;
             let req = PeerRequest {
@@ -641,6 +661,9 @@ impl PeerPool {
         fence_ms: u64,
         deadline: Instant,
     ) -> Option<(u64, u64)> {
+        if Instant::now() >= deadline {
+            return None;
+        }
         let res = (|| -> io::Result<(u64, u64)> {
             let mut stream = self.connect(addr, deadline)?;
             let req = PeerRequest {

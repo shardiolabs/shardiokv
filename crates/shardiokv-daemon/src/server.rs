@@ -1279,28 +1279,23 @@ fn dispatch(
             } else {
                 0
             };
+            let mut local_err: Option<String> = None;
             let (mut chunks_removed, mut bytes_freed) =
                 match shared.execute_local_purge(&scope, fence_ms) {
                     Ok(v) => v,
                     Err(msg) => {
-                        return WireResponse::Error {
-                            code: "purge_failed".into(),
-                            message: msg,
-                        };
+                        local_err = Some(msg);
+                        (0, 0)
                     }
                 };
             let mut failed_peers = Vec::new();
             if propagate && !shared.peer_pool.is_empty() {
-                // Round 1: purge every peer and install the promotion-suppression fence (>= 2x
-                // peer timeout) across the entire mesh so no peer can promote stale chunks from
-                // an in-flight cross-peer fetch.
+                // Always propagate to peers even if local unlink hit an error so revoked data is
+                // not left alive on remote peers.
                 let (rc, rb, failed) = shared.peer_pool.propagate_purge(&scope, fence_ms);
                 chunks_removed += rc;
                 bytes_freed += rb;
                 failed_peers = failed;
-                // Round 2 (3+ node mesh): now that every reachable peer holds an active promotion
-                // fence, sweep any chunk that could have been promoted on an early-purged peer
-                // during Round 1 before all peers had installed their fences.
                 if shared.peer_pool.peers().len() >= 2 {
                     let (rc_conv, rb_conv, failed_conv) =
                         shared.peer_pool.propagate_purge(&scope, fence_ms);
@@ -1312,19 +1307,27 @@ fn dispatch(
                         }
                     }
                 }
-                // Final local sweep after all peers have purged and fenced promotions.
                 match shared.execute_local_purge(&scope, fence_ms) {
                     Ok((rc2, rb2)) => {
                         chunks_removed += rc2;
                         bytes_freed += rb2;
                     }
                     Err(msg) => {
-                        return WireResponse::Error {
-                            code: "purge_failed".into(),
-                            message: msg,
-                        };
+                        if local_err.is_none() {
+                            local_err = Some(msg);
+                        }
                     }
                 }
+            }
+            if let Some(msg) = local_err {
+                return WireResponse::Error {
+                    code: "purge_failed".into(),
+                    message: if failed_peers.is_empty() {
+                        msg
+                    } else {
+                        format!("{msg} (failed peers: {})", failed_peers.join(", "))
+                    },
+                };
             }
             WireResponse::Purged {
                 chunks_removed,
@@ -3048,6 +3051,9 @@ mod tests {
         let peer_a_addr = node_a.peer_addr().unwrap().to_string();
 
         // Node B lists the black-holed peer FIRST, then healthy Node A!
+        let bh_addr_clone = bh_addr.clone();
+        let peer_a_addr_clone = peer_a_addr.clone();
+        let peer_secret_clone = peer_secret.clone();
         let mut cfg_b = base_cfg(sock_b.clone(), token.clone(), None, slot_bytes);
         cfg_b.peers = vec![bh_addr, peer_a_addr];
         cfg_b.peer_token_hex = Some(peer_secret);
@@ -3064,6 +3070,7 @@ mod tests {
             head_dim: head_dim as u16,
             n_kv_heads: 8,
         };
+        let layout_clone = layout.clone();
         let key = ChunkKey::derive(
             &ChunkKeyInput {
                 model_digest: [0x33; 32],
@@ -3153,7 +3160,7 @@ mod tests {
             &stream_b,
             &WireRequest::Hello {
                 protocol_version: PROTOCOL_VERSION,
-                launch_token_hex: token,
+                launch_token_hex: token.clone(),
                 engine_id: "node-b".into(),
                 layout,
                 preferred_codec: CodecId::TurboQuant35,
@@ -3218,6 +3225,52 @@ mod tests {
             t0.elapsed()
         );
 
+        // Also verify a >4096-key (5000-key) multi-slice BatchExists against a fresh client with
+        // the black-holed peer FIRST (not yet in cooldown): healthy peer MUST succeed across BOTH
+        // slices without being starved or falsely cooled down!
+        let sock_c = tmp.join("large_probe.sock");
+        let mut cfg_c = base_cfg(sock_c.clone(), token.clone(), None, slot_bytes);
+        cfg_c.peers = vec![bh_addr_clone, peer_a_addr_clone];
+        cfg_c.peer_token_hex = Some(peer_secret_clone);
+        cfg_c.peer_timeout_ms = 600;
+        let mut node_c = ShardioKvServer::start(cfg_c).unwrap();
+        let stream_c = UnixStream::connect(&sock_c).unwrap();
+        let _ = rpc(
+            &stream_c,
+            &WireRequest::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                launch_token_hex: token,
+                engine_id: "node-c".into(),
+                layout: layout_clone,
+                preferred_codec: CodecId::TurboQuant35,
+                calib_digest: [0u8; 32],
+            },
+            None,
+        );
+        let mut large_keys: Vec<ChunkKey> = (0..5000u32)
+            .map(|i| {
+                let mut b = [0u8; 32];
+                b[..4].copy_from_slice(&i.to_le_bytes());
+                ChunkKey(b)
+            })
+            .collect();
+        large_keys[0] = key;
+        large_keys[4500] = key; // In the SECOND 4096-key slice!
+        let WireResponse::ExistsResult { present } = rpc(
+            &stream_c,
+            &WireRequest::BatchExists { keys: large_keys },
+            None,
+        ) else {
+            panic!("expected ExistsResult");
+        };
+        assert_eq!(present.len(), 5000);
+        assert!(present[0], "hit in slice 1 must succeed");
+        assert!(
+            present[4500],
+            "hit in slice 2 must NOT be starved by blackhole in slice 1"
+        );
+
+        node_c.stop();
         bh_stop.store(true, Ordering::Release);
         let _ = bh_handle.join();
         node_b.stop();
