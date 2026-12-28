@@ -33,8 +33,8 @@ End-to-end orchestrated deployment (`Qwen/Qwen3-0.6B`, `TurboQuant35`, `pool_mib
 ## 3. Live GPU — GB10 Unified Memory (`aarch64`, 121 GiB)
 
 - **Qwen4-35B-A3B-NVFP4 (vLLM `0.35.0`, 30 GDN + 10 QSA + PLE hybrid):**
-  - 5-turn 38K agentic coding + subagent fork ([gb10-qwen4-35b-agentic-before-after.json](../../bench/e2e_before_after/results/gb10-qwen4-35b-agentic-before-after.json)):
-  - **5/5 exact pass** (baseline passed **4/5**), **`28.36 s`** total vs `61.96 s` raw baseline (`41.13 s` adjusted steady-state estimate replacing Turn 3's `29.18 s` kernel-compilation spike with Turn 5's `8.35 s`), **`6,916 tok/s` (`1.88×`)** on the T5 subagent fork, **`461 MB`** across 4 branching checkpoints (**`6.47×`** vs naive), `0` cross-salt leaks.
+  - 5-turn 38K agentic coding + subagent fork with forced GPU prefix-cache resets between turns ([gb10-qwen4-35b-agentic-before-after.json](../../bench/e2e_before_after/results/gb10-qwen4-35b-agentic-before-after.json)):
+  - **5/5 expected-substring checks passed** (baseline passed **4/5**), **`28.36 s`** total vs `61.96 s` raw baseline (`41.13 s` adjusted steady-state estimate replacing Turn 3's `29.18 s` kernel-compilation spike with Turn 5's `8.35 s`), **`6,916 tok/s` (`1.88×`)** on the T5 subagent fork, **`461.25 MiB`** across 4 branching checkpoints (**`6.47×`** vs naive), `0` cross-salt leaks.
 - **Qwen3.8-27B-NVFP4 (vLLM `0.35.0`, 16 full-attn + 48 GDN hybrid):**
   - 32,751-token cold/warm external prefix reuse with GPU prefix cache deliberately reset between requests ([gb10-qwen38-27b-before-after.json](../../bench/e2e_before_after/results/gb10-qwen38-27b-before-after.json)): baseline cold/warm `25.73 s / 25.69 s` vs `Passthrough` **`28.37 s / 4.88 s`** and `TurboQuant35` **`43.73 s / 4.88 s`** (`2,174.81 → 645.03 MiB`, `672` external hits, exact passkey; default codec saves memory while adding cold-write latency).
   - 4-tenant `32,716`-token GPU LRU thrash in the same receipt: round 2 averaged `1.589 s` baseline vs `4.318 s` with `TurboQuant35` (`0` external hits — this run did not trigger external reload under that engine config).
@@ -46,7 +46,7 @@ End-to-end orchestrated deployment (`Qwen/Qwen3-0.6B`, `TurboQuant35`, `pool_mib
 ## 4. Live GPU — SGLang `1.0.1` & `llama.cpp` `v1.2.0` (RTX 4090 Laptop)
 
 - **SGLang `1.0.1` (`ShardioHiCacheStorage` dynamic L3, `Qwen/Qwen3-1.7B`):**
-  - BF16: **`4.33×`** (`58.22 MB / 252 MB`), `21/21` warm L3 hits after `/flush_cache`.
+  - BF16: **`4.33×`** (`58.22 MiB / 252 MiB`), `21/21` warm L3 hits after `/flush_cache`.
   - `fp8_e4m3`: `35/35` bit-exact hits (`126 MB`).
 - **`llama.cpp` `v1.2.0` (`llama-server`):**
   - `LFM2.5-24B-A2B-Q4_0` via C++17 `shardiokv-llamacpp-slot`: `24.70 MB` saved in `98.7 ms`, restored in `104.6 ms`, **`4.4×`** prefill speedup (`380.7 ms → 86.9 ms`), `0` leaks.

@@ -60,7 +60,7 @@ ask "Last number?"
 shardiokv status
 ```
 
-`Lookups` reports external hits and `Stored` reports raw vs. compressed bytes in L1.
+`Lookups` reports external hits and `Stored` reports raw vs. compressed bytes across L1 and L2.
 
 ### Step 3 — Restart only vLLM
 
@@ -107,7 +107,7 @@ Verify cold-restart persistence (use non-streaming `"stream": false` so buffered
 
 ### `X-Shardio-Cache-Status` Headers
 
-- **`MISS`**: Prefix not cached; proxy saved the slot snapshot after the response.
+- **`MISS`**: Prefix not cached (`X-Shardio-Cache-Saved: 1` confirms the buffered slot save succeeded).
 - **`HIT`**: Prefix restored from Shardio KV into `llama-server` before forwarding.
 - **`HIT-RESIDENT`**: Prefix already resident in the assigned `llama-server` slot.
 - **`BYPASS`**: Non-cacheable request or prefix shorter than `--min-prefix-chars` (default `128`).
@@ -124,7 +124,7 @@ Verify cold-restart persistence (use non-streaming `"stream": false` so buffered
 | Persistent cache across engine restarts | `shardiokv serve` + `shardiokv run --attach -- ...` | Survives engine restarts while daemon runs; daemon restart clears L1 and standard L2 `.skv` spill files. |
 | Bounded active GPU KV on long contexts (vLLM only) | `shardiokv run --sparse --l2-dir /path/on/nvme -- vllm serve ...` | Separate `CUSTOM` backend; **disables prefix caching** (no cross-request reuse); approximate retrieval with latency/recall tradeoffs. Pass `--l2-dir` on local NVMe/SSD so cold `.sseg` files do not land on tmpfs. |
 | Zero-Python `llama.cpp` slot persistence | `shardiokv serve --codec passthrough` + `shardiokv proxy --engine llamacpp` | Restores opaque slot snapshots across `llama-server` restarts. |
-| Per-tenant `cache_salt` from API keys (vLLM) | `shardiokv proxy --engine vllm --salt-from-bearer` | Derives a BLAKE3 `cache_salt` from `Authorization: Bearer <key>`. Cache namespace isolation only — authenticate clients upstream. |
+| Per-tenant `cache_salt` from API keys (vLLM) | `shardiokv proxy --engine vllm --salt-from-bearer` | Derives a BLAKE3 `cache_salt` from `Authorization: Bearer <key>` unless overridden by explicit salt headers or request body. Cache namespace isolation only — authenticate clients upstream. |
 
 ---
 

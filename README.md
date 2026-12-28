@@ -54,7 +54,7 @@ shardiokv run -- vllm serve Qwen/Qwen3-0.6B --host 127.0.0.1
 
 - **Control plane:** Authenticated Unix domain socket (`AF_UNIX`) with peer UID verification, `0600` launch token, and connection-scoped pools.
 - **Data plane:** Linux `memfd` mappings transferred via `SCM_RIGHTS`, plus opt-in `CUDA IPC` (`dlopen`, explicit D2H/H2D transfers). L1 holds compressed blocks in host RAM; optional L2 spills to `0600` files (`POSIX_FADV_DONTNEED`) when `--l2-dir` points to local disk/NVMe.
-- **Channel-enforced codecs:** Lossy codecs (`turboquant35`, `turboquant25`, `fp8e4m3`, calibrated `kvtc`) apply only to attention KV. `RecurrentState` (Mamba/GDN) and `SinkTailVerbatim` reject lossy codecs with `LossyCodecOnLosslessChannel`.
+- **Channel-enforced codecs:** Lossy codecs (`turboquant35`, `turboquant25`, `fp8e4m3`, calibrated `kvtc`) apply only to attention KV. On `RecurrentState` (Mamba/GDN) and `SinkTailVerbatim`, the daemon automatically forces `passthrough` storage and Rust key derivation rejects lossy codecs with `LossyCodecOnLosslessChannel`.
 - **Two distinct vLLM paths:** Standard `shardiokv run` wires the V1 KV connector for cross-request prefix reuse. `shardiokv run --sparse` installs a separate vLLM `CUSTOM` attention backend (`vllm.general_plugins`), disables prefix caching (`--no-enable-prefix-caching`), and bounds active GPU KV per sequence with approximate retrieval (no cross-request prefix reuse).
 
 ---
@@ -68,7 +68,7 @@ shardiokv run -- vllm serve Qwen/Qwen3-0.6B --host 127.0.0.1
 | **GB10, vLLM `0.35.0`, `Qwen3.8-27B-NVFP4` (32,751 tok)** | Baseline cold/warm `25.73 s / 25.69 s` (GPU cache reset) → `Passthrough` `28.37 s / 4.88 s`; `TurboQuant35` **`43.73 s / 4.88 s`** (`2,174.81 → 645.03 MiB`) | `672` external hits, exact passkey. Cold write adds latency (default codec saves memory, not cold time); see `benchmarks.md` for the 4-tenant thrash caveat (`0` external hits under that config). |
 | **RTX 4090 Laptop, vLLM `0.36.0`, `Qwen3-1.7B`** | `Passthrough`: `95.42 MB` (`1.00×`, `~0.05 ms` decode p50); `TurboQuant35`: **`29.02 MB` (`3.29×`, `3.02 ms`)**; `KvtcPerLayer` (cuBLAS): **`12.51 MB` (`7.63×`, `0.85 ms`)** | `364/364` hits, exact recall, `0` cross-salt leaks. `cumem` sleep `8.12 → 0.45 GiB`, wake `0.33 s`, `196/196` warm hits, `PURGE(Salt)` cleared all `196`. |
 | **GB10, vLLM `0.35.0`, `Muse-Glimmer-1.5-30B-fp8` (HMA)** | `208.00 → 58.72 MiB` (`3.54×`, `TurboQuant35`) | `416/416` external hits, `0` misses, exact recall at 28K. |
-| **RTX 4090 Laptop, SGLang `1.0.1`, `Qwen3-1.7B`** | `252 → 58.22 MB` (`4.33×`, `ShardioHiCacheStorage` L3) | `21/21` warm hits after `/flush_cache`; `fp8_e4m3`: `35/35` bit-exact hits. |
+| **RTX 4090 Laptop, SGLang `1.0.1`, `Qwen3-1.7B`** | `252 → 58.22 MiB` (`4.33×`, `ShardioHiCacheStorage` L3) | `21/21` warm hits after `/flush_cache`; `fp8_e4m3`: `35/35` bit-exact hits. |
 | **RTX 4090 Laptop, `llama.cpp v1.2.0`, `Qwen3-0.6B-Q8`** | Restored `1,937` tokens after cold `llama-server` restart; server prompt eval **`77.9 ms → 26.6 ms`** | Different Bearer token missed. Server prompt-eval timing excludes full proxy/restore latency. |
 
 ### vLLM `--sparse` Mode (Bounded Active GPU KV, Approximate Retrieval)
@@ -132,7 +132,7 @@ CPU and synthetic daemon tests do not establish live GPU engine qualification.
 |---|---|
 | **TensorFold** (`1.4.10`) | `shardiokv_tensorfold` prompt-cache snapshot bridge (`passthrough`) |
 | **TensorRT-LLM** | `shardiokv_trtllm` external store & connector adapter |
-| **MLX** | `shardiokv_mlx` safetensors prompt-cache bridge |
+| **MLX** | `shardiokv_mlx` per-layer buffer prompt-cache adapter |
 | **Custom native engines** | C-ABI shared library (`libshardiokv_client.so` + `include/shardiokv.h`) |
 
 ---
