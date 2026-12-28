@@ -3,6 +3,8 @@
 //! - `TurboQuant35RustCodec` (data-oblivious chunk-centered FWHT + 3-bit Lloyd-Max + 1-bit QJL)
 //! - `KvtcPerLayerRustCodec` lives in `crate::kvtc` (`un-RoPE` + per-layer PCA + DP + DEFLATE)
 
+use std::sync::LazyLock;
+
 use shardiokv_core::{ChannelKind, CodecError, CodecId, EncodedChunk, KvCodec, PassthroughCodec};
 
 /// Exact 3-bit Lloyd-Max centroids for N(0, 1).
@@ -54,93 +56,132 @@ fn rademacher_signs(dim: usize, seed: u64) -> Vec<f32> {
     out
 }
 
-/// In-place orthonormal Fast Walsh-Hadamard Transform (`dim` must be a power of 2).
-fn fwht_inplace(x: &mut [f32]) {
+/// In-place unscaled Fast Walsh-Hadamard Transform (`dim` must be a power of 2).
+/// Multiply result by `1 / sqrt(dim)` for the orthonormal transform; two consecutive
+/// unscaled passes multiply by `dim`, allowing callers to fuse scaling into a single pass.
+#[inline]
+fn fwht_unscaled(x: &mut [f32]) {
     let n = x.len();
     debug_assert!(n.is_power_of_two());
-    let mut step = 1;
+    // Stage 1 (step = 1)
+    for pair in x.as_chunks_mut::<2>().0 {
+        let a = pair[0];
+        let b = pair[1];
+        pair[0] = a + b;
+        pair[1] = a - b;
+    }
+    if n <= 2 {
+        return;
+    }
+    // Stage 2 (step = 2)
+    for quad in x.as_chunks_mut::<4>().0 {
+        let (a0, a1, b0, b1) = (quad[0], quad[1], quad[2], quad[3]);
+        quad[0] = a0 + b0;
+        quad[1] = a1 + b1;
+        quad[2] = a0 - b0;
+        quad[3] = a1 - b1;
+    }
+    if n <= 4 {
+        return;
+    }
+    // Stage 3 (step = 4)
+    for oct in x.as_chunks_mut::<8>().0 {
+        let (lo, hi) = oct.split_at_mut(4);
+        for j in 0..4 {
+            let a = lo[j];
+            let b = hi[j];
+            lo[j] = a + b;
+            hi[j] = a - b;
+        }
+    }
+    let mut step = 8usize;
     while step < n {
         let stride = step * 2;
-        for base in (0..n).step_by(stride) {
-            for j in 0..step {
-                let a = x[base + j];
-                let b = x[base + j + step];
-                x[base + j] = a + b;
-                x[base + j + step] = a - b;
+        for block in x.chunks_exact_mut(stride) {
+            let (lo, hi) = block.split_at_mut(step);
+            for (a, b) in lo.iter_mut().zip(hi.iter_mut()) {
+                let va = *a;
+                let vb = *b;
+                *a = va + vb;
+                *b = va - vb;
             }
         }
         step = stride;
     }
-    let scale = 1.0 / (n as f32).sqrt();
-    for v in x.iter_mut() {
-        *v *= scale;
-    }
 }
 
-/// Applies 2-pass randomized Hadamard orthogonal rotation (smooths outlier channels into N(0,1)).
-fn rotate_forward(v: &mut [f32], s1: &[f32], s2: &[f32]) {
-    for (x, &s) in v.iter_mut().zip(s1) {
-        *x *= s;
-    }
-    fwht_inplace(v);
-    for (x, &s) in v.iter_mut().zip(s2) {
-        *x *= s;
-    }
-    fwht_inplace(v);
+#[inline(always)]
+fn quantize_3b(val: f32) -> u8 {
+    u8::from(val >= LLOYD_THRESH_3B[0])
+        + u8::from(val >= LLOYD_THRESH_3B[1])
+        + u8::from(val >= LLOYD_THRESH_3B[2])
+        + u8::from(val >= LLOYD_THRESH_3B[3])
+        + u8::from(val >= LLOYD_THRESH_3B[4])
+        + u8::from(val >= LLOYD_THRESH_3B[5])
+        + u8::from(val >= LLOYD_THRESH_3B[6])
 }
 
-/// Exact inverse of [`rotate_forward`].
-fn rotate_inverse(v: &mut [f32], s1: &[f32], s2: &[f32]) {
-    fwht_inplace(v);
-    for (x, &s) in v.iter_mut().zip(s2) {
-        *x *= s;
+/// Packs 3-bit indices (8 indices -> 3 bytes).
+#[inline]
+fn pack_3bit(indices: &[u8], out: &mut Vec<u8>) {
+    let (chunks, rem) = indices.as_chunks::<8>();
+    for chunk in chunks {
+        let acc = u32::from(chunk[0] & 0x07)
+            | (u32::from(chunk[1] & 0x07) << 3)
+            | (u32::from(chunk[2] & 0x07) << 6)
+            | (u32::from(chunk[3] & 0x07) << 9)
+            | (u32::from(chunk[4] & 0x07) << 12)
+            | (u32::from(chunk[5] & 0x07) << 15)
+            | (u32::from(chunk[6] & 0x07) << 18)
+            | (u32::from(chunk[7] & 0x07) << 21);
+        out.extend_from_slice(&[
+            (acc & 0xFF) as u8,
+            ((acc >> 8) & 0xFF) as u8,
+            ((acc >> 16) & 0xFF) as u8,
+        ]);
     }
-    fwht_inplace(v);
-    for (x, &s) in v.iter_mut().zip(s1) {
-        *x *= s;
+    if !rem.is_empty() {
+        let mut acc = 0u32;
+        for (i, &val) in rem.iter().enumerate() {
+            acc |= u32::from(val & 0x07) << (3 * i);
+        }
+        out.extend_from_slice(&[
+            (acc & 0xFF) as u8,
+            ((acc >> 8) & 0xFF) as u8,
+            ((acc >> 16) & 0xFF) as u8,
+        ]);
     }
 }
 
 #[inline]
-fn quantize_3b(val: f32) -> u8 {
-    let mut idx = 0u8;
-    for &t in &LLOYD_THRESH_3B {
-        if val >= t {
-            idx += 1;
-        } else {
-            break;
-        }
-    }
-    idx
-}
-
-/// Packs 3-bit indices (8 indices -> 3 bytes).
-fn pack_3bit(indices: &[u8], out: &mut Vec<u8>) {
-    for chunk in indices.chunks(8) {
-        let mut acc: u32 = 0;
-        for (i, &val) in chunk.iter().enumerate() {
-            acc |= u32::from(val & 0x07) << (3 * i);
-        }
-        out.push((acc & 0xFF) as u8);
-        out.push(((acc >> 8) & 0xFF) as u8);
-        out.push(((acc >> 16) & 0xFF) as u8);
-    }
-}
-
 fn unpack_3bit(bytes: &[u8], count: usize, out: &mut [u8]) {
-    let mut pos = 0usize;
-    let mut bi = 0usize;
-    while pos < count && bi + 2 < bytes.len() {
+    let full_groups = (count / 8).min(bytes.len() / 3);
+    for g in 0..full_groups {
+        let bi = g * 3;
         let acc = u32::from(bytes[bi])
             | (u32::from(bytes[bi + 1]) << 8)
             | (u32::from(bytes[bi + 2]) << 16);
-        bi += 3;
-        for i in 0..8 {
-            if pos >= count {
-                break;
-            }
+        let dst = &mut out[g * 8..g * 8 + 8];
+        dst[0] = (acc & 0x07) as u8;
+        dst[1] = ((acc >> 3) & 0x07) as u8;
+        dst[2] = ((acc >> 6) & 0x07) as u8;
+        dst[3] = ((acc >> 9) & 0x07) as u8;
+        dst[4] = ((acc >> 12) & 0x07) as u8;
+        dst[5] = ((acc >> 15) & 0x07) as u8;
+        dst[6] = ((acc >> 18) & 0x07) as u8;
+        dst[7] = ((acc >> 21) & 0x07) as u8;
+    }
+    let mut pos = full_groups * 8;
+    let bi = full_groups * 3;
+    if pos < count && bi + 2 < bytes.len() {
+        let acc = u32::from(bytes[bi])
+            | (u32::from(bytes[bi + 1]) << 8)
+            | (u32::from(bytes[bi + 2]) << 16);
+        let mut i = 0;
+        while pos < count && i < 8 {
             out[pos] = ((acc >> (3 * i)) & 0x07) as u8;
             pos += 1;
+            i += 1;
         }
     }
 }
@@ -218,22 +259,22 @@ impl KvCodec for TurboQuant35RustCodec {
         };
         let vecs_per_group = n_vecs / n_groups;
 
-        // 1. Convert BF16 -> f32 and compute one mean vector per (K/V, head) group
+        // 1. Compute one mean vector per (K/V, head) group directly from BF16 without
+        //    materializing a 2 MiB+ intermediate f32 copy of the whole chunk.
         let mut means = vec![0.0f32; n_groups * d];
-        let mut floats = vec![0.0f32; n_vecs * d];
-        for v in 0..n_vecs {
-            let g = v / vecs_per_group;
-            let m_off = g * d;
-            for i in 0..d {
-                let off = (v * d + i) * 2;
-                let val = bf16_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
-                floats[v * d + i] = val;
-                means[m_off + i] += val;
+        for g in 0..n_groups {
+            let mean = &mut means[g * d..(g + 1) * d];
+            let g_start = g * vecs_per_group;
+            for v in g_start..g_start + vecs_per_group {
+                let row_raw = &raw[v * vec_bytes..(v + 1) * vec_bytes];
+                for (m_slot, bf) in mean.iter_mut().zip(row_raw.as_chunks::<2>().0) {
+                    *m_slot += bf16_to_f32(u16::from_le_bytes(*bf));
+                }
             }
-        }
-        let inv_g = 1.0 / (vecs_per_group as f32);
-        for m in &mut means {
-            *m *= inv_g;
+            let inv_g = 1.0 / (vecs_per_group as f32);
+            for m in mean.iter_mut() {
+                *m *= inv_g;
+            }
         }
 
         // Header: magic(4) + n_vecs(4) + k_vecs(4) + dim(2) + n_groups(2) + flags(2) + means(n_groups*d*2)
@@ -248,6 +289,7 @@ impl KvCodec for TurboQuant35RustCodec {
             payload.extend_from_slice(&f32_to_bf16(m).to_le_bytes());
         }
 
+        let inv_sqrt_d = 1.0 / sqrt_d;
         let mut buf = vec![0.0f32; d];
         let mut res = vec![0.0f32; d];
         let mut idx3 = vec![0u8; d];
@@ -256,38 +298,53 @@ impl KvCodec for TurboQuant35RustCodec {
             let is_k = v < k_vecs;
             let g = v / vecs_per_group;
             let mean = &means[g * d..(g + 1) * d];
-            let row = &floats[v * d..(v + 1) * d];
+            let row_raw = &raw[v * vec_bytes..(v + 1) * vec_bytes];
             let mut norm_sq = 0.0f32;
-            for i in 0..d {
-                let c = row[i] - mean[i];
-                buf[i] = c;
+            for ((slot, &m), bf) in buf
+                .iter_mut()
+                .zip(mean.iter())
+                .zip(row_raw.as_chunks::<2>().0)
+            {
+                let c = bf16_to_f32(u16::from_le_bytes(*bf)) - m;
+                *slot = c;
                 norm_sq += c * c;
             }
             let norm = norm_sq.sqrt().max(1e-7);
-            let inv_norm = 1.0 / norm;
-            for x in &mut buf {
-                *x *= inv_norm;
+            // Fuse inv_norm, orthonormal 1/d from two unscaled FWHTs, and *sqrt_d for quantization:
+            // inv_norm * (1 / d) * sqrt_d = inv_norm / sqrt_d.
+            let fused_scale = inv_sqrt_d / norm;
+            for (x, &s1) in buf.iter_mut().zip(&self.s1) {
+                *x *= fused_scale * s1;
             }
-            rotate_forward(&mut buf, &self.s1, &self.s2);
+            fwht_unscaled(&mut buf);
+            for (x, &s2) in buf.iter_mut().zip(&self.s2) {
+                *x *= s2;
+            }
+            fwht_unscaled(&mut buf);
 
-            for i in 0..d {
-                idx3[i] = quantize_3b(buf[i] * sqrt_d);
+            for (slot, &val) in idx3.iter_mut().zip(buf.iter()) {
+                *slot = quantize_3b(val);
             }
             payload.extend_from_slice(&f32_to_bf16(norm).to_le_bytes());
             pack_3bit(&idx3, &mut payload);
 
             if self.enable_qjl && is_k {
+                // `buf` is scaled by `sqrt_d`, so `r_scaled = buf - LLOYD_MAX_3B[idx]` is
+                // `sqrt_d` times the unit-sphere residual; dividing `r_sq.sqrt()` by `sqrt_d`
+                // recovers exact `r_norm`, and unscaled FWHT preserves all sign bits.
                 let mut r_sq = 0.0f32;
-                for i in 0..d {
-                    let r = buf[i] - (LLOYD_MAX_3B[usize::from(idx3[i])] / sqrt_d);
-                    res[i] = r;
+                for (((r_slot, &b), &idx), &sq) in res
+                    .iter_mut()
+                    .zip(buf.iter())
+                    .zip(idx3.iter())
+                    .zip(self.sqjl.iter())
+                {
+                    let r = b - LLOYD_MAX_3B[usize::from(idx)];
                     r_sq += r * r;
+                    *r_slot = r * sq;
                 }
-                let r_norm = r_sq.sqrt();
-                for (x, &s) in res.iter_mut().zip(&self.sqjl) {
-                    *x *= s;
-                }
-                fwht_inplace(&mut res);
+                let r_norm = r_sq.sqrt() * inv_sqrt_d;
+                fwht_unscaled(&mut res);
                 payload.extend_from_slice(&f32_to_bf16(r_norm).to_le_bytes());
                 for chunk in res.chunks(8) {
                     let mut byte = 0u8;
@@ -310,13 +367,21 @@ impl KvCodec for TurboQuant35RustCodec {
     }
 
     fn decode(&self, encoded: &EncodedChunk) -> Result<Vec<u8>, CodecError> {
-        if encoded.codec != CodecId::TurboQuant35 {
-            return Err(CodecError::CodecMismatch {
-                expected: CodecId::TurboQuant35,
-                actual: encoded.codec,
-            });
-        }
-        let p = &encoded.payload;
+        let mut out = vec![0u8; encoded.raw_bytes];
+        self.decode_slice_into(&encoded.payload, encoded.raw_bytes, &mut out)?;
+        Ok(out)
+    }
+}
+
+impl TurboQuant35RustCodec {
+    /// Decodes a `TQ37` payload directly into caller-provided `dst` (`len == raw_bytes`) with
+    /// zero output `Vec<u8>` allocation.
+    pub fn decode_slice_into(
+        &self,
+        p: &[u8],
+        raw_bytes: usize,
+        out: &mut [u8],
+    ) -> Result<(), CodecError> {
         if p.len() < 18 || &p[0..4] != b"TQ37" {
             return Err(CodecError::Backend("corrupt TQ37 header".into()));
         }
@@ -329,6 +394,14 @@ impl KvCodec for TurboQuant35RustCodec {
             return Err(CodecError::Backend(format!(
                 "invalid TQ37 geometry: dim={d}, n_vecs={n_vecs}, n_groups={n_groups}"
             )));
+        }
+        let vec_bytes = d * 2;
+        let expected_out = n_vecs.saturating_mul(vec_bytes);
+        if expected_out != raw_bytes || out.len() != raw_bytes {
+            return Err(CodecError::LengthMismatch {
+                expected: raw_bytes,
+                actual: out.len().min(expected_out),
+            });
         }
         let vecs_per_group = n_vecs / n_groups;
         let mut pos = 18usize;
@@ -344,9 +417,9 @@ impl KvCodec for TurboQuant35RustCodec {
         let packed3_len = d.div_ceil(8) * 3;
         let qjl_sign_len = d.div_ceil(8);
         let sqrt_d = (d as f32).sqrt();
-        let qjl_factor = (std::f32::consts::FRAC_PI_2).sqrt() / sqrt_d;
+        let qjl_factor_base = (std::f32::consts::FRAC_PI_2).sqrt() / sqrt_d;
+        let inv_d_sqrt_d = 1.0 / ((d as f32) * sqrt_d);
 
-        let mut out = Vec::with_capacity(n_vecs * d * 2);
         let mut idx3 = vec![0u8; d];
         let mut buf = vec![0.0f32; d];
         let mut qjl_buf = vec![0.0f32; d];
@@ -363,8 +436,8 @@ impl KvCodec for TurboQuant35RustCodec {
             unpack_3bit(&p[pos..pos + packed3_len], d, &mut idx3);
             pos += packed3_len;
 
-            for i in 0..d {
-                buf[i] = LLOYD_MAX_3B[usize::from(idx3[i])] / sqrt_d;
+            for (slot, &idx) in buf.iter_mut().zip(idx3.iter()) {
+                *slot = LLOYD_MAX_3B[usize::from(idx)];
             }
 
             if has_qjl && is_k {
@@ -374,34 +447,40 @@ impl KvCodec for TurboQuant35RustCodec {
                 let r_norm = bf16_to_f32(u16::from_le_bytes([p[pos], p[pos + 1]]));
                 pos += 2;
                 for (ci, &byte) in p[pos..pos + qjl_sign_len].iter().enumerate() {
-                    for bit in 0..8 {
-                        let idx = ci * 8 + bit;
-                        if idx < d {
-                            qjl_buf[idx] = if (byte >> bit) & 1 != 0 { 1.0 } else { -1.0 };
-                        }
+                    let base = ci * 8;
+                    let lim = (d - base).min(8);
+                    for bit in 0..lim {
+                        qjl_buf[base + bit] = if (byte >> bit) & 1 != 0 { 1.0 } else { -1.0 };
                     }
                 }
                 pos += qjl_sign_len;
-                fwht_inplace(&mut qjl_buf);
-                for i in 0..d {
-                    buf[i] += qjl_buf[i] * self.sqjl[i] * qjl_factor * r_norm;
+                fwht_unscaled(&mut qjl_buf);
+                let qjl_scale = qjl_factor_base * r_norm;
+                for ((b, &q), &sq) in buf.iter_mut().zip(qjl_buf.iter()).zip(self.sqjl.iter()) {
+                    *b += q * sq * qjl_scale;
                 }
             }
 
-            rotate_inverse(&mut buf, &self.s1, &self.s2);
-            for i in 0..d {
-                let val = buf[i] * norm + mean[i];
-                out.extend_from_slice(&f32_to_bf16(val).to_le_bytes());
+            fwht_unscaled(&mut buf);
+            for (x, &s2) in buf.iter_mut().zip(&self.s2) {
+                *x *= s2;
+            }
+            fwht_unscaled(&mut buf);
+
+            let out_scale = norm * inv_d_sqrt_d;
+            let out_row = &mut out[v * vec_bytes..(v + 1) * vec_bytes];
+            for (((dst, &b), &s1), &m) in out_row
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(buf.iter())
+                .zip(self.s1.iter())
+                .zip(mean.iter())
+            {
+                *dst = f32_to_bf16(b * s1 * out_scale + m).to_le_bytes();
             }
         }
-
-        if out.len() != encoded.raw_bytes {
-            return Err(CodecError::LengthMismatch {
-                expected: encoded.raw_bytes,
-                actual: out.len(),
-            });
-        }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -477,19 +556,23 @@ fn f32_to_fp8_e4m3(x: f32) -> u8 {
     }
 }
 
-#[inline]
-fn fp8_e4m3_to_f32(b: u8) -> f32 {
-    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
-    let exp = ((b >> 3) & 0x0F) as i32;
-    let mant = (b & 0x07) as f32;
-    if exp == 0 {
-        sign * (mant / 512.0)
-    } else if exp == 15 && mant >= 7.0 {
-        0.0
-    } else {
-        sign * (1.0 + mant / 8.0) * (2.0f32).powi(exp - 7)
+static FP8_E4M3_LUT: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    let mut lut = [0.0f32; 256];
+    for b in 0..256u16 {
+        let byte = b as u8;
+        let sign = if (byte & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+        let exp = ((byte >> 3) & 0x0F) as i32;
+        let mant = (byte & 0x07) as f32;
+        lut[b as usize] = if exp == 0 {
+            sign * (mant / 512.0)
+        } else if exp == 15 && mant >= 7.0 {
+            0.0
+        } else {
+            sign * (1.0 + mant / 8.0) * (2.0f32).powi(exp - 7)
+        };
     }
-}
+    lut
+});
 
 /// Zero-calibration ~2.0x per-vector absmax FP8 E4M3FN codec for BF16 KV caches.
 #[derive(Debug, Clone)]
@@ -560,7 +643,20 @@ impl KvCodec for Fp8E4m3RustCodec {
     }
 
     fn decode(&self, encoded: &EncodedChunk) -> Result<Vec<u8>, CodecError> {
-        let p = &encoded.payload;
+        let mut out = vec![0u8; encoded.raw_bytes];
+        self.decode_slice_into(&encoded.payload, encoded.raw_bytes, &mut out)?;
+        Ok(out)
+    }
+}
+
+impl Fp8E4m3RustCodec {
+    /// Decodes an `FP8M` payload directly into `out` (`len == raw_bytes`) using the 256-entry LUT.
+    pub fn decode_slice_into(
+        &self,
+        p: &[u8],
+        raw_bytes: usize,
+        out: &mut [u8],
+    ) -> Result<(), CodecError> {
         if p.len() < 10 || &p[0..4] != b"FP8M" {
             return Err(CodecError::Backend("corrupt FP8M header".into()));
         }
@@ -570,24 +666,30 @@ impl KvCodec for Fp8E4m3RustCodec {
         if p.len() != expected_p {
             return Err(CodecError::Backend("truncated FP8M payload".into()));
         }
-        let mut out = Vec::with_capacity(n_vecs * d * 2);
-        let mut pos = 10usize;
-        for _ in 0..n_vecs {
-            let scale = bf16_to_f32(u16::from_le_bytes([p[pos], p[pos + 1]]));
-            pos += 2;
-            for &q in &p[pos..pos + d] {
-                let val = fp8_e4m3_to_f32(q) * scale;
-                out.extend_from_slice(&f32_to_bf16(val).to_le_bytes());
-            }
-            pos += d;
-        }
-        if out.len() != encoded.raw_bytes {
+        let vec_bytes = d * 2;
+        if n_vecs.saturating_mul(vec_bytes) != raw_bytes || out.len() != raw_bytes {
             return Err(CodecError::LengthMismatch {
-                expected: encoded.raw_bytes,
+                expected: raw_bytes,
                 actual: out.len(),
             });
         }
-        Ok(out)
+        let lut = &*FP8_E4M3_LUT;
+        let mut pos = 10usize;
+        for v in 0..n_vecs {
+            let scale = bf16_to_f32(u16::from_le_bytes([p[pos], p[pos + 1]]));
+            pos += 2;
+            let row_out = &mut out[v * vec_bytes..(v + 1) * vec_bytes];
+            for (dst, &q) in row_out
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(&p[pos..pos + d])
+            {
+                *dst = f32_to_bf16(lut[usize::from(q)] * scale).to_le_bytes();
+            }
+            pos += d;
+        }
+        Ok(())
     }
 }
 
@@ -658,20 +760,19 @@ impl KvCodec for TurboQuant25RustCodec {
         let vecs_per_group = n_vecs / n_groups;
 
         let mut means = vec![0.0f32; n_groups * d];
-        let mut floats = vec![0.0f32; n_vecs * d];
-        for v in 0..n_vecs {
-            let g = v / vecs_per_group;
-            let m_off = g * d;
-            for i in 0..d {
-                let off = (v * d + i) * 2;
-                let val = bf16_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
-                floats[v * d + i] = val;
-                means[m_off + i] += val;
+        for g in 0..n_groups {
+            let mean = &mut means[g * d..(g + 1) * d];
+            let g_start = g * vecs_per_group;
+            for v in g_start..g_start + vecs_per_group {
+                let row_raw = &raw[v * vec_bytes..(v + 1) * vec_bytes];
+                for (m_slot, bf) in mean.iter_mut().zip(row_raw.as_chunks::<2>().0) {
+                    *m_slot += bf16_to_f32(u16::from_le_bytes(*bf));
+                }
             }
-        }
-        let inv_g = 1.0 / (vecs_per_group as f32);
-        for m in &mut means {
-            *m *= inv_g;
+            let inv_g = 1.0 / (vecs_per_group as f32);
+            for m in mean.iter_mut() {
+                *m *= inv_g;
+            }
         }
 
         let mut payload = Vec::with_capacity(18 + n_groups * d * 2 + n_vecs * (d / 4 + 4));
@@ -685,6 +786,7 @@ impl KvCodec for TurboQuant25RustCodec {
             payload.extend_from_slice(&f32_to_bf16(m).to_le_bytes());
         }
 
+        let inv_sqrt_d = 1.0 / sqrt_d;
         let mut buf = vec![0.0f32; d];
         let mut res = vec![0.0f32; d];
         let mut idx2 = vec![0u8; d];
@@ -693,38 +795,32 @@ impl KvCodec for TurboQuant25RustCodec {
             let is_k = v < k_vecs;
             let g = v / vecs_per_group;
             let mean = &means[g * d..(g + 1) * d];
-            let row = &floats[v * d..(v + 1) * d];
+            let row_raw = &raw[v * vec_bytes..(v + 1) * vec_bytes];
             let mut norm_sq = 0.0f32;
-            for i in 0..d {
-                let c = row[i] - mean[i];
-                buf[i] = c;
+            for ((slot, &m), bf) in buf
+                .iter_mut()
+                .zip(mean.iter())
+                .zip(row_raw.as_chunks::<2>().0)
+            {
+                let c = bf16_to_f32(u16::from_le_bytes(*bf)) - m;
+                *slot = c;
                 norm_sq += c * c;
             }
             let norm = norm_sq.sqrt().max(1e-6);
-            let inv_norm = 1.0 / norm;
-            for x in &mut buf {
-                *x *= inv_norm;
-            }
-            // 2-pass randomized FWHT
+            let fused_scale = inv_sqrt_d / norm;
             for (b, &s) in buf.iter_mut().zip(self.s1.iter()) {
-                *b *= s;
+                *b *= fused_scale * s;
             }
-            fwht_inplace(&mut buf);
+            fwht_unscaled(&mut buf);
             for (b, &s) in buf.iter_mut().zip(self.s2.iter()) {
                 *b *= s;
             }
-            fwht_inplace(&mut buf);
+            fwht_unscaled(&mut buf);
 
-            for i in 0..d {
-                let y = buf[i] * sqrt_d;
-                let mut idx = 0u8;
-                for &th in &LLOYD_THRESH_2B {
-                    if y > th {
-                        idx += 1;
-                    }
-                }
-                idx2[i] = idx;
-                res[i] = buf[i] - LLOYD_MAX_2B[idx as usize] / sqrt_d;
+            for (idx_slot, &y) in idx2.iter_mut().zip(buf.iter()) {
+                *idx_slot = u8::from(y > LLOYD_THRESH_2B[0])
+                    + u8::from(y > LLOYD_THRESH_2B[1])
+                    + u8::from(y > LLOYD_THRESH_2B[2]);
             }
 
             payload.extend_from_slice(&f32_to_bf16(norm).to_le_bytes());
@@ -732,13 +828,18 @@ impl KvCodec for TurboQuant25RustCodec {
 
             if self.enable_qjl && is_k {
                 let mut rn_sq = 0.0f32;
-                for (r_slot, &s) in res.iter_mut().zip(self.sqjl.iter()) {
-                    let r = *r_slot;
+                for (((r_slot, &b), &idx), &s) in res
+                    .iter_mut()
+                    .zip(buf.iter())
+                    .zip(idx2.iter())
+                    .zip(self.sqjl.iter())
+                {
+                    let r = b - LLOYD_MAX_2B[usize::from(idx)];
                     rn_sq += r * r;
                     *r_slot = r * s;
                 }
-                let r_norm = rn_sq.sqrt();
-                fwht_inplace(&mut res);
+                let r_norm = rn_sq.sqrt() * inv_sqrt_d;
+                fwht_unscaled(&mut res);
                 payload.extend_from_slice(&f32_to_bf16(r_norm).to_le_bytes());
                 for chunk in res.chunks(8) {
                     let mut byte = 0u8;
@@ -761,7 +862,20 @@ impl KvCodec for TurboQuant25RustCodec {
     }
 
     fn decode(&self, encoded: &EncodedChunk) -> Result<Vec<u8>, CodecError> {
-        let p = &encoded.payload;
+        let mut out = vec![0u8; encoded.raw_bytes];
+        self.decode_slice_into(&encoded.payload, encoded.raw_bytes, &mut out)?;
+        Ok(out)
+    }
+}
+
+impl TurboQuant25RustCodec {
+    /// Decodes a `TQ25` payload directly into `out` (`len == raw_bytes`) with zero output alloc.
+    pub fn decode_slice_into(
+        &self,
+        p: &[u8],
+        raw_bytes: usize,
+        out: &mut [u8],
+    ) -> Result<(), CodecError> {
         if p.len() < 18 || &p[0..4] != b"TQ25" {
             return Err(CodecError::Backend("corrupt TQ25 header".into()));
         }
@@ -770,6 +884,18 @@ impl KvCodec for TurboQuant25RustCodec {
         let d = u16::from_le_bytes(p[12..14].try_into().unwrap()) as usize;
         let n_groups = u16::from_le_bytes(p[14..16].try_into().unwrap()) as usize;
         let has_qjl = u16::from_le_bytes(p[16..18].try_into().unwrap()) != 0;
+        if d != self.head_dim || n_groups == 0 || !n_vecs.is_multiple_of(n_groups) {
+            return Err(CodecError::Backend(format!(
+                "invalid TQ25 geometry: dim={d}, n_vecs={n_vecs}, n_groups={n_groups}"
+            )));
+        }
+        let vec_bytes = d * 2;
+        if n_vecs.saturating_mul(vec_bytes) != raw_bytes || out.len() != raw_bytes {
+            return Err(CodecError::LengthMismatch {
+                expected: raw_bytes,
+                actual: out.len(),
+            });
+        }
         let sqrt_d = (d as f32).sqrt();
         let vecs_per_group = n_vecs / n_groups.max(1);
 
@@ -786,9 +912,9 @@ impl KvCodec for TurboQuant25RustCodec {
 
         let packed_2b_len = d.div_ceil(4);
         let qjl_bytes = d.div_ceil(8);
-        let qjl_scale = ((std::f32::consts::PI / 2.0).sqrt()) / (d as f32);
+        let qjl_factor_base = (std::f32::consts::FRAC_PI_2).sqrt() / (d as f32);
+        let inv_d_sqrt_d = 1.0 / ((d as f32) * sqrt_d);
 
-        let mut out = Vec::with_capacity(n_vecs * d * 2);
         let mut idx2 = vec![0u8; d];
         let mut buf = vec![0.0f32; d];
         let mut qbuf = vec![0.0f32; d];
@@ -805,8 +931,8 @@ impl KvCodec for TurboQuant25RustCodec {
             unpack_2bit(&p[pos..pos + packed_2b_len], &mut idx2);
             pos += packed_2b_len;
 
-            for i in 0..d {
-                buf[i] = LLOYD_MAX_2B[idx2[i] as usize] / sqrt_d;
+            for (slot, &idx) in buf.iter_mut().zip(idx2.iter()) {
+                *slot = LLOYD_MAX_2B[usize::from(idx)];
             }
 
             if has_qjl && is_k {
@@ -815,36 +941,40 @@ impl KvCodec for TurboQuant25RustCodec {
                 }
                 let r_norm = bf16_to_f32(u16::from_le_bytes([p[pos], p[pos + 1]]));
                 pos += 2;
-                for i in 0..d {
-                    let bit = (p[pos + i / 8] >> (i % 8)) & 1;
-                    qbuf[i] = if bit != 0 { 1.0 } else { -1.0 };
+                for (ci, &byte) in p[pos..pos + qjl_bytes].iter().enumerate() {
+                    let base = ci * 8;
+                    let lim = (d - base).min(8);
+                    for bit in 0..lim {
+                        qbuf[base + bit] = if (byte >> bit) & 1 != 0 { 1.0 } else { -1.0 };
+                    }
                 }
                 pos += qjl_bytes;
-                fwht_inplace(&mut qbuf);
-                let factor = r_norm * qjl_scale * sqrt_d;
-                for i in 0..d {
-                    buf[i] += factor * qbuf[i] * self.sqjl[i];
+                fwht_unscaled(&mut qbuf);
+                let factor = r_norm * qjl_factor_base * sqrt_d;
+                for ((b, &q), &sq) in buf.iter_mut().zip(qbuf.iter()).zip(self.sqjl.iter()) {
+                    *b += factor * q * sq;
                 }
             }
 
-            fwht_inplace(&mut buf);
+            fwht_unscaled(&mut buf);
             for (b, &s) in buf.iter_mut().zip(self.s2.iter()) {
                 *b *= s;
             }
-            fwht_inplace(&mut buf);
-            for i in 0..d {
-                let val = buf[i] * self.s1[i] * norm + mean[i];
-                out.extend_from_slice(&f32_to_bf16(val).to_le_bytes());
+            fwht_unscaled(&mut buf);
+            let out_scale = norm * inv_d_sqrt_d;
+            let out_row = &mut out[v * vec_bytes..(v + 1) * vec_bytes];
+            for (((dst, &b), &s1), &m) in out_row
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(buf.iter())
+                .zip(self.s1.iter())
+                .zip(mean.iter())
+            {
+                *dst = f32_to_bf16(b * s1 * out_scale + m).to_le_bytes();
             }
         }
-
-        if out.len() != encoded.raw_bytes {
-            return Err(CodecError::LengthMismatch {
-                expected: encoded.raw_bytes,
-                actual: out.len(),
-            });
-        }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -879,6 +1009,75 @@ pub fn encode_with_codec(
         }
         other => Err(CodecError::Backend(format!(
             "codec {other:?} requires external calibration via KvtcPerLayerRustCodec"
+        ))),
+    }
+}
+
+/// Dispatches encoding across supported codecs, moving `raw` directly without cloning
+/// when `Passthrough` (or a mandatory lossless channel) applies.
+pub fn encode_with_codec_owned(
+    codec_id: CodecId,
+    channel: ChannelKind,
+    raw: Vec<u8>,
+    head_dim: usize,
+    n_kv_heads: usize,
+) -> Result<EncodedChunk, CodecError> {
+    let effective = if matches!(
+        channel,
+        ChannelKind::RecurrentState | ChannelKind::SinkTailVerbatim
+    ) {
+        CodecId::Passthrough
+    } else {
+        codec_id
+    };
+    if effective == CodecId::Passthrough {
+        let raw_bytes = raw.len();
+        return Ok(EncodedChunk {
+            codec: CodecId::Passthrough,
+            channel,
+            raw_bytes,
+            payload: raw,
+        });
+    }
+    encode_with_codec(effective, channel, &raw, head_dim, n_kv_heads)
+}
+
+/// Decodes an encoded payload slice directly into caller-owned `dst` (`len == raw_bytes`)
+/// with zero intermediate output allocation (eliminating per-chunk `mmap`/`munmap` churn).
+pub fn decode_slice_into(
+    codec: CodecId,
+    payload: &[u8],
+    raw_bytes: usize,
+    head_dim: usize,
+    n_kv_heads: usize,
+    dst: &mut [u8],
+) -> Result<(), CodecError> {
+    if dst.len() != raw_bytes {
+        return Err(CodecError::LengthMismatch {
+            expected: raw_bytes,
+            actual: dst.len(),
+        });
+    }
+    match codec {
+        CodecId::Passthrough => {
+            if payload.len() != raw_bytes {
+                return Err(CodecError::LengthMismatch {
+                    expected: raw_bytes,
+                    actual: payload.len(),
+                });
+            }
+            dst.copy_from_slice(payload);
+            Ok(())
+        }
+        CodecId::Fp8E4m3 => {
+            Fp8E4m3RustCodec::new(head_dim)?.decode_slice_into(payload, raw_bytes, dst)
+        }
+        CodecId::TurboQuant35 => TurboQuant35RustCodec::new(head_dim, n_kv_heads, true)?
+            .decode_slice_into(payload, raw_bytes, dst),
+        CodecId::TurboQuant25 => TurboQuant25RustCodec::new(head_dim, n_kv_heads, true)?
+            .decode_slice_into(payload, raw_bytes, dst),
+        other => Err(CodecError::Backend(format!(
+            "codec {other:?} decoder requires KvtcPerLayerRustCodec"
         ))),
     }
 }
@@ -1014,5 +1213,34 @@ mod tests {
         let dec_25 = decode_with_codec(&enc_25, d, 8).unwrap();
         assert_eq!(dec_25.len(), raw.len());
         assert!(cosine(&dec_25) > 0.93, "tq25 cos={}", cosine(&dec_25));
+
+        // 3. Direct zero-alloc `decode_slice_into` matches `decode_with_codec` bit-for-bit
+        //    across Passthrough, Fp8E4m3, TurboQuant35, and TurboQuant25.
+        let enc_pt = encode_with_codec_owned(
+            CodecId::Passthrough,
+            ChannelKind::AttentionKv,
+            raw.clone(),
+            d,
+            8,
+        )
+        .unwrap();
+        let enc_35 = encode_with_codec_owned(
+            CodecId::TurboQuant35,
+            ChannelKind::AttentionKv,
+            raw.clone(),
+            d,
+            8,
+        )
+        .unwrap();
+        for enc in [&enc_pt, &enc_fp8, &enc_35, &enc_25] {
+            let expected = decode_with_codec(enc, d, 8).unwrap();
+            let mut direct = vec![0xAAu8; enc.raw_bytes];
+            decode_slice_into(enc.codec, &enc.payload, enc.raw_bytes, d, 8, &mut direct).unwrap();
+            assert_eq!(
+                direct, expected,
+                "direct decode mismatch for {:?}",
+                enc.codec
+            );
+        }
     }
 }

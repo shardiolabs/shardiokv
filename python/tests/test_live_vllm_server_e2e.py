@@ -65,9 +65,7 @@ def main() -> None:
     codec_wire = {"turboquant35": "TurboQuant35", "kvtc": "KvtcPerLayer", "passthrough": "Passthrough"}[args.codec]
     min_ratio = {"turboquant35": 3.0, "kvtc": 6.5, "passthrough": 0.99}[args.codec]
 
-    daemon_bin = REPO_ROOT / "target" / "release" / "shardiokv-daemon"
-    if not daemon_bin.exists():
-        daemon_bin = REPO_ROOT / "target" / "debug" / "shardiokv-daemon"
+    daemon_bin = next((p for p in (REPO_ROOT / "target" / "release" / "shardiokv", REPO_ROOT / "target" / "debug" / "shardiokv", REPO_ROOT / "target" / "release" / "shardiokv-daemon", REPO_ROOT / "target" / "debug" / "shardiokv-daemon") if p.exists()), REPO_ROOT / "target" / "release" / "shardiokv")
     assert daemon_bin.exists(), f"Build shardiokv-daemon first: {daemon_bin}"
 
     # Qwen/Qwen3-1.7B: 28L x 8 KVH x 128d, block_size=16 -> 65,536 B per block

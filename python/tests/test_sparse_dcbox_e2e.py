@@ -40,7 +40,7 @@ def _wait_for_socket(sock: Path, timeout_s: float = 5.0) -> None:
 
 
 def main() -> None:
-    daemon_bin = REPO_ROOT / "target" / "release" / "shardiokv-daemon"
+    daemon_bin = next((p for p in (REPO_ROOT / "target" / "release" / "shardiokv", REPO_ROOT / "target" / "debug" / "shardiokv", REPO_ROOT / "target" / "release" / "shardiokv-daemon") if p.exists()), REPO_ROOT / "target" / "release" / "shardiokv")
     assert daemon_bin.exists(), f"Build release daemon first: {daemon_bin}"
 
     n_kv_heads = 2   # Matches Qwen4-35B-A3B QSA geometry (2 KV heads)

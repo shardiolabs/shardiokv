@@ -41,7 +41,7 @@ def _wait_for_socket(sock: Path, timeout_s: float = 5.0) -> None:
 
 
 def main() -> None:
-    daemon_bin = REPO_ROOT / "target" / "debug" / "shardiokv-daemon"
+    daemon_bin = next((p for p in (REPO_ROOT / "target" / "release" / "shardiokv", REPO_ROOT / "target" / "debug" / "shardiokv", REPO_ROOT / "target" / "debug" / "shardiokv-daemon") if p.exists()), REPO_ROOT / "target" / "debug" / "shardiokv")
     assert daemon_bin.exists(), f"Build daemon first: {daemon_bin}"
 
     head_dim = 128

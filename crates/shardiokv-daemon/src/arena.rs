@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -84,12 +85,32 @@ pub struct ChunkMeta {
     pub model_digest: Digest32,
 }
 
+/// Zero-copy handle to an L1 resident chunk (atomic refcount clone under the state lock).
+#[derive(Debug, Clone)]
+pub struct SharedEncodedChunk {
+    pub codec: CodecId,
+    pub channel: ChannelKind,
+    pub raw_bytes: usize,
+    pub payload: Arc<Vec<u8>>,
+}
+
+impl SharedEncodedChunk {
+    pub fn to_owned_chunk(&self) -> EncodedChunk {
+        EncodedChunk {
+            codec: self.codec,
+            channel: self.channel,
+            raw_bytes: self.raw_bytes,
+            payload: (*self.payload).clone(),
+        }
+    }
+}
+
 /// Lock-free L2 read descriptor returned by [`KvArena::plan_read`] so callers can read disk
 /// files without holding the global daemon mutex.
 #[derive(Debug, Clone)]
 pub enum ReadPlan {
     L1 {
-        chunk: EncodedChunk,
+        chunk: SharedEncodedChunk,
         meta: ChunkMeta,
     },
     L2 {
@@ -113,8 +134,8 @@ struct StoredEntry {
     raw_bytes: usize,
     compressed_bytes: u64,
     payload_blake3: [u8; 32],
-    /// `Some(bytes)` when resident in L1 DRAM; `None` when spilled to L2 NVMe.
-    l1_payload: Option<Vec<u8>>,
+    /// `Some(Arc<Vec<u8>>)` when resident in L1 DRAM (O(1) zero-copy read sharing); `None` when spilled to L2 NVMe.
+    l1_payload: Option<Arc<Vec<u8>>>,
     l2_path: Option<PathBuf>,
 }
 
@@ -709,7 +730,7 @@ impl KvArena {
                 raw_bytes: chunk.raw_bytes,
                 compressed_bytes: comp_bytes,
                 payload_blake3,
-                l1_payload: Some(chunk.payload),
+                l1_payload: Some(Arc::new(chunk.payload)),
                 l2_path: None,
             },
         );
@@ -763,7 +784,7 @@ impl KvArena {
         if let Some(payload) = l1_buf {
             self.lookup_hits += 1;
             Some(ReadPlan::L1 {
-                chunk: EncodedChunk {
+                chunk: SharedEncodedChunk {
                     codec,
                     channel,
                     raw_bytes,
@@ -833,7 +854,7 @@ impl KvArena {
             return Ok(None);
         };
         match plan {
-            ReadPlan::L1 { chunk, meta } => Ok(Some((chunk, meta))),
+            ReadPlan::L1 { chunk, meta } => Ok(Some((chunk.to_owned_chunk(), meta))),
             ReadPlan::L2 {
                 key,
                 path,

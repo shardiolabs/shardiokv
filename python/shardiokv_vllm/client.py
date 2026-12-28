@@ -8,17 +8,48 @@ require rebuilding the KV client or daemon.
 from __future__ import annotations
 
 import array
+import ctypes
 import hashlib
 import json
 import mmap
 import os
 import socket
 import struct
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 PROTOCOL_VERSION = 1
+_CUDART_LIB: Optional[Any] = None
+_CUDART_SEARCHED: bool = False
+
+
+def _load_libcudart() -> Optional[Any]:
+    global _CUDART_LIB, _CUDART_SEARCHED
+    if _CUDART_SEARCHED:
+        return _CUDART_LIB
+    _CUDART_SEARCHED = True
+    for lib_name in (
+        "/usr/local/cuda/lib64/libcudart.so.13",
+        "/usr/local/cuda/lib64/libcudart.so.12",
+        "libcudart.so.13",
+        "libcudart.so.12",
+        "libcudart.so",
+    ):
+        try:
+            _CUDART_LIB = ctypes.CDLL(lib_name)
+            return _CUDART_LIB
+        except OSError:
+            continue
+    return None
+
+
+def _pack_u32_le(token_ids: Sequence[int]) -> bytes:
+    arr = array.array("I", (int(t) & 0xFFFFFFFF for t in token_ids))
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return arr.tobytes()
 
 
 def derive_chunk_key(
@@ -41,17 +72,80 @@ def derive_chunk_key(
     h.update(channel_kind.encode("utf-8"))
     h.update(codec_id.encode("utf-8"))
     h.update(calib_digest)
-    h.update(struct.pack("<HI", layer_group_id, chunk_token_offset))
-    h.update(struct.pack("<Q", len(token_ids)))
-    for tid in token_ids:
-        h.update(struct.pack("<I", int(tid)))
+    h.update(struct.pack("<HIQ", layer_group_id, chunk_token_offset, len(token_ids)))
+    if token_ids:
+        h.update(_pack_u32_le(token_ids))
+    h.update(struct.pack("<Q", len(cache_salt)))
+    h.update(cache_salt)
+    return list(h.digest())
+
+
+def compute_prefix_token_digests(
+    token_ids: Sequence[int],
+    chunk_tokens: int,
+    max_chunks: Optional[int] = None,
+) -> List[bytes]:
+    """O(N) chained SHA-256 digests committing to every chunk-aligned prefix of `token_ids`.
+
+    Each returned 32-byte digest at index `i` commits uniquely to the exact ordered
+    token prefix `token_ids[:(i + 1) * chunk_tokens]`, avoiding O(L * C^2) re-hashing
+    across transformer layers on long prompts.
+    """
+    n_full = len(token_ids) // chunk_tokens
+    if max_chunks is not None:
+        n_full = min(n_full, max_chunks)
+    if n_full <= 0:
+        return []
+    total_toks = n_full * chunk_tokens
+    raw_view = memoryview(_pack_u32_le(token_ids[:total_toks]))
+    chunk_bytes = chunk_tokens * 4
+    chain_hdr = b"shardiokv:tokchain:v2" + struct.pack("<I", chunk_tokens)
+    acc = b"\x00" * 32
+    digests: List[bytes] = []
+    for idx in range(n_full):
+        h = hashlib.sha256(chain_hdr)
+        h.update(acc)
+        off = idx * chunk_bytes
+        h.update(raw_view[off : off + chunk_bytes])
+        acc = h.digest()
+        digests.append(acc)
+    return digests
+
+
+def derive_chunk_key_from_prefix_digest(
+    *,
+    model_digest: bytes,
+    layout_digest: bytes,
+    channel_kind: str,
+    codec_id: str,
+    layer_group_id: int,
+    prefix_digest: bytes,
+    prefix_token_len: int,
+    cache_salt: bytes,
+    calib_digest: bytes = b"\x00" * 32,
+    chunk_token_offset: int = 0,
+) -> List[int]:
+    """O(1) deterministic 32-byte chunk key bound to a precomputed prefix token digest."""
+    h = hashlib.sha256()
+    h.update(b"shardiokv:pykey:v2")
+    h.update(model_digest)
+    h.update(layout_digest)
+    h.update(channel_kind.encode("utf-8"))
+    h.update(codec_id.encode("utf-8"))
+    h.update(calib_digest)
+    h.update(struct.pack("<HIQ", layer_group_id, chunk_token_offset, prefix_token_len))
+    h.update(prefix_digest)
     h.update(struct.pack("<Q", len(cache_salt)))
     h.update(cache_salt)
     return list(h.digest())
 
 
 class MemfdPool:
-    """Zero-copy Linux `memfd` shared memory slab mapped into both Python and `shardiokv-daemon`."""
+    """Zero-copy Linux `memfd` shared memory slab mapped into both Python and `shardiokv-daemon`.
+
+    Optionally registers its `mmap` range with CUDA (`cudaHostRegister`) via stdlib `ctypes`
+    so GPU<->`memfd` transfers use direct PCIe DMA without compiled PyTorch extensions.
+    """
 
     def __init__(self, num_slots: int, slot_bytes: int, name: str = "shardiokv_slab"):
         self.num_slots = int(num_slots)
@@ -60,6 +154,37 @@ class MemfdPool:
         self.fd = os.memfd_create(name, 0)
         os.ftruncate(self.fd, self.byte_len)
         self.mm = mmap.mmap(self.fd, self.byte_len, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        self._torch_u8: Optional[Any] = None
+        self._cuda_pinned_addr: int = 0
+
+    def pin_cuda(self) -> bool:
+        """Best-effort `cudaHostRegister` page-locking of the shared `memfd` for direct PCIe DMA."""
+        if self._cuda_pinned_addr or self.mm is None or self.byte_len <= 0:
+            return bool(self._cuda_pinned_addr)
+        cudart = _load_libcudart()
+        if cudart is None:
+            return False
+        try:
+            # Touch one byte per page first so all anonymous memfd pages are backed before pinning.
+            buf_ref = ctypes.c_char.from_buffer(self.mm)
+            addr = ctypes.addressof(buf_ref)
+            del buf_ref
+            rc = int(cudart.cudaHostRegister(ctypes.c_void_p(addr), ctypes.c_size_t(self.byte_len), ctypes.c_uint(0)))
+            if rc == 0:
+                self._cuda_pinned_addr = addr
+                return True
+        except Exception:
+            pass
+        return False
+
+    def as_torch_u8(self) -> Any:
+        """Return a zero-copy writable `torch.uint8` tensor directly backed by this `memfd`."""
+        if self._torch_u8 is None:
+            import torch  # type: ignore[import-not-found]
+
+            assert self.mm is not None
+            self._torch_u8 = torch.frombuffer(self.mm, dtype=torch.uint8)
+        return self._torch_u8
 
     def write_slot(self, slot_id: int, data: bytes | memoryview) -> None:
         if len(data) != self.slot_bytes:
@@ -72,6 +197,15 @@ class MemfdPool:
         return bytes(self.mm[start : start + self.slot_bytes])
 
     def close(self) -> None:
+        self._torch_u8 = None
+        if getattr(self, "_cuda_pinned_addr", 0):
+            cudart = _load_libcudart()
+            if cudart is not None:
+                try:
+                    cudart.cudaHostUnregister(ctypes.c_void_p(self._cuda_pinned_addr))
+                except Exception:
+                    pass
+            self._cuda_pinned_addr = 0
         if getattr(self, "mm", None) is not None:
             self.mm.close()
             self.mm = None
@@ -102,6 +236,10 @@ class CudaIpcPool:
         self.tensor: Optional[Any] = torch.empty(
             (self.byte_len,), dtype=torch.uint8, device=device
         ).contiguous()
+
+    def as_torch_u8(self) -> Any:
+        assert self.tensor is not None
+        return self.tensor
 
     def write_bytes(self, data: bytes | memoryview) -> None:
         import torch  # type: ignore[import-not-found]
@@ -234,21 +372,7 @@ class ShardioKvClient:
         Uses stdlib `ctypes` against `libcudart.so` + `libcuda.so.1` so it has zero dependency
         on private PyTorch IPC APIs and works cleanly on sub-allocated caching-allocator slices.
         """
-        import ctypes
-
-        cudart = None
-        for lib_name in (
-            "/usr/local/cuda/lib64/libcudart.so.13",
-            "/usr/local/cuda/lib64/libcudart.so.12",
-            "libcudart.so.13",
-            "libcudart.so.12",
-            "libcudart.so",
-        ):
-            try:
-                cudart = ctypes.CDLL(lib_name)
-                break
-            except OSError:
-                continue
+        cudart = _load_libcudart()
         if cudart is None:
             raise RuntimeError("libcudart.so not found; CUDA IPC requires NVIDIA CUDA runtime")
         cuda_drv = ctypes.CDLL("libcuda.so.1")
