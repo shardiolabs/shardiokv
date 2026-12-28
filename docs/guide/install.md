@@ -15,8 +15,10 @@ The installer leaves your existing inference engines, model files, and GPU drive
 ### Current user (`~/.local`)
 
 ```bash
-curl -fsSL https://github.com/shardiolabs/shardiokv/releases/latest/download/install.sh | sh
+curl -fsSL https://labs.shardio.ai/shardiokv/install.sh | sh
 ```
+
+*(Redirects directly to `https://github.com/shardiolabs/shardiokv/releases/latest/download/install.sh`.)*
 
 Install the user `systemd` unit at the same time:
 

@@ -12,11 +12,14 @@ Only the owner publishes a release. Contributors and automation stop at a draft.
 
 ## Release steps
 
-1. **Verify locally with `scripts/ci-local.sh`.**
-   Ensure `Cargo.toml`, `pyproject.toml`, `Cargo.lock`, `CHANGELOG.md`,
+1. **Sync repository docs & verify locally with `scripts/ci-local.sh`.**
+   Ensure `Cargo.toml`, `pyproject.toml`, `Cargo.lock`, `README.md`,
+   `docs/guide/install.md`, `docs/guide/getting-started.md`,
+   `docs/guide/benchmarks.md`, `docs/guide/engines.md`, `CHANGELOG.md`,
    `docs/runbooks/current-status.md`, and `docs/operations/release-notes-<version>.md`
    are up to date and pass every gate in `scripts/ci-local.sh` (including
-   reproducible double-build packaging and `install.sh` roundtrip).
+   `scripts/check-release-docs.sh`, reproducible double-build packaging, and
+   `install.sh` roundtrip).
 
 2. **Build both Linux architectures (`x86_64` and `aarch64`) + Python wheel**
    from the exact tested commit via either:
@@ -46,4 +49,24 @@ Only the owner publishes a release. Contributors and automation stop at a draft.
    directory via `SHARDIOKV_INSTALL_BASE_URL=file:///path/to/dist sh install.sh --version v<version>`,
    starting `shardiokv-daemon`, and running a real inference request.
 
-6. **Owner publishes** the draft release when ready.
+6. **Owner publishes** the draft release when ready, and runs the multi-arch
+   container workflow (`.github/workflows/container.yml` with `tag=v<version>`)
+   to publish `ghcr.io/shardiolabs/shardiokv:v<version>`.
+
+7. **Sync the Shardio Labs website (`shardioai/platform`, `apps/labs`) in the
+   same release cycle.**
+   Open a PR on `shardioai/platform` updating:
+   - `apps/labs/src/lib/site.ts`: bump `SHARDIOKV_LATEST_RELEASE` to `<version>`
+     and update the Shardio KV description/links in `llmsTxt()`.
+   - `apps/labs/src/app/page.tsx`: keep the Labs entry-page Shardio KV
+     showcase, version eyebrow, and facts current.
+   - `apps/labs/src/app/projects/page.tsx`: keep the Shardio KV project card
+     current.
+   - `apps/labs/src/app/projects/shardiokv/page.tsx`: update capabilities,
+     install commands, live GPU benchmark measurements, and FAQ.
+   - `apps/labs/src/app/benchmarks/page.tsx`: keep Shardio KV version and
+     benchmark receipt links current.
+   - `apps/labs/tests/routes.mjs` & `apps/labs/tests/site.test.ts`: update
+     version assertions and verify `npm run lint && npm run typecheck && npm test && npm run build && npm run test:routes`.
+   - Once deployed, smoke-test `https://labs.shardio.ai/projects/shardiokv`
+     (`HTTP 200`) and `curl -fsSL https://labs.shardio.ai/shardiokv/install.sh | sh -s -- --version v<version>`.

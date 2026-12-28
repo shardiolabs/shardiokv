@@ -12,10 +12,11 @@ SHELLCHECK_VERSION=v0.11.0
 SHELLCHECK_SHA_X86_64=8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
 SHELLCHECK_SHA_AARCH64=12b331c1d2db6b9eb13cfca64306b1b157a86eb69db83023e261eaa7e7c14588
 
-STEPS=(fmt clippy unit capi python shellcheck packaging)
+STEPS=(fmt clippy unit capi python docs shellcheck packaging)
 SHELL_FILES=(
   packaging/release.sh
   packaging/install.sh
+  scripts/check-release-docs.sh
   scripts/verify-packaging.sh
   scripts/ci-local.sh
   examples/vllm/start-vllm-with-shardiokv.sh
@@ -136,6 +137,9 @@ step_python() {
     SHARDIOKV_DAEMON_BIN="$CARGO_TARGET_DIR/release/shardiokv" "$tmp_venv/bin/python" -m unittest discover -s "$root/python/tests" -p 'test_multi_engine_*.py' -v
     SHARDIOKV_DAEMON_BIN="$CARGO_TARGET_DIR/release/shardiokv" "$tmp_venv/bin/python" -m unittest discover -s "$root/python/tests" -p 'test_run_proxy_doctor_*.py' -v
   )
+}
+step_docs() {
+  bash scripts/check-release-docs.sh
 }
 step_shellcheck() {
   local sc
