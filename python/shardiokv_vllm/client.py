@@ -327,10 +327,16 @@ class ShardioKvClient:
         resp = self._rpc(
             {"op": "purge", "scope": {"salt": list(cache_salt)}, "propagate": bool(propagate)}
         )
+        failed = resp.get("failed_peers") or []
+        if propagate and failed:
+            raise RuntimeError(f"purge_salt propagation failed on peers: {failed}")
         return int(resp["chunks_removed"]), int(resp["bytes_freed"])
 
     def purge_all(self, *, propagate: bool = False) -> Tuple[int, int]:
         resp = self._rpc({"op": "purge", "scope": "all", "propagate": bool(propagate)})
+        failed = resp.get("failed_peers") or []
+        if propagate and failed:
+            raise RuntimeError(f"purge_all propagation failed on peers: {failed}")
         return int(resp["chunks_removed"]), int(resp["bytes_freed"])
 
     def sparse_append_blocks(

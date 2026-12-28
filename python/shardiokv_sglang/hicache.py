@@ -90,14 +90,23 @@ class ShardioHiCacheStorage(HiCacheStorage):
                 getattr(storage_config, "tp_size", 1) if storage_config else 1,
             )
         )
-        resolved_tp_rank = int(
+        raw_tp_rank = (
             tp_rank
             if tp_rank is not None
             else extra.get(
                 "tp_rank",
-                getattr(storage_config, "tp_rank", 0) if storage_config else 0,
+                getattr(storage_config, "tp_rank", None) if storage_config else None,
             )
         )
+        if raw_tp_rank is None:
+            if resolved_tp_size > 1:
+                raise ValueError(
+                    f"ShardioHiCacheStorage requires explicit tp_rank when tp_size={resolved_tp_size}; "
+                    "refusing to alias rank 0"
+                )
+            resolved_tp_rank = 0
+        else:
+            resolved_tp_rank = int(raw_tp_rank)
         resolved_pp_size = int(
             pp_size
             if pp_size is not None
@@ -106,14 +115,23 @@ class ShardioHiCacheStorage(HiCacheStorage):
                 getattr(storage_config, "pp_size", 1) if storage_config else 1,
             )
         )
-        resolved_pp_rank = int(
+        raw_pp_rank = (
             pp_rank
             if pp_rank is not None
             else extra.get(
                 "pp_rank",
-                getattr(storage_config, "pp_rank", 0) if storage_config else 0,
+                getattr(storage_config, "pp_rank", None) if storage_config else None,
             )
         )
+        if raw_pp_rank is None:
+            if resolved_pp_size > 1:
+                raise ValueError(
+                    f"ShardioHiCacheStorage requires explicit pp_rank when pp_size={resolved_pp_size}; "
+                    "refusing to alias stage 0"
+                )
+            resolved_pp_rank = 0
+        else:
+            resolved_pp_rank = int(raw_pp_rank)
         if resolved_tp_size < 1 or not (0 <= resolved_tp_rank < resolved_tp_size):
             raise ValueError(
                 f"invalid SGLang TP rank {resolved_tp_rank} for tp_size={resolved_tp_size}"

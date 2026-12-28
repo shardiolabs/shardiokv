@@ -807,14 +807,22 @@ pub(crate) fn run_wrapper(args: &[String]) {
             eprintln!("shardiokv run: {e}");
             std::process::exit(1);
         }
+        let peer_enabled = peer_listen.is_some() || !peers.is_empty();
         let launch_token_hex = if token_file.exists() {
-            fs::read_to_string(&token_file)
-                .unwrap_or_else(|e| {
-                    eprintln!("failed to read {}: {e}", token_file.display());
+            if peer_enabled && peer_token_file.is_none() {
+                read_strict_token_file(&token_file, true).unwrap_or_else(|e| {
+                    eprintln!("shardiokv run: {e}");
                     std::process::exit(1);
                 })
-                .trim()
-                .to_owned()
+            } else {
+                fs::read_to_string(&token_file)
+                    .unwrap_or_else(|e| {
+                        eprintln!("failed to read {}: {e}", token_file.display());
+                        std::process::exit(1);
+                    })
+                    .trim()
+                    .to_owned()
+            }
         } else {
             generate_default_token(&token_file).unwrap_or_else(|e| {
                 eprintln!("shardiokv run: {e}");

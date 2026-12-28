@@ -282,8 +282,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 from vllm.distributed import get_pp_group
 
                 pp_grp = get_pp_group()
-                resolved_pp_size = int(getattr(pp_grp, "world_size", 1))
-                resolved_pp_rank = int(getattr(pp_grp, "rank_in_group", 0))
+                ws = getattr(pp_grp, "world_size", None)
+                rk = getattr(pp_grp, "rank_in_group", None)
+                if ws is None or rk is None:
+                    raise RuntimeError("pp_group missing world_size or rank_in_group")
+                resolved_pp_size = int(ws)
+                resolved_pp_rank = int(rk)
             except Exception as exc:
                 if role == KVConnectorRole.SCHEDULER or cfg_pp_size <= 1:
                     resolved_pp_size = cfg_pp_size
@@ -880,14 +884,18 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         *,
         is_primary: bool = False,
     ) -> Dict[int, List[int]]:
-        """Partition layer_ids by PP stage ownership so stage `p` only probes layers owned by stage `p`."""
+        """Partition layer_ids by PP stage ownership so stage `p` only probes layers owned by stage `p`.
+
+        When explicit `self._attn_groups` exist (live vLLM), stages with zero layers in this group
+        (e.g., recurrent-only stages) receive an empty list rather than inventing a synthetic layer.
+        """
         if self.pp_size <= 1:
             return {0: list(layer_ids)}
         out: Dict[int, List[int]] = {}
         for p in range(self.pp_size):
             start, end = self._pp_stage_range(p)
             owned = [lid for lid in layer_ids if start <= (lid % 10000) < end]
-            if not owned and is_primary:
+            if not owned and is_primary and not self._attn_groups:
                 if self._pp_stage_probe_layers is not None:
                     owned = [self._pp_stage_probe_layers[p]]
                 elif start < end:

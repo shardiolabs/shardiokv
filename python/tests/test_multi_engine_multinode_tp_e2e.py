@@ -448,6 +448,13 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
                 tp_size=2,
                 tp_rank=3,
             )
+        with self.assertRaises(ValueError):
+            ShardioHiCacheStorage(
+                socket_path=sock,
+                launch_token_hex=token,
+                model_name="m",
+                tp_size=2,
+            )
 
     def test_vllm_tp2_multinode_peer_pool_locate_and_propagated_purge(self) -> None:
         token = secrets.token_hex(32)

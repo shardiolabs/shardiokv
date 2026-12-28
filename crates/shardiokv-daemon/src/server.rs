@@ -374,11 +374,11 @@ impl PeerHandler for SharedDaemon {
         out
     }
 
-    fn handle_purge(&self, scope: &PurgeScope) -> (u64, u64) {
+    fn handle_purge(&self, scope: &PurgeScope) -> Result<(u64, u64), String> {
         let Some(_guard) = self.try_begin_dispatch() else {
-            return (0, 0);
+            return Err("peer daemon is shutting down".into());
         };
-        self.execute_local_purge(scope)
+        Ok(self.execute_local_purge(scope))
     }
 }
 
@@ -1268,6 +1268,12 @@ fn dispatch(
                 chunks_removed += rc;
                 bytes_freed += rb;
                 failed_peers = failed;
+                // Re-sweep local store and bump purge_gen AFTER peer propagation completes so
+                // any concurrent remote load that fetched from a peer before it processed the
+                // purge cannot leave revoked data resident locally.
+                let (rc2, rb2) = shared.execute_local_purge(&scope);
+                chunks_removed += rc2;
+                bytes_freed += rb2;
             }
             WireResponse::Purged {
                 chunks_removed,

@@ -248,28 +248,30 @@ impl KvArena {
 
         if let Some(manifest) = parsed_manifest {
             let orig_len = manifest.entries.len();
-            for item in manifest.entries {
-                let Some(key_bytes) = parse_hex32(&item.key_hex) else {
-                    dirty = true;
-                    continue;
-                };
-                let Some(salt_hash) = parse_hex32(&item.salt_hash_hex) else {
-                    dirty = true;
-                    continue;
-                };
-                let Some(model_digest) = parse_hex32(&item.model_digest_hex) else {
-                    dirty = true;
-                    continue;
-                };
-                let Some(payload_blake3) = parse_hex32(&item.payload_blake3_hex) else {
-                    dirty = true;
-                    continue;
-                };
+            for (idx, item) in manifest.entries.into_iter().enumerate() {
+                let key_bytes = parse_hex32(&item.key_hex).ok_or_else(|| {
+                    ArenaError::CorruptManifest(format!("entry {idx} has malformed key_hex"))
+                })?;
+                let salt_hash = parse_hex32(&item.salt_hash_hex).ok_or_else(|| {
+                    ArenaError::CorruptManifest(format!("entry {idx} has malformed salt_hash_hex"))
+                })?;
+                let model_digest = parse_hex32(&item.model_digest_hex).ok_or_else(|| {
+                    ArenaError::CorruptManifest(format!(
+                        "entry {idx} has malformed model_digest_hex"
+                    ))
+                })?;
+                let payload_blake3 = parse_hex32(&item.payload_blake3_hex).ok_or_else(|| {
+                    ArenaError::CorruptManifest(format!(
+                        "entry {idx} has malformed payload_blake3_hex"
+                    ))
+                })?;
 
                 let key = ChunkKey(key_bytes);
                 if kept_keys.contains(&key) {
-                    dirty = true;
-                    continue;
+                    return Err(ArenaError::CorruptManifest(format!(
+                        "entry {idx} duplicates key {}",
+                        key.to_hex()
+                    )));
                 }
 
                 // Only accept regular non-symlink `.skv` files whose size matches the manifest.
@@ -402,6 +404,12 @@ impl KvArena {
             entries,
         };
         let body = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
+        if body.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(ArenaError::Io(io::Error::other(format!(
+                "durable L2 manifest size {} exceeds limit {MAX_MANIFEST_BYTES}",
+                body.len()
+            ))));
+        }
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = dir.join(format!("manifest.v1.json.tmp.{}.{seq}", std::process::id()));
         let final_path = dir.join(MANIFEST_FILENAME);

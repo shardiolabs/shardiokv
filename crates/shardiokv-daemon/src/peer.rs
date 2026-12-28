@@ -77,7 +77,7 @@ pub trait PeerHandler: Send + Sync + 'static {
         keys: &[ChunkKey],
         max_total_bytes: usize,
     ) -> Vec<Option<VerifiedPeerChunk>>;
-    fn handle_purge(&self, scope: &PurgeScope) -> (u64, u64);
+    fn handle_purge(&self, scope: &PurgeScope) -> Result<(u64, u64), String>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -411,10 +411,8 @@ impl PeerPool {
                     pin,
                 },
             };
-            apply_deadline(&stream, deadline)?;
-            write_json_frame(&mut stream, &req)?;
-            apply_deadline(&stream, deadline)?;
-            let resp: PeerResponse = read_json_frame(&mut stream)?;
+            write_json_frame_deadline(&mut stream, &req, deadline)?;
+            let resp: PeerResponse = read_json_frame_deadline(&mut stream, deadline)?;
             match resp {
                 PeerResponse::Exists { present } if present.len() == keys.len() => Ok(present),
                 PeerResponse::Error { code, message } => Err(io::Error::new(
@@ -451,10 +449,8 @@ impl PeerPool {
                     keys: keys.to_vec(),
                 },
             };
-            apply_deadline(&stream, deadline)?;
-            write_json_frame(&mut stream, &req)?;
-            apply_deadline(&stream, deadline)?;
-            let resp: PeerResponse = read_json_frame(&mut stream)?;
+            write_json_frame_deadline(&mut stream, &req, deadline)?;
+            let resp: PeerResponse = read_json_frame_deadline(&mut stream, deadline)?;
             let metas = match resp {
                 PeerResponse::Chunks { chunks } if chunks.len() == keys.len() => chunks,
                 PeerResponse::Error { code, message } => {
@@ -497,9 +493,8 @@ impl PeerPool {
                             "peer response exceeds aggregate MAX_PEER_BATCH_BYTES",
                         ));
                     }
-                    apply_deadline(&stream, deadline)?;
                     let mut payload = vec![0u8; meta.payload_len];
-                    stream.read_exact(&mut payload)?;
+                    read_exact_deadline(&mut stream, &mut payload, deadline)?;
                     out.push(Some(VerifiedPeerChunk {
                         key: meta.key,
                         salt_hash: meta.salt_hash,
@@ -536,10 +531,8 @@ impl PeerPool {
                     scope: scope.clone(),
                 },
             };
-            apply_deadline(&stream, deadline)?;
-            write_json_frame(&mut stream, &req)?;
-            apply_deadline(&stream, deadline)?;
-            let resp: PeerResponse = read_json_frame(&mut stream)?;
+            write_json_frame_deadline(&mut stream, &req, deadline)?;
+            let resp: PeerResponse = read_json_frame_deadline(&mut stream, deadline)?;
             match resp {
                 PeerResponse::Purged {
                     chunks_removed,
@@ -765,16 +758,26 @@ fn handle_peer_connection(
             }
             stream.flush()?;
         }
-        PeerOp::Purge { scope } => {
-            let (chunks_removed, bytes_freed) = handler.handle_purge(&scope);
-            write_json_frame(
-                &mut stream,
-                &PeerResponse::Purged {
-                    chunks_removed,
-                    bytes_freed,
-                },
-            )?;
-        }
+        PeerOp::Purge { scope } => match handler.handle_purge(&scope) {
+            Ok((chunks_removed, bytes_freed)) => {
+                write_json_frame(
+                    &mut stream,
+                    &PeerResponse::Purged {
+                        chunks_removed,
+                        bytes_freed,
+                    },
+                )?;
+            }
+            Err(msg) => {
+                write_json_frame(
+                    &mut stream,
+                    &PeerResponse::Error {
+                        code: "shutting_down".into(),
+                        message: msg,
+                    },
+                )?;
+            }
+        },
     }
 
     Ok(())
@@ -863,6 +866,86 @@ fn summarize_node(node_id: String, present: Option<&[bool]>) -> NodePrefixMatch 
             reachable: false,
         },
     }
+}
+
+fn write_all_deadline(stream: &mut TcpStream, mut buf: &[u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        apply_deadline(stream, deadline)?;
+        match stream.write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "peer closed connection during write",
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn read_exact_deadline(
+    stream: &mut TcpStream,
+    mut buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        apply_deadline(stream, deadline)?;
+        match stream.read(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "peer closed connection during read",
+                ));
+            }
+            Ok(n) => {
+                let (_, rest) = buf.split_at_mut(n);
+                buf = rest;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn write_json_frame_deadline<T: Serialize>(
+    stream: &mut TcpStream,
+    msg: &T,
+    deadline: Instant,
+) -> io::Result<()> {
+    let body = serde_json::to_vec(msg).map_err(io::Error::other)?;
+    if body.len() > MAX_PEER_HEADER_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "peer frame exceeds MAX_PEER_HEADER_BYTES",
+        ));
+    }
+    let len = u32::try_from(body.len()).map_err(io::Error::other)?;
+    write_all_deadline(stream, &len.to_le_bytes(), deadline)?;
+    write_all_deadline(stream, &body, deadline)?;
+    apply_deadline(stream, deadline)?;
+    stream.flush()
+}
+
+fn read_json_frame_deadline<T: for<'de> Deserialize<'de>>(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> io::Result<T> {
+    let mut hdr = [0u8; 4];
+    read_exact_deadline(stream, &mut hdr, deadline)?;
+    let len = u32::from_le_bytes(hdr) as usize;
+    if len == 0 || len > MAX_PEER_HEADER_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid peer frame size: {len}"),
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    read_exact_deadline(stream, &mut buf, deadline)?;
+    serde_json::from_slice(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 fn write_json_frame<T: Serialize>(stream: &mut TcpStream, msg: &T) -> io::Result<()> {
