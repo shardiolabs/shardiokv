@@ -1,4 +1,5 @@
 {
+  "commit": "611f1fc",
   "hardware": "RTX 4090 Laptop (16 GiB)",
   "engine": "vLLM 0.36.0 (--max-num-batched-tokens 2048 --no-enable-prefix-caching --enforce-eager)",
   "model": "Qwen/Qwen3-0.6B",
@@ -11,7 +12,7 @@
     "cold_needle_ok": true,
     "warm_needle_ok": true
   },
-  "soak_16_tenants_l1_16mib_l2_128mib": {
+  "soak_16_tenants_l1_16mib_l2_512mib": {
     "vram_boot_mib": 5515,
     "vram_min_mib": 5627,
     "vram_max_mib": 5627,
