@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 640" role="img" aria-labelledby="skv-title skv-desc">
+<title id="skv-title">Shardio KV v0.5.0 architecture</title>
+<desc id="skv-desc">Two separate paths. Standard external prefix caching: vLLM V1 (KVConnector), SGLang (HiCache L3) and llama.cpp (proxy or C-ABI) connect across a process boundary to the shardiokv daemon, written in Rust. Control uses AF_UNIX with JSON v1, peer UID checks and a 0600 token. Payload uses memfd passed with SCM_RIGHTS, or opt-in CUDA IPC with a host copy. The daemon performs scoped lookup, per-salt quotas and LRU eviction. Its channel-enforced codec router sends attention KV to TurboQuant35, KVTC, Fp8 or Passthrough, and stores RecurrentState (Mamba/GDN) and Sink verbatim through forced passthrough. Blocks live in L1 host DRAM with an optional 0600 L2 disk tier of .skv files. Separate vLLM V1 sparse path, with no cross-request prefix reuse: the vLLM CUSTOM backend keeps a bounded active GPU KV set of 64 sink tokens, 512 recent tokens and the top 48 retrieved blocks of 16 tokens. It exchanges blocks with a Super-Box / DC-Box index and 8-bank async prefetch, backed by cold FP8 .sseg files on local disk.</desc>
+<defs>
+<style>
+.skv-h{font-family:Outfit,system-ui,sans-serif}
+.skv-m{font-family:'IBM Plex Mono',ui-monospace,monospace}
+</style>
+<marker id="skv-a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0.5 8 4 0 7.5Z" fill="#ffb224"/></marker>
+<marker id="skv-n" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0.5 8 4 0 7.5Z" fill="#b3b9c2"/></marker>
+<marker id="skv-c" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0.5 8 4 0 7.5Z" fill="#3fd0e4"/></marker>
+</defs>
+<rect width="1120" height="640" fill="#131821"/>
+
+<!-- Header -->
+<text class="skv-h" x="32" y="40" font-size="20" font-weight="600" fill="#f2f4f7">Shardio KV</text>
+<text class="skv-m" x="146" y="40" font-size="13" fill="#8a93a6">v0.5.0</text>
+<path d="M32 56H1088" stroke="#232830"/>
+
+<!-- Path 1: standard external prefix caching -->
+<g id="skv-prefix-path">
+<text class="skv-h" x="32" y="87" font-size="17" font-weight="600" fill="#f2f4f7">Standard external prefix caching</text>
+<text class="skv-h" x="1088" y="87" font-size="14" font-weight="500" fill="#ffb224" text-anchor="end">Cross-request prefix reuse</text>
+
+<!-- Engines -->
+<rect x="32.5" y="108.5" width="199" height="276" rx="6" fill="#181c22" stroke="#343b46"/>
+<text class="skv-h" x="52" y="134" font-size="13" fill="#8a93a6">Engines / clients</text>
+<path d="M52 150.5H212M52 228.5H212M52 306.5H212" stroke="#232830"/>
+<g class="skv-h" font-size="16" font-weight="600" fill="#f2f4f7"><text x="52" y="184">vLLM V1</text><text x="52" y="262">SGLang</text><text x="52" y="340">llama.cpp</text></g>
+<g class="skv-m" font-size="12.5" fill="#b3b9c2"><text x="52" y="206">KVConnector</text><text x="52" y="284">HiCache L3</text><text x="52" y="362">proxy / C-ABI</text></g>
+
+<!-- Process boundary and IPC -->
+<text class="skv-h" x="352" y="122" font-size="13" fill="#8a93a6" text-anchor="middle">Process boundary / IPC</text>
+<path d="M352 134V160M352 244V264M352 348V384" stroke="#8a93a6" stroke-opacity=".6" stroke-dasharray="3 4"/>
+<path d="M234 194H470" stroke="#b3b9c2" stroke-width="1.25" marker-start="url(#skv-n)" marker-end="url(#skv-n)"/>
+<path d="M234 298H470" stroke="#ffb224" stroke-width="2" marker-start="url(#skv-a)" marker-end="url(#skv-a)"/>
+<g class="skv-h" font-size="14" font-weight="600" fill="#f2f4f7" text-anchor="middle"><text x="352" y="182">Control</text><text x="352" y="286">Payload</text></g>
+<g class="skv-m" font-size="12" fill="#b3b9c2" text-anchor="middle"><text x="352" y="216">AF_UNIX · JSON v1</text><text x="352" y="234">peer UID + 0600 token</text><text x="352" y="320">memfd (SCM_RIGHTS)</text><text x="352" y="338">opt-in CUDA IPC (host copy)</text></g>
+
+<!-- Daemon -->
+<rect x="472.75" y="108.75" width="410.5" height="275.5" rx="6" fill="#181c22" stroke="#ffb224" stroke-width="1.5"/>
+<text x="492" y="136" fill="#f2f4f7"><tspan class="skv-m" font-size="16" font-weight="600">shardiokv</tspan><tspan class="skv-h" font-size="15" dx="4" fill="#b3b9c2"> daemon (Rust)</tspan></text>
+<text class="skv-m" x="492" y="159" font-size="12.5" fill="#b3b9c2">Scoped lookup · per-salt quotas · LRU</text>
+<path d="M492 174.5H864" stroke="#343b46"/>
+<text class="skv-h" x="492" y="196" font-size="13" fill="#8a93a6">Channel-enforced codec router</text>
+<rect x="492.5" y="208.5" width="371" height="73" rx="4" fill="#0b0e14" stroke="#343b46"/>
+<text class="skv-h" x="508" y="236" font-size="15" font-weight="600" fill="#f2f4f7">Attention KV</text>
+<path d="M513 246V260H526" fill="none" stroke="#b3b9c2" stroke-width="1.25" marker-end="url(#skv-n)"/>
+<text class="skv-m" x="536" y="264" font-size="12.5" fill="#b3b9c2">TurboQuant35 · KVTC · Fp8 · Passthrough</text>
+<rect x="492.5" y="293.5" width="371" height="73" rx="4" fill="#0b0e14"/>
+<rect x="492.5" y="293.5" width="371" height="73" rx="4" fill="#3fd08f" fill-opacity=".08" stroke="#3fd08f" stroke-opacity=".45"/>
+<text class="skv-h" x="508" y="321" font-size="15" font-weight="600" fill="#f2f4f7">RecurrentState (Mamba/GDN) &amp; Sink</text>
+<path d="M513 331V345H526" fill="none" stroke="#b3b9c2" stroke-width="1.25" marker-end="url(#skv-n)"/>
+<text class="skv-m" x="536" y="349" font-size="12.5" fill="#3fd08f">Verbatim (forced passthrough)</text>
+
+<!-- Storage tiers -->
+<path d="M886 167H922" stroke="#ffb224" stroke-width="2" marker-start="url(#skv-a)" marker-end="url(#skv-a)"/>
+<rect x="924.5" y="108.5" width="163" height="117" rx="6" fill="#181c22" stroke="#343b46"/>
+<text class="skv-m" x="944" y="136" font-size="13" fill="#8a93a6">L1</text>
+<text class="skv-h" x="944" y="172" font-size="16" font-weight="600" fill="#f2f4f7">Host DRAM</text>
+<text class="skv-m" x="944" y="195" font-size="12.5" fill="#b3b9c2">encoded blocks</text>
+<path d="M1006 228V264" stroke="#b3b9c2" stroke-width="1.25" marker-start="url(#skv-n)" marker-end="url(#skv-n)"/>
+<rect x="924.5" y="266.5" width="163" height="118" rx="6" fill="none" stroke="#8a93a6" stroke-opacity=".7" stroke-dasharray="4 4"/>
+<text x="944" y="294" fill="#8a93a6"><tspan class="skv-m" font-size="13">L2</tspan><tspan class="skv-h" font-size="13" dx="4"> optional</tspan></text>
+<text class="skv-h" x="944" y="330" font-size="16" font-weight="600" fill="#f2f4f7">Disk</text>
+<text class="skv-m" x="944" y="353" font-size="12.5" fill="#b3b9c2">.skv · mode 0600</text>
+</g>
+
+<!-- Path 2: vLLM V1 sparse -->
+<g id="skv-sparse-path">
+<rect x="32.5" y="412.5" width="1055" height="203" rx="6" fill="#0b0e14" stroke="#3fd0e4" stroke-opacity=".4" stroke-dasharray="5 5"/>
+<text x="52" y="443" font-weight="600" fill="#f2f4f7"><tspan class="skv-h" font-size="17">Separate vLLM V1 </tspan><tspan class="skv-m" font-size="16" dx="2" fill="#3fd0e4">--sparse</tspan><tspan class="skv-h" font-size="17" dx="2"> path</tspan></text>
+<text class="skv-h" x="1068" y="443" font-size="14" font-weight="500" fill="#3fd0e4" text-anchor="end">No cross-request prefix reuse</text>
+
+<!-- Bounded GPU working set: 1 cell = 16 tokens (4 + 32 + 48 cells) -->
+<rect x="52.5" y="460.5" width="467" height="135" rx="4" fill="#131821" stroke="#343b46"/>
+<text class="skv-h" x="72" y="487" font-size="15" font-weight="600" fill="#f2f4f7">vLLM CUSTOM backend</text>
+<text class="skv-h" x="500" y="487" font-size="13" fill="#b3b9c2" text-anchor="end">bounded active GPU KV</text>
+<g class="skv-m" font-size="12.5" fill="#f2f4f7"><text x="72" y="518">sink 64</text><text x="184" y="518" text-anchor="middle">recent 512</text><text x="380" y="518" text-anchor="middle">top-k 48</text></g>
+<g shape-rendering="crispEdges"><rect x="72" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="1"/><rect x="77" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="1"/><rect x="82" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="1"/><rect x="87" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="1"/><rect x="97" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="102" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="107" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="112" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="117" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="122" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="127" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="132" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="137" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="142" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="147" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="152" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="157" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="162" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="167" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="172" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="177" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="182" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="187" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="192" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="197" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="202" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="207" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="212" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="217" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="222" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="227" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="232" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="237" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="242" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="247" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="252" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.62"/><rect x="262" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="267" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="272" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="277" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="282" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="287" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="292" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="297" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="302" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="307" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="312" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="317" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="322" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="327" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="332" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="337" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="342" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="347" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="352" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="357" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="362" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="367" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="372" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="377" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="382" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="387" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="392" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="397" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="402" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="407" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="412" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="417" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="422" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="427" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="432" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="437" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="442" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="447" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="452" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="457" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="462" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="467" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="472" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="477" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="482" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="487" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="492" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/><rect x="497" y="528" width="4" height="26" fill="#3fd0e4" fill-opacity="0.3"/></g>
+<g class="skv-m" font-size="12" fill="#8a93a6"><text x="72" y="578">1 cell = 16 tokens</text><text x="501" y="578" text-anchor="end">top-k in 16-token blocks</text></g>
+
+<g stroke="#3fd0e4" stroke-width="1.5"><path d="M522 516H594" marker-end="url(#skv-c)"/><path d="M594 550H522" marker-end="url(#skv-c)"/><path d="M838 516H894" marker-end="url(#skv-c)"/><path d="M894 550H838" marker-end="url(#skv-c)"/></g>
+<g class="skv-m" font-size="12" fill="#b3b9c2" text-anchor="middle"><text x="558" y="507">evict</text><text x="558" y="568">retrieve</text><text x="866" y="507">write</text><text x="866" y="568">read</text></g>
+
+<rect x="596.5" y="460.5" width="239" height="135" rx="4" fill="#131821" stroke="#343b46"/>
+<text class="skv-h" x="616" y="487" font-size="15" font-weight="600" fill="#f2f4f7">Super-Box / DC-Box index</text>
+<path d="M616 502.5H816" stroke="#232830"/>
+<text class="skv-m" x="616" y="528" font-size="12.5" fill="#b3b9c2">8-bank async prefetch</text>
+<g fill="#3fd0e4" fill-opacity=".12" stroke="#3fd0e4" stroke-opacity=".55"><rect x="616.5" y="544.5" width="20" height="24" rx="2"/><rect x="641.5" y="544.5" width="20" height="24" rx="2"/><rect x="666.5" y="544.5" width="20" height="24" rx="2"/><rect x="691.5" y="544.5" width="20" height="24" rx="2"/><rect x="716.5" y="544.5" width="20" height="24" rx="2"/><rect x="741.5" y="544.5" width="20" height="24" rx="2"/><rect x="766.5" y="544.5" width="20" height="24" rx="2"/><rect x="791.5" y="544.5" width="20" height="24" rx="2"/></g>
+
+<rect x="896.5" y="460.5" width="171" height="135" rx="4" fill="#131821" stroke="#343b46"/>
+<text class="skv-h" x="916" y="487" font-size="15" font-weight="600" fill="#f2f4f7">Cold FP8 files</text>
+<path d="M916 502.5H1048" stroke="#232830"/>
+<text class="skv-m" x="916" y="528" font-size="12.5" fill="#b3b9c2">.sseg</text>
+<text class="skv-m" x="916" y="550" font-size="12.5" fill="#b3b9c2">local disk</text>
+</g>
+</svg>

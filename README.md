@@ -24,33 +24,7 @@ shardiokv run -- vllm serve Qwen/Qwen3-0.6B --host 127.0.0.1
 
 ## Architecture
 
-```text
-             Standard external prefix caching
-
- vLLM V1 connector     SGLang HiCache L3     llama.cpp proxy / C ABI
-         |                     |                      |
-         +---------------------+----------------------+
-                               |
- Control   AF_UNIX / length-prefixed JSON v1 / peer UID + launch token
- Payload   shared memfd + SCM_RIGHTS (or opt-in CUDA IPC w/ host copy)
-                               |
-                    shardiokv daemon (Rust)
-                               |
-              scoped lookup / per-salt quotas / LRU
-                               |
-             Attention KV ---> selected Rust codec
-             Recurrent + protected state ---> verbatim
-                               |
-                L1 DRAM <---> optional 0600 L2 files
-
-
-             Separate vLLM V1 sparse attention path (--sparse)
-
- CUSTOM backend ---> sink + recent + retrieved GPU blocks (no prefix reuse)
-        |                                  ^
-        v                                  |
- cold FP8 blocks ---> .sseg files ---> indexed async prefetch
-```
+![Shardio KV v0.5.0 architecture](docs/assets/shardiokv-architecture.svg)
 
 - **Control plane:** Authenticated Unix domain socket (`AF_UNIX`) with peer UID verification, `0600` launch token, and connection-scoped pools.
 - **Data plane:** Linux `memfd` mappings transferred via `SCM_RIGHTS`, plus opt-in `CUDA IPC` (`dlopen`, explicit D2H/H2D transfers). L1 holds compressed blocks in host RAM; optional L2 spills to `0600` files (`POSIX_FADV_DONTNEED`) when `--l2-dir` points to local disk/NVMe.
