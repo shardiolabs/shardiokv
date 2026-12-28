@@ -604,7 +604,8 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
                 ]
             )
             reader.start_load_kv(forward_context=None)
-            self.assertEqual(reader.get_block_ids_with_load_errors(), {11, 12})
+            # Only externally loaded chunk [0, 1) (block 11) is reported; tail block 12 is untouched.
+            self.assertEqual(reader.get_block_ids_with_load_errors(), {11})
             self.assertEqual(reader.get_block_ids_with_load_errors(), set())
 
             # 3b. Multi-group (hybrid) model: MUST report request-level failure via
@@ -637,6 +638,220 @@ class MultiNodeTpAndDurableL2Tests(unittest.TestCase):
         finally:
             writer.close()
             reader.close()
+
+    def test_vllm_partial_local_prefix_hit_sync_and_async_scheduler_flow(self) -> None:
+        from types import SimpleNamespace
+
+        token = secrets.token_hex(32)
+        _, sock, _ = self._spawn_daemon("partial_local", token_hex=token)
+
+        # chunk_tokens=64 (chunk_blocks=4 x block_size=16) matching default vLLM serving.
+        conn = ShardioKVConnector(
+            socket_path=sock,
+            launch_token_hex=token,
+            model_id="Qwen/Qwen3-8B",
+            n_layers=2,
+            n_kv_heads=4,
+            head_dim=128,
+            chunk_tokens=64,
+            slot_bytes=16384,
+            preferred_codec="TurboQuant35",
+        )
+        try:
+            conn.register_kv_caches()
+            conn._chunk_blocks = 4
+            tokens = list(range(1000, 1260))  # 260 tokens -> 4 full chunks (256 usable)
+            salt = b"partial-local-salt"
+            blob = bytes([(i * 13 + 7) & 0xFF for i in range(16384)])
+
+            # Populate 3 chunks (0..64, 64..128, 128..192 = 192 tokens) in shardiokv.
+            for end_tok in (64, 128, 192):
+                conn.save_kv_layer(
+                    layer_group_id=0,
+                    tensor_bytes=blob,
+                    token_ids=tokens[:end_tok],
+                    cache_salt=salt,
+                    slot_id=0,
+                    channel="AttentionKv",
+                )
+            conn.wait_for_save()
+
+            req_mid = SimpleNamespace(
+                request_id="req-mid-16",
+                prompt_token_ids=tokens,
+                cache_salt=salt,
+            )
+            req_aligned = SimpleNamespace(
+                request_id="req-aligned-64",
+                prompt_token_ids=tokens,
+                cache_salt=salt,
+            )
+
+            # --- A. Sync single-group path ---
+            conn._is_multi_group = False
+            # Mid-chunk local hit (16 tokens) MUST return (0, False) so shared local blocks are untouched.
+            self.assertEqual(conn.get_num_new_matched_tokens(req_mid, 16), (0, False))
+
+            # Chunk-aligned local hit (64 tokens), external match 192 tokens -> (128, False).
+            self.assertEqual(conn.get_num_new_matched_tokens(req_aligned, 64), (128, False))
+            conn.update_state_after_alloc(req_aligned, blocks=[[1, 2, 3, 4] * 4], num_external_tokens=128)
+            sched_out = SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="req-aligned-64",
+                        prompt_token_ids=tokens,
+                        block_ids=[list(range(1, 17))],
+                        cache_salt=salt,
+                        num_computed_tokens=192,
+                    )
+                ]
+            )
+            meta_sync = conn.build_connector_meta(sched_out)
+            self.assertEqual(len(meta_sync.requests), 1)
+            tr_sync = meta_sync.requests[0]
+            self.assertFalse(tr_sync.is_async_load)
+            self.assertEqual(tr_sync.load_start_chunk, 1)  # Skip local chunk 0!
+            self.assertEqual(tr_sync.load_chunks, 3)  # Load chunks 1 and 2 (up to 192)!
+            self.assertEqual(tr_sync.store_start_chunk, 3)  # Save delta chunk 3!
+            self.assertEqual(tr_sync.total_chunks, 4)
+
+            # --- B. Async multi-group (hybrid) path ---
+            conn._is_multi_group = True
+            # Mid-chunk local hit (16 tokens) MUST return (0, False) — NEVER (48, True) which would hang!
+            self.assertEqual(conn.get_num_new_matched_tokens(req_mid, 16), (0, False))
+
+            # Chunk-aligned local hit (64 tokens), external match 192 tokens -> (128, True).
+            self.assertEqual(conn.get_num_new_matched_tokens(req_aligned, 64), (128, True))
+            fake_blocks = SimpleNamespace(
+                get_block_ids=lambda: (list(range(1, 17)), list(range(101, 117)))
+            )
+            conn.update_state_after_alloc(req_aligned, blocks=fake_blocks, num_external_tokens=128)
+            # Step 1: while request is in WAITING_FOR_REMOTE_KVS, scheduled_new_reqs is empty,
+            # and build_connector_meta emits the async load for chunks [1, 3)!
+            meta_async = conn.build_connector_meta(SimpleNamespace(scheduled_new_reqs=[]))
+            self.assertEqual(len(meta_async.requests), 1)
+            tr_async = meta_async.requests[0]
+            self.assertTrue(tr_async.is_async_load)
+            self.assertEqual(tr_async.load_start_chunk, 1)
+            self.assertEqual(tr_async.load_chunks, 3)
+            self.assertEqual(tr_async.store_start_chunk, 3)
+
+            # Step 2 (success case): after finished_recving, request enters scheduled_new_reqs with
+            # num_computed_tokens=192 -> saves only delta chunk 3 (store_start_chunk=3).
+            meta_post_ok = conn.build_connector_meta(sched_out)
+            self.assertEqual(len(meta_post_ok.requests), 1)
+            self.assertEqual(meta_post_ok.requests[0].load_chunks, 0)
+            self.assertEqual(meta_post_ok.requests[0].store_start_chunk, 3)
+            self.assertEqual(meta_post_ok.requests[0].total_chunks, 4)
+
+            # Step 2 (failed-load retry case): after failed_recving + recompute, vLLM reschedules with
+            # num_computed_tokens=0 -> build_connector_meta resets store_start_chunk=0!
+            self.assertEqual(conn.get_num_new_matched_tokens(req_aligned, 64), (128, True))
+            conn.update_state_after_alloc(req_aligned, blocks=fake_blocks, num_external_tokens=128)
+            _ = conn.build_connector_meta(SimpleNamespace(scheduled_new_reqs=[]))
+            sched_retry = SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="req-aligned-64",
+                        prompt_token_ids=tokens,
+                        block_ids=[list(range(1, 17)), list(range(101, 117))],
+                        cache_salt=salt,
+                        num_computed_tokens=0,
+                    )
+                ]
+            )
+            meta_retry = conn.build_connector_meta(sched_retry)
+            self.assertEqual(len(meta_retry.requests), 1)
+            self.assertEqual(meta_retry.requests[0].load_chunks, 0)
+            self.assertEqual(meta_retry.requests[0].store_start_chunk, 0)
+            self.assertEqual(meta_retry.requests[0].total_chunks, 4)
+
+            # --- C. Worker start_load_kv data placement & failure block-scoping ---
+            # Verify chunks [1, 3) receive distinct chunk-1 / chunk-2 payloads while local
+            # chunk 0 blocks (1..4) remain completely untouched!
+            conn._is_multi_group = False
+            from shardiokv_vllm.connector import AttnGroupSpec, _pool_write_prefix
+            try:
+                import torch
+            except ImportError:
+                torch = None
+            if torch is not None:
+                from shardiokv_vllm.client import MemfdPool
+
+                # 1 layer, 17 blocks, block_size=16, 4 kv_heads, head_dim=8, uint8 -> 2*16*4*8 = 1024 B/block.
+                kv_cache = torch.full((2, 17, 16, 4, 8), 99, dtype=torch.uint8)
+                pool_id = 77
+                slot_bytes = 2 * 16 * 4 * 8
+                pool = MemfdPool(num_slots=16, slot_bytes=slot_bytes)
+                conn.client.register_memfd_pool(pool_id, pool)
+                grp = AttnGroupSpec(
+                    group_id=0,
+                    block_size=16,
+                    layer_names=["model.layers.0.self_attn.attn"],
+                    n_kv_heads=4,
+                    head_dim=8,
+                    slot_bytes=slot_bytes,
+                    pool_id=pool_id,
+                    pool=pool,
+                    chunk_blocks=4,
+                    use_compressed=False,
+                )
+                conn._attn_groups = [grp]
+                conn._registered_kv_caches = {"model.layers.0.self_attn.attn": kv_cache}
+                conn._primary_attn_group = grp
+                conn._probe_group = grp
+
+                # Save distinct bytes per chunk (0 -> 0x10, 1 -> 0x20, 2 -> 0x30).
+                lid = conn._attn_layer_id("model.layers.0.self_attn.attn", grp)
+                keys = conn._chunk_keys_for_request(
+                    tokens, cache_salt=salt, layer_group_id=lid, max_chunks=3, grp=grp
+                )
+                for ci, val in ((0, 0x10), (1, 0x20), (2, 0x30)):
+                    payload = bytes([val]) * (4 * slot_bytes)
+                    _pool_write_prefix(pool, payload)
+                    op = conn.client.start_save(
+                        transfers=[
+                            {
+                                "key": keys[ci],
+                                "channel": conn._chunk_channel_for_group(ci, grp),
+                                "pool_id": pool_id,
+                                "slot_ids": [0, 1, 2, 3],
+                                "layer_group_id": lid,
+                                "rope_offset": ci * 64,
+                                "cache_salt": list(salt),
+                                "model_digest": list(conn.model_digest),
+                            }
+                        ],
+                    )
+                    conn.client.wait_save(op)
+
+                # Load tr_sync (load_start_chunk=1, load_chunks=3, blocks 1..16):
+                # chunk 0 blocks (1..4) MUST stay 99, chunk 1 blocks (5..8) MUST become 0x20,
+                # chunk 2 blocks (9..12) MUST become 0x30, chunk 3 blocks (13..16) MUST stay 99!
+                conn._standalone = False
+                conn.bind_connector_metadata(meta_sync)
+                conn.start_load_kv(forward_context=None)
+                self.assertTrue(torch.all(kv_cache[:, 1:5] == 99).item())
+                self.assertTrue(torch.all(kv_cache[:, 5:9] == 0x20).item())
+                self.assertTrue(torch.all(kv_cache[:, 9:13] == 0x30).item())
+                self.assertTrue(torch.all(kv_cache[:, 13:17] == 99).item())
+
+                # On load failure for [1, 3), get_block_ids_with_load_errors() MUST report ONLY
+                # external blocks {5..12}, never shared local blocks {1..4} or delta {13..16}!
+                orig_start_load = conn.client.start_load
+                def _boom(*args, **kwargs):
+                    raise RuntimeError("injected load error")
+                conn.client.start_load = _boom
+                try:
+                    conn.bind_connector_metadata(meta_sync)
+                    conn.start_load_kv(None)
+                finally:
+                    conn.client.start_load = orig_start_load
+                self.assertEqual(conn.get_block_ids_with_load_errors(), set(range(5, 13)))
+                conn.client.unregister_pool(pool_id)
+                pool.close()
+        finally:
+            conn.close()
 
     def test_vllm_tp2_multinode_peer_pool_locate_and_propagated_purge(self) -> None:
         token = secrets.token_hex(32)

@@ -313,7 +313,7 @@ impl KvArena {
                     let Some(victim) = self.find_oldest_for_salt(rec.salt_hash) else {
                         break;
                     };
-                    let _ = self.remove_entry_inner(&victim, false);
+                    self.remove_entry_inner(&victim, false)?;
                     kept_keys.remove(&victim);
                     dirty = true;
                 }
@@ -325,20 +325,20 @@ impl KvArena {
                     continue;
                 }
                 while self.l2_used_bytes + rec.compressed_bytes > l2_cap {
-                    let Some(victim) = self.l2_lru.pop_front() else {
+                    let Some(victim) = self.l2_lru.front().copied() else {
                         break;
                     };
-                    let _ = self.remove_entry_inner(&victim, false);
+                    self.remove_entry_inner(&victim, false)?;
                     kept_keys.remove(&victim);
                     dirty = true;
                 }
             }
 
             while self.l2_lru.len() >= self.max_l2_entries {
-                let Some(victim) = self.l2_lru.pop_front() else {
+                let Some(victim) = self.l2_lru.front().copied() else {
                     break;
                 };
-                let _ = self.remove_entry_inner(&victim, false);
+                self.remove_entry_inner(&victim, false)?;
                 kept_keys.remove(&victim);
                 dirty = true;
             }
@@ -613,7 +613,8 @@ impl KvArena {
                     quota_bytes: quota,
                 });
             }
-            // Synchronously evict oldest entries belonging to this salt until under hard quota
+            // Synchronously evict oldest entries belonging to this salt until under hard quota.
+            // Propagate unlink errors immediately so persistent EACCES/EROFS/EIO cannot spin.
             while self.salt_used_bytes.get(&salt_hash).copied().unwrap_or(0) + comp_bytes > quota {
                 let Some(victim) = self.find_oldest_for_salt(salt_hash) else {
                     self.quota_rejections_total += 1;
@@ -622,14 +623,14 @@ impl KvArena {
                         quota_bytes: quota,
                     });
                 };
-                let _ = self.remove_entry_inner(&victim, true);
+                self.remove_entry_inner(&victim, true)?;
                 self.evictions_total += 1;
             }
         }
 
-        // Overwriting an existing key replaces it cleanly
+        // Overwriting an existing key must unlink its prior L2 file before replacing tracking.
         if self.entries.contains_key(&key) {
-            let _ = self.remove_entry_inner(&key, true);
+            self.remove_entry_inner(&key, true)?;
         }
 
         // Make room in global L1 capacity (spill to L2 NVMe if configured, else evict),
@@ -934,14 +935,15 @@ impl KvArena {
     }
 
     fn find_oldest_for_salt(&self, salt_hash: [u8; 32]) -> Option<ChunkKey> {
-        for k in &self.l1_lru {
+        // Evict cold L2 entries for this salt before hot L1 entries (L2 was spilled earlier).
+        for k in &self.l2_lru {
             if let Some(e) = self.entries.get(k)
                 && e.salt_hash == salt_hash
             {
                 return Some(*k);
             }
         }
-        for k in &self.l2_lru {
+        for k in &self.l1_lru {
             if let Some(e) = self.entries.get(k)
                 && e.salt_hash == salt_hash
             {
@@ -991,6 +993,7 @@ impl KvArena {
         };
 
         // Enforce optional L2 byte cap before writing the new file.
+        // Peek front before removal so a failed unlink keeps the victim tracked in `l2_lru`.
         if let Some(l2_cap) = self.cfg.l2_max_bytes {
             if comp_bytes > l2_cap {
                 return Err(ArenaError::Io(io::Error::new(
@@ -999,20 +1002,20 @@ impl KvArena {
                 )));
             }
             while self.l2_used_bytes + comp_bytes > l2_cap {
-                let Some(l2_victim) = self.l2_lru.pop_front() else {
+                let Some(l2_victim) = self.l2_lru.front().copied() else {
                     break;
                 };
-                let _ = self.remove_entry_inner(&l2_victim, append_wal);
+                self.remove_entry_inner(&l2_victim, append_wal)?;
                 self.evictions_total += 1;
             }
         }
 
         // Enforce durable L2 entry cap via LRU eviction so the snapshot never overflows.
         while self.l2_lru.len() >= self.max_l2_entries {
-            let Some(l2_victim) = self.l2_lru.pop_front() else {
+            let Some(l2_victim) = self.l2_lru.front().copied() else {
                 break;
             };
-            let _ = self.remove_entry_inner(&l2_victim, append_wal);
+            self.remove_entry_inner(&l2_victim, append_wal)?;
             self.evictions_total += 1;
         }
 
@@ -1732,5 +1735,88 @@ mod tests {
         assert!(!dir.join(WAL_FILENAME).exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_unlink_error_terminates_cleanly_and_preserves_tracking() {
+        // Running as root ignores chmod 0500; skip only if running as uid 0.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = temp_l2_dir("unlink_err");
+        let k1 = ChunkKey([0x10; 32]);
+        let k2 = ChunkKey([0x20; 32]);
+        let k3 = ChunkKey([0x30; 32]);
+        let md = [5u8; 32];
+
+        let mut arena = KvArena::new(ArenaConfig {
+            l1_capacity_bytes: 1024,
+            per_salt_quota_bytes: Some(2048),
+            l2_dir: Some(dir.clone()),
+            l2_max_bytes: None,
+            l2_durable: false,
+            retention: RetentionMode::Standard,
+        })
+        .unwrap();
+        // k1 spills to L2 when k2 enters L1 (salt_used = 2048 == quota).
+        arena.insert(k1, b"s1", md, make_chunk(0x11, 1024)).unwrap();
+        arena.insert(k2, b"s1", md, make_chunk(0x22, 1024)).unwrap();
+
+        // Make l2_dir read-only so unlinking k1.skv fails persistently with EACCES.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        // Quota eviction of k1 MUST return Err immediately (no infinite loop!) and keep k1 tracked.
+        let err_quota = arena.insert(k3, b"s1", md, make_chunk(0x33, 1024));
+        assert!(matches!(err_quota, Err(ArenaError::Io(_))));
+        assert!(arena.contains(&k1));
+
+        // Overwrite of k1 MUST also return Err immediately and keep k1 tracked without double-counting.
+        let err_overwrite = arena.insert(k1, b"s1", md, make_chunk(0x44, 1024));
+        assert!(matches!(err_overwrite, Err(ArenaError::Io(_))));
+        assert!(arena.contains(&k1));
+        assert_eq!(arena.metrics().l2_used_bytes, 1024);
+
+        // Restore write permission -> retry purge succeeds and removes k1 from disk & memory!
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let (removed, _) = arena.purge(&PurgeScope::Salt(b"s1".to_vec())).unwrap();
+        assert_eq!(removed, 2);
+        assert!(!arena.contains(&k1));
+        assert!(!dir.join(format!("{}.skv", k1.to_hex())).exists());
+
+        // Also verify durable recovery terminates cleanly (no infinite loop) when per-salt quota
+        // eviction hits a persistent unlink error on a read-only L2 directory.
+        let dir2 = temp_l2_dir("unlink_err_recover");
+        {
+            let mut dur = KvArena::new(ArenaConfig {
+                l1_capacity_bytes: 1024,
+                per_salt_quota_bytes: Some(4096),
+                l2_dir: Some(dir2.clone()),
+                l2_max_bytes: None,
+                l2_durable: true,
+                retention: RetentionMode::Standard,
+            })
+            .unwrap();
+            dur.insert(k1, b"s1", md, make_chunk(0x11, 1024)).unwrap();
+            dur.insert(k2, b"s1", md, make_chunk(0x22, 1024)).unwrap();
+            dur.flush_l1_to_l2().unwrap();
+        }
+        let mut rec_arena = KvArena::new(ArenaConfig {
+            l1_capacity_bytes: 1024,
+            per_salt_quota_bytes: Some(1024),
+            l2_dir: None,
+            l2_max_bytes: None,
+            l2_durable: false,
+            retention: RetentionMode::Standard,
+        })
+        .unwrap();
+        rec_arena.cfg.l2_dir = Some(dir2.clone());
+        rec_arena.cfg.l2_durable = true;
+        fs::set_permissions(&dir2, fs::Permissions::from_mode(0o500)).unwrap();
+        let err_recover = rec_arena.recover_durable_l2(&dir2);
+        assert!(matches!(err_recover, Err(ArenaError::Io(_))));
+        fs::set_permissions(&dir2, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

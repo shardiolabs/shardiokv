@@ -155,6 +155,7 @@ class VllmReqTransfer:
     load_chunks: int
     store_start_chunk: int
     total_chunks: int
+    load_start_chunk: int = 0
     is_async_load: bool = False
 
 
@@ -565,7 +566,8 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._active_load_ops: Dict[str, int] = {}
         self._active_save_ops: List[int] = []
         self._saved_attn_layers_this_step: set[str] = set()
-        self._requests_need_load: Dict[str, Tuple[int, bytes]] = {}
+        self._requests_need_load: Dict[str, Tuple[int, int, bytes]] = {}
+        self._req_load_ranges: Dict[str, Tuple[int, int, bytes]] = {}
         self._async_pending_loads: Dict[str, VllmReqTransfer] = {}
         self._async_loaded_chunks: Dict[str, Tuple[int, bytes]] = {}
         self._requests_skip_store: set[str] = set()
@@ -1036,8 +1038,17 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 self._req_salts[req_id] = salt
             max_usable_tokens = max(0, len(token_ids) - 1)
 
+        local_tokens = int(num_computed_tokens)
+        if local_tokens < 0:
+            local_tokens = 0
+        # If the local GPU prefix cache ended mid-chunk, skip external loading rather than
+        # overwriting shared local prefix blocks or misaligning chunk boundaries.
+        if local_tokens % self.chunk_tokens != 0:
+            return 0, False
+        local_chunks = local_tokens // self.chunk_tokens
+
         max_chunks = max_usable_tokens // self.chunk_tokens
-        if max_chunks <= 0:
+        if max_chunks <= local_chunks:
             return 0, False
 
         # 1. Probe ALL full-attention (non-SWA) groups across all owned layers & all TP/PP ranks.
@@ -1154,18 +1165,26 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 matched_chunks = best_c
 
         matched_tokens = matched_chunks * self.chunk_tokens
-        new_matched = max(0, matched_tokens - int(num_computed_tokens))
+        new_matched = max(0, matched_tokens - local_tokens)
+        ext_chunks = new_matched // self.chunk_tokens
         if not isinstance(request, (list, tuple)):
             req_id = getattr(request, "request_id", None)
-            if req_id is not None and new_matched == 0 and matched_chunks >= max_chunks and int(num_computed_tokens) > 0:
-                # Already present in both local GPU prefix cache and shardiokv-daemon; skip redundant re-save.
-                self._requests_skip_store.add(req_id)
-        is_async_load = bool(new_matched > 0 and self._is_multi_group)
+            if req_id is not None:
+                if ext_chunks > 0:
+                    self._req_load_ranges[req_id] = (local_chunks, matched_chunks, salt)
+                else:
+                    self._req_load_ranges.pop(req_id, None)
+                    if matched_chunks >= max_chunks and local_tokens > 0:
+                        # Already present in both local GPU prefix cache and shardiokv-daemon; skip redundant re-save.
+                        self._requests_skip_store.add(req_id)
+
+        is_async_load = bool(ext_chunks > 0 and self._is_multi_group)
         if os.environ.get("SHARDIOKV_DEBUG"):
             print(
                 f"[SHARDIOKV_DBG match] len={len(token_ids)} chunk_tok={self.chunk_tokens} "
-                f"probe_lid={self._probe_layer_id} attn_matched={attn_matched}/{len(present)} "
-                f"matched_chunks={matched_chunks} new_matched={new_matched} async={is_async_load}",
+                f"probe_lid={self._probe_layer_id} local_chunks={local_chunks} "
+                f"attn_matched={attn_matched}/{len(present)} matched_chunks={matched_chunks} "
+                f"new_matched={new_matched} async={is_async_load}",
                 flush=True,
             )
         return new_matched, is_async_load
@@ -1184,28 +1203,41 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         blocks: Any,
         num_external_tokens: int,
     ) -> None:
-        if num_external_tokens > 0:
-            req_id = getattr(request, "request_id", str(request))
-            n_chunks = num_external_tokens // self.chunk_tokens
-            if n_chunks > 0:
-                salt = self._extract_salt(request)
-                if self._is_multi_group:
-                    raw_blocks = blocks.get_block_ids() if hasattr(blocks, "get_block_ids") else blocks
-                    group_block_ids = [list(g) for g in raw_blocks]
-                    token_ids = list(getattr(request, "prompt_token_ids", None) or [])
-                    self._async_pending_loads[req_id] = VllmReqTransfer(
-                        req_id=req_id,
-                        token_ids=token_ids,
-                        group_block_ids=group_block_ids,
-                        cache_salt=salt,
-                        load_chunks=n_chunks,
-                        store_start_chunk=n_chunks,
-                        total_chunks=n_chunks,
-                        is_async_load=True,
-                    )
-                    self._async_loaded_chunks[req_id] = (n_chunks, salt)
-                else:
-                    self._requests_need_load[req_id] = (n_chunks, salt)
+        req_id = getattr(request, "request_id", str(request))
+        recorded = self._req_load_ranges.pop(req_id, None)
+        if num_external_tokens <= 0:
+            return
+        ext_chunks = num_external_tokens // self.chunk_tokens
+        if ext_chunks <= 0:
+            return
+        if recorded is not None:
+            load_start_chunk, recorded_end, salt = recorded
+            load_end_chunk = min(recorded_end, load_start_chunk + ext_chunks)
+        else:
+            local_tok = int(getattr(request, "num_computed_tokens", 0) or 0)
+            load_start_chunk = local_tok // self.chunk_tokens if (local_tok % self.chunk_tokens == 0) else 0
+            load_end_chunk = load_start_chunk + ext_chunks
+            salt = self._extract_salt(request)
+        if load_end_chunk <= load_start_chunk:
+            return
+        if self._is_multi_group:
+            raw_blocks = blocks.get_block_ids() if hasattr(blocks, "get_block_ids") else blocks
+            group_block_ids = [list(g) for g in raw_blocks]
+            token_ids = list(getattr(request, "prompt_token_ids", None) or [])
+            self._async_pending_loads[req_id] = VllmReqTransfer(
+                req_id=req_id,
+                token_ids=token_ids,
+                group_block_ids=group_block_ids,
+                cache_salt=salt,
+                load_start_chunk=load_start_chunk,
+                load_chunks=load_end_chunk,
+                store_start_chunk=load_end_chunk,
+                total_chunks=load_end_chunk,
+                is_async_load=True,
+            )
+            self._async_loaded_chunks[req_id] = (load_end_chunk, salt)
+        else:
+            self._requests_need_load[req_id] = (load_start_chunk, load_end_chunk, salt)
 
     def build_connector_meta(
         self,
@@ -1231,13 +1263,13 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             )
             total_chunks = min(len(token_ids) // self.chunk_tokens, attn_cap)
             if req_id in self._async_loaded_chunks:
-                loaded_chunks, salt = self._async_loaded_chunks.pop(req_id)
+                loaded_end, salt = self._async_loaded_chunks.pop(req_id)
                 self._req_salts.pop(req_id, None)
                 self._requests_skip_store.discard(req_id)
                 # If async load failed and vLLM reset num_computed_tokens to 0 for recompute,
-                # save all chunks 0..total_chunks after forward instead of skipping loaded_chunks.
-                computed_tok = getattr(new_req, "num_computed_tokens", loaded_chunks * self.chunk_tokens)
-                store_start = 0 if int(computed_tok) == 0 else min(loaded_chunks, total_chunks)
+                # save all chunks 0..total_chunks after forward instead of skipping loaded_end.
+                computed_tok = getattr(new_req, "num_computed_tokens", loaded_end * self.chunk_tokens)
+                store_start = 0 if int(computed_tok) == 0 else min(loaded_end, total_chunks)
                 if total_chunks > store_start:
                     meta.requests.append(
                         VllmReqTransfer(
@@ -1245,6 +1277,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             token_ids=token_ids,
                             group_block_ids=group_block_ids,
                             cache_salt=salt,
+                            load_start_chunk=0,
                             load_chunks=0,
                             store_start_chunk=store_start,
                             total_chunks=total_chunks,
@@ -1252,19 +1285,20 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         )
                     )
             elif req_id in self._requests_need_load:
-                load_chunks, salt = self._requests_need_load.pop(req_id)
+                load_start, load_end, salt = self._requests_need_load.pop(req_id)
                 self._req_salts.pop(req_id, None)
                 self._requests_skip_store.discard(req_id)
-                load_chunks = min(load_chunks, attn_cap)
-                if load_chunks > 0 or total_chunks > load_chunks:
+                load_end = min(load_end, attn_cap)
+                if load_end > load_start or total_chunks > load_end:
                     meta.requests.append(
                         VllmReqTransfer(
                             req_id=req_id,
                             token_ids=token_ids,
                             group_block_ids=group_block_ids,
                             cache_salt=salt,
-                            load_chunks=load_chunks,
-                            store_start_chunk=load_chunks,
+                            load_start_chunk=min(load_start, load_end),
+                            load_chunks=load_end,
+                            store_start_chunk=load_end,
                             total_chunks=total_chunks,
                             is_async_load=False,
                         )
@@ -1281,6 +1315,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             token_ids=token_ids,
                             group_block_ids=group_block_ids,
                             cache_salt=salt,
+                            load_start_chunk=0,
                             load_chunks=0,
                             store_start_chunk=0,
                             total_chunks=total_chunks,
@@ -1500,11 +1535,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             active_groups = [fallback_grp]
 
         for req in metadata.requests:
-            if req.load_chunks <= 0:
+            if req.load_chunks <= req.load_start_chunk:
                 continue
 
             try:
-                # 1. Load ALL attention groups (full-attention, SWA, FP8/NVFP4, MLA) skipping null blocks.
+                # 1. Load ALL attention groups (full-attention, SWA, FP8/NVFP4, MLA) for
+                # chunks [load_start_chunk, load_chunks), never overwriting local prefix blocks.
                 for grp in active_groups:
                     if grp.pool is None or grp.group_id >= len(req.group_block_ids):
                         continue
@@ -1513,7 +1549,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     max_batch_chunks = max(1, grp.pool.num_slots // cb)
                     # Filter to chunks whose allocated GPU block IDs are all non-null (critical for SWA!).
                     valid_cis: List[int] = []
-                    for ci in range(req.load_chunks):
+                    for ci in range(req.load_start_chunk, req.load_chunks):
                         end_b = (ci + 1) * cb
                         if end_b > len(grp_blocks):
                             break
@@ -1645,7 +1681,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             channel="RecurrentState",
                             max_chunks=req.load_chunks,
                         )
-                        for start_ci in range(0, len(idx_keys), aux_cap):
+                        for start_ci in range(req.load_start_chunk, len(idx_keys), aux_cap):
                             end_ci = min(len(idx_keys), start_ci + aux_cap)
                             transfers = []
                             dst_b = []
@@ -1676,8 +1712,13 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     self._finished_recving.add(req.req_id)
                     self._failed_recving.add(req.req_id)
                 elif req.group_block_ids:
-                    # Single-group model: report non-zero failed block IDs for block-level recovery.
-                    for b in req.group_block_ids[0]:
+                    # Single-group model: report only non-zero destination block IDs for
+                    # externally loaded chunks [load_start_chunk, load_chunks), preserving
+                    # shared local prefix blocks [0, load_start_chunk).
+                    cb = active_groups[0].chunk_blocks if active_groups else self._chunk_blocks
+                    start_b = req.load_start_chunk * cb
+                    end_b = req.load_chunks * cb
+                    for b in req.group_block_ids[0][start_b:end_b]:
                         if b != 0:
                             self._load_error_block_ids.add(int(b))
                 self._warn_fail_open(f"start_load_kv({req.req_id})", exc)
