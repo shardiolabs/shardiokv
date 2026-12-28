@@ -6,7 +6,7 @@ Shardio KV is designed for local workstations, prosumer GPU servers, and orchest
 
 ## 1. Local Control-Plane Authentication
 
-- **No network listener:** `shardiokv-daemon` binds **only** a local Unix Domain Socket (`AF_UNIX`)—never TCP or UDP.
+- **No network listener by default:** Single-host `shardiokv` daemons bind **only** a local Unix Domain Socket (`AF_UNIX`) and open zero TCP/UDP ports. Multi-node peer serving is strictly opt-in via `--peer-listen <ip:port>` and enforces constant-time shared-token authentication (`--peer-token-file`, owner-only `0600`/`0400`, >= 32 non-whitespace ASCII chars), aggregate key/byte caps (`4096` keys / `256 MiB` per batch), connection caps, and absolute fail-open deadlines (`--peer-timeout-ms`). **Plaintext transport warning:** peer TCP sends bearer tokens and compressed KV payloads without built-in TLS, so peer ports must only be exposed on loopback, an isolated private network, WireGuard/Tailscale, or a TLS tunnel.
 - **Directory & socket permissions:** Run with `UMask=0077` inside an owner-only `0700` directory; the daemon creates its socket `0600` and verifies `SO_PEERCRED` UID matching.
 - **Per-launch secret token (`--token-file`):** Tokens are read from a `0600` file, **never** passed on `argv` (avoiding `/proc/<pid>/cmdline` leaks), and verified in constant time during `HELLO`.
 - **Bounded handshakes & connections:** Idle/unauthenticated clients time out promptly; connection counts, frame sizes, and in-flight op trackers are strictly bounded.
@@ -27,7 +27,8 @@ Every stored chunk is keyed by a canonical 32-byte BLAKE3 digest committing to:
 Because `cache_salt` is bound into both the key hash and the daemon's quota/eviction index:
 - Two tenants sending identical prompts **never** share KV cache entries.
 - Setting `--per-salt-mib` enforces a synchronous hard memory cap per salt.
-- Revoking a user or API key calls `PurgeScope::Salt(salt)` to synchronously delete every L1 and L2 entry belonging to that salt.
+- Revoking a user or API key calls `PurgeScope::Salt(salt)` (`shardiokv purge --salt <salt>`) to synchronously delete every local L1 and L2 entry belonging to that salt (surfacing any disk unlink or durable-manifest write errors instead of silently ignoring them) and advance the daemon's purge generation fence; add `--propagate` in a full-mesh multi-node peer pool to fan out the purge with cluster-wide promotion-suppression fences and report any unreachable `failed_peers` with a non-zero exit code.
+- Durable L2 (`--l2-durable`) enforces a real non-symlink `0700` directory, `O_NOFOLLOW` reads, `O_CREAT|O_EXCL|O_NOFOLLOW` `0600` temp writes with `sync_data` + parent-directory `fsync`, BLAKE3-checksummed binary snapshot (`manifest.v2.bin`) + append-only WAL (`manifest.v2.wal`) failing closed on corrupt snapshots instead of wiping `.skv` files, BLAKE3 verification on every L2 read, and unconditional rejection under `--retention zero`.
 - Unloading a model calls `PurgeScope::Model(model_digest)`.
 
 ---

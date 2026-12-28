@@ -523,6 +523,7 @@ pub unsafe extern "C" fn shardiokv_purge_salt(
         &h.stream,
         &WireRequest::Purge {
             scope: PurgeScope::Salt(salt_vec),
+            propagate: false,
         },
         None,
     ) {

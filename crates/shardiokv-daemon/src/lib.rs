@@ -5,6 +5,7 @@ pub mod codecs;
 pub mod cuda_blas;
 pub mod cuda_ipc;
 pub mod kvtc;
+pub mod peer;
 pub mod server;
 pub use shardiokv_ipc as shm;
 pub mod sparse;
@@ -17,6 +18,7 @@ pub use codecs::{
 pub use cuda_blas::CudaBlas;
 pub use cuda_ipc::CudaIpcPool;
 pub use kvtc::{KvtcCalibration, KvtcPerLayerRustCodec};
+pub use peer::{PeerMetricsSnapshot, PeerPool, PeerServer};
 pub use server::{DaemonConfig, ShardioKvServer};
 pub use shm::{MappedPool, ShmError};
 pub use sparse::SparseSessionStore;

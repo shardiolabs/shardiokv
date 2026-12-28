@@ -11,7 +11,7 @@ mod cli_run;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -68,6 +68,12 @@ fn serve_usage() -> &'static str {
        --per-salt-mib <N>            Synchronous per-salt quota cap in MiB\n\
        --l2-dir <path>               Optional L2 NVMe spillover directory (0700/0600)\n\
        --l2-max-mib <N>              Optional cap on L2 NVMe directory usage in MiB\n\
+       --l2-durable                  Persist L2 .skv files and atomic manifest across daemon restarts\n\
+       --peer-listen <ip:port>       Optional TCP address to serve compressed chunks to peer daemons\n\
+       --peer <host:port>            Peer daemon TCP address (repeatable)\n\
+       --peer-token-file <path>      Optional 0600 cluster token file for peer TCP auth (defaults to --token-file)\n\
+       --peer-timeout-ms <N>         Per-RPC peer TCP timeout in milliseconds (default: 2000)\n\
+       --no-peer-promote             Do not copy remote peer hits into local L1/L2\n\
        --codec <name>                passthrough | fp8 | turboquant35 | turboquant25 | kvtc (default: turboquant35)\n\
        --kvtc-calib <path>           Path to .skvcalib file (required for --codec kvtc)\n\
        --kvtc-device <mode>          auto | cpu | cuda (default: auto)\n\
@@ -95,6 +101,7 @@ fn purge_usage() -> &'static str {
        --all                         Purge all cached KV chunks\n\
        --salt <text>                 Purge all chunks belonging to UTF-8 cache_salt <text>\n\
        --model-digest <hex>          Purge all chunks matching 64-hex-char model digest\n\
+       --propagate                   Also propagate purge synchronously to all configured peer daemons\n\
        --socket <path>               Daemon Unix domain socket (default: $XDG_RUNTIME_DIR/shardiokv/shardiokv.sock)\n\
        --token-file <path>           0600 launch token file (default: ~/.local/state/shardiokv/launch.token)\n\
        --json                        Output raw JSON response\n\
@@ -139,6 +146,38 @@ pub(crate) fn ensure_owner_dir(dir: &Path) -> Result<(), String> {
             .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     }
     Ok(())
+}
+
+pub(crate) fn read_strict_token_file(
+    path: &Path,
+    require_peer_entropy: bool,
+) -> Result<String, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to stat token file {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "token file {} must be a regular file (not a symlink)",
+            path.display()
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err(format!(
+            "token file {} has unsafe permissions {:04o}; expected owner-only (0600 or 0400)",
+            path.display(),
+            mode
+        ));
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read token file {}: {e}", path.display()))?;
+    let tok = raw.trim().to_string();
+    if tok.is_empty() {
+        return Err(format!("token file {} is empty", path.display()));
+    }
+    if require_peer_entropy {
+        shardiokv_daemon::peer::validate_peer_token(&tok)?;
+    }
+    Ok(tok)
 }
 
 pub(crate) fn generate_default_token(path: &Path) -> Result<String, String> {
@@ -295,6 +334,7 @@ fn run_status(args: &[String]) {
             "socket": socket_path.display().to_string(),
             "active_codec": ack.get("active_codec").cloned().unwrap_or(Value::Null),
             "l2_enabled": ack.get("l2_enabled").cloned().unwrap_or(Value::Null),
+            "l2_durable": ack.get("l2_durable").cloned().unwrap_or(Value::Bool(false)),
             "metrics": metrics,
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
@@ -305,6 +345,10 @@ fn run_status(args: &[String]) {
         .get("active_codec")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
+    let l2_durable = ack
+        .get("l2_durable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let l1_used = metrics
         .get("l1_used_bytes")
         .and_then(Value::as_u64)
@@ -315,6 +359,30 @@ fn run_status(args: &[String]) {
         .unwrap_or(0);
     let l2_used = metrics
         .get("l2_used_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let l2_recovered = metrics
+        .get("l2_durable_recovered_chunks")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let peer_count = metrics
+        .get("peers_configured")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let peer_hits = metrics
+        .get("peer_hits")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let peer_misses = metrics
+        .get("peer_misses")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let peer_rx = metrics
+        .get("peer_bytes_received")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let peer_errs = metrics
+        .get("peer_errors")
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let raw = metrics
@@ -358,13 +426,26 @@ fn run_status(args: &[String]) {
     println!("Shardio KV ({})", socket_path.display());
     println!("  Codec        {codec}");
     println!("  L1 DRAM      {} / {}", fmt_mib(l1_used), fmt_mib(l1_cap));
-    println!("  L2 Disk      {}", fmt_mib(l2_used));
+    if l2_durable {
+        println!(
+            "  L2 Disk      {} (durable, recovered {l2_recovered} chunks)",
+            fmt_mib(l2_used)
+        );
+    } else {
+        println!("  L2 Disk      {}", fmt_mib(l2_used));
+    }
     println!(
         "  Stored       {} raw -> {} compressed ({ratio})",
         fmt_mib(raw),
         fmt_mib(comp)
     );
     println!("  Lookups      {hits} hits / {misses} misses");
+    if peer_count > 0 {
+        println!(
+            "  Peer Pool    {peer_count} peers ({peer_hits} hits / {peer_misses} misses, {} rx, {peer_errs} errors)",
+            fmt_mib(peer_rx)
+        );
+    }
     println!("  Evictions    {evictions} (quota rejections: {rejects})");
     println!(
         "  Latency p50  encode {:.2} ms, decode {:.2} ms",
@@ -392,6 +473,7 @@ fn run_purge(args: &[String]) {
     let mut socket_path: Option<PathBuf> = None;
     let mut token_file: Option<PathBuf> = None;
     let mut scope: Option<Value> = None;
+    let mut propagate = false;
     let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
@@ -425,6 +507,7 @@ fn run_purge(args: &[String]) {
                 });
                 scope = Some(json!({ "model": digest }));
             }
+            "--propagate" => propagate = true,
             "--json" => as_json = true,
             "-h" | "--help" => {
                 println!("{}", purge_usage());
@@ -458,14 +541,25 @@ fn run_purge(args: &[String]) {
         eprintln!("shardiokv purge: {e}");
         std::process::exit(1);
     });
-    let resp = rpc_roundtrip(&mut stream, &json!({ "op": "purge", "scope": scope }))
-        .unwrap_or_else(|e| {
-            eprintln!("shardiokv purge: {e}");
-            std::process::exit(1);
-        });
+    let resp = rpc_roundtrip(
+        &mut stream,
+        &json!({ "op": "purge", "scope": scope, "propagate": propagate }),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("shardiokv purge: {e}");
+        std::process::exit(1);
+    });
 
+    let failed_peers: Vec<&str> = resp
+        .get("failed_peers")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
     if as_json {
         println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        if !failed_peers.is_empty() {
+            std::process::exit(1);
+        }
         return;
     }
     let chunks = resp
@@ -474,6 +568,14 @@ fn run_purge(args: &[String]) {
         .unwrap_or(0);
     let freed = resp.get("bytes_freed").and_then(Value::as_u64).unwrap_or(0);
     println!("Purged {chunks} chunks ({} freed)", fmt_mib(freed));
+    if !failed_peers.is_empty() {
+        eprintln!(
+            "shardiokv purge: warning: purge propagation failed on {} peer(s): {}",
+            failed_peers.len(),
+            failed_peers.join(", ")
+        );
+        std::process::exit(1);
+    }
 }
 
 fn run_calibrate(args: &[String]) {
@@ -525,6 +627,12 @@ fn run_serve(args: &[String]) {
     let mut per_salt_mib: Option<u64> = None;
     let mut l2_dir: Option<PathBuf> = None;
     let mut l2_max_mib: Option<u64> = None;
+    let mut l2_durable = false;
+    let mut peer_listen: Option<String> = None;
+    let mut peers: Vec<String> = Vec::new();
+    let mut peer_token_file: Option<PathBuf> = None;
+    let mut peer_timeout_ms: u64 = 2000;
+    let mut peer_promote = true;
     let mut kvtc_calib_path: Option<PathBuf> = None;
     let mut kvtc_use_gpu = true;
     let mut codec = CodecId::TurboQuant35;
@@ -560,6 +668,26 @@ fn run_serve(args: &[String]) {
                 i += 1;
                 l2_max_mib = args.get(i).and_then(|s| s.parse().ok());
             }
+            "--l2-durable" => l2_durable = true,
+            "--peer-listen" => {
+                i += 1;
+                peer_listen = args.get(i).cloned();
+            }
+            "--peer" => {
+                i += 1;
+                if let Some(addr) = args.get(i) {
+                    peers.push(addr.clone());
+                }
+            }
+            "--peer-token-file" => {
+                i += 1;
+                peer_token_file = args.get(i).map(PathBuf::from);
+            }
+            "--peer-timeout-ms" => {
+                i += 1;
+                peer_timeout_ms = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(2000);
+            }
+            "--no-peer-promote" => peer_promote = false,
             "--kvtc-calib" => {
                 i += 1;
                 kvtc_calib_path = args.get(i).map(PathBuf::from);
@@ -649,8 +777,14 @@ fn run_serve(args: &[String]) {
             }
         },
     };
+    let peer_enabled = peer_listen.is_some() || !peers.is_empty();
     let launch_token_hex = if auto_create_token && !token_path.exists() {
         generate_default_token(&token_path).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        })
+    } else if peer_enabled && peer_token_file.is_none() {
+        read_strict_token_file(&token_path, true).unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(1);
         })
@@ -664,6 +798,13 @@ fn run_serve(args: &[String]) {
             .to_string()
     };
 
+    let peer_token_hex = peer_token_file.map(|p| {
+        read_strict_token_file(&p, true).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        })
+    });
+
     let cfg = DaemonConfig {
         socket_path: socket_path.clone(),
         launch_token_hex,
@@ -671,6 +812,7 @@ fn run_serve(args: &[String]) {
         per_salt_quota_bytes: per_salt_mib.map(|m| m * 1024 * 1024),
         l2_dir,
         l2_max_bytes: l2_max_mib.map(|m| m * 1024 * 1024),
+        l2_durable,
         retention,
         codec,
         head_dim,
@@ -678,6 +820,11 @@ fn run_serve(args: &[String]) {
         slot_bytes,
         kvtc_calib_path,
         kvtc_use_gpu,
+        peer_listen,
+        peers,
+        peer_token_hex,
+        peer_timeout_ms,
+        peer_promote,
     };
 
     install_signal_handlers();
@@ -686,12 +833,21 @@ fn run_serve(args: &[String]) {
         eprintln!("failed to start shardiokv: {e}");
         std::process::exit(1);
     });
-    eprintln!(
-        "shardiokv {} listening on {} (token: {})",
-        env!("CARGO_PKG_VERSION"),
-        socket_path.display(),
-        token_path.display()
-    );
+    if let Some(paddr) = server.peer_addr() {
+        eprintln!(
+            "shardiokv {} listening on {} (peer TCP: {paddr}, token: {})",
+            env!("CARGO_PKG_VERSION"),
+            socket_path.display(),
+            token_path.display()
+        );
+    } else {
+        eprintln!(
+            "shardiokv {} listening on {} (token: {})",
+            env!("CARGO_PKG_VERSION"),
+            socket_path.display(),
+            token_path.display()
+        );
+    }
 
     while !SHUTDOWN.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(100));

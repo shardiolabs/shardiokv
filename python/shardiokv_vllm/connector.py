@@ -56,6 +56,16 @@ try:
     except ImportError:
         class SupportsHMA:  # type: ignore[no-redef]
             pass
+    try:
+        from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+            KVConnectorTransferResults,
+        )
+    except ImportError:
+        @dataclass
+        class KVConnectorTransferResults:  # type: ignore[no-redef]
+            finished_sending: set[str] = field(default_factory=set)
+            finished_recving: set[str] = field(default_factory=set)
+            failed_recving: set[str] = field(default_factory=set)
     from vllm.utils.gpu_sync_debug import gpu_sync_allowed
     from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -70,6 +80,12 @@ except Exception:  # Standalone mode without vLLM imported
 
     class SupportsHMA:  # type: ignore[no-redef]
         pass
+
+    @dataclass
+    class KVConnectorTransferResults:  # type: ignore[no-redef]
+        finished_sending: set[str] = field(default_factory=set)
+        finished_recving: set[str] = field(default_factory=set)
+        failed_recving: set[str] = field(default_factory=set)
 
     class KVConnectorRole:  # type: ignore[no-redef]
         SCHEDULER = 0
@@ -139,6 +155,8 @@ class VllmReqTransfer:
     load_chunks: int
     store_start_chunk: int
     total_chunks: int
+    load_start_chunk: int = 0
+    is_async_load: bool = False
 
 
 @dataclass
@@ -197,6 +215,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         preferred_codec: Optional[str] = None,
         tp_size: Optional[int] = None,
         kv_rank: Optional[int] = None,
+        pp_size: Optional[int] = None,
+        pp_rank: Optional[int] = None,
+        probe_all_ranks: Optional[bool] = None,
+        pp_stage_probe_layers: Optional[Sequence[int]] = None,
     ):
         self._standalone = vllm_config is None
         self._attn_groups: List[AttnGroupSpec] = []
@@ -220,6 +242,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._aux_slot_bytes: int = 0
         self._aux_pool_slots: int = 64
         self._next_attn_pool_id: int = 1
+        self._is_multi_group: bool = False
         self._extra_pool_slots_override: Optional[int] = None
         self._use_cuda_ipc: bool = os.environ.get("SHARDIOKV_USE_CUDA_IPC", "").lower() in (
             "1",
@@ -230,6 +253,8 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
         resolved_tp_size = int(tp_size or 1)
         resolved_kv_rank = int(kv_rank or 0)
+        resolved_pp_size = int(pp_size or 1)
+        resolved_pp_rank = int(pp_rank or 0)
 
         if not self._standalone:
             super().__init__(
@@ -251,7 +276,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             if "use_cuda_ipc" in extra:
                 self._use_cuda_ipc = bool(extra["use_cuda_ipc"])
 
-            # Resolve real multi-GPU tensor parallel world size and rank.
+            # Resolve real multi-GPU tensor & pipeline parallel world size and rank.
+            pc = getattr(vllm_config, "parallel_config", None)
+            cfg_tp_size = int(getattr(pc, "tensor_parallel_size", 1)) if pc is not None else 1
+            cfg_pp_size = int(getattr(pc, "pipeline_parallel_size", 1)) if pc is not None else 1
             try:
                 from vllm.distributed import (
                     get_tensor_model_parallel_rank,
@@ -260,10 +288,36 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
                 resolved_tp_size = int(get_tensor_model_parallel_world_size())
                 resolved_kv_rank = int(get_tensor_model_parallel_rank())
-            except Exception:
-                pc = getattr(vllm_config, "parallel_config", None)
-                resolved_tp_size = int(getattr(pc, "tensor_parallel_size", 1)) if pc is not None else 1
-                resolved_kv_rank = 0
+            except Exception as exc:
+                if role == KVConnectorRole.SCHEDULER or (cfg_tp_size <= 1 and cfg_pp_size <= 1):
+                    resolved_tp_size = cfg_tp_size
+                    resolved_kv_rank = 0
+                else:
+                    raise RuntimeError(
+                        f"ShardioKVConnector worker failed to resolve TP rank under tp_size={cfg_tp_size}; "
+                        "refusing to alias rank 0"
+                    ) from exc
+            try:
+                from vllm.distributed import get_pp_group
+
+                pp_grp = get_pp_group()
+                ws = getattr(pp_grp, "world_size", None)
+                rk = getattr(pp_grp, "rank_in_group", None)
+                if ws is None or rk is None:
+                    raise RuntimeError("pp_group missing world_size or rank_in_group")
+                resolved_pp_size = int(ws)
+                resolved_pp_rank = int(rk)
+            except Exception as exc:
+                if role == KVConnectorRole.SCHEDULER or cfg_pp_size <= 1:
+                    resolved_pp_size = cfg_pp_size
+                    resolved_pp_rank = 0
+                else:
+                    raise RuntimeError(
+                        f"ShardioKVConnector worker failed to resolve PP rank under pp_size={cfg_pp_size}; "
+                        "refusing to alias stage 0"
+                    ) from exc
+            if pp_stage_probe_layers is None and "pp_stage_probe_layers" in extra:
+                pp_stage_probe_layers = [int(x) for x in extra["pp_stage_probe_layers"]]
 
             self._block_size = int(vllm_config.cache_config.block_size)
             self._attn_block_size = self._block_size
@@ -284,6 +338,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             # Inspect ALL KV cache groups: pure attention, SWA + global heterogeneous head_dim,
             # FP8/NVFP4, 3D MLA, hybrid GDN/Mamba/PLE, QSA indexer, and speculative draft groups.
             groups = getattr(kv_cache_config, "kv_cache_groups", None) or []
+            self._is_multi_group = len(groups) > 1
             if os.environ.get("SHARDIOKV_DEBUG"):
                 g_summary = [
                     (
@@ -456,23 +511,46 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self.preferred_codec = str(preferred_codec)
         self.tp_size = resolved_tp_size
         self.kv_rank = resolved_kv_rank
+        self.pp_size = resolved_pp_size
+        self.pp_rank = resolved_pp_rank
+        if self.tp_size < 1 or not (0 <= self.kv_rank < self.tp_size):
+            raise ValueError(f"invalid TP rank {self.kv_rank} for tp_size={self.tp_size}")
+        if self.pp_size < 1 or not (0 <= self.pp_rank < self.pp_size):
+            raise ValueError(f"invalid PP rank {self.pp_rank} for pp_size={self.pp_size}")
+        self._pp_stage_probe_layers: Optional[List[int]] = (
+            [int(x) for x in pp_stage_probe_layers] if pp_stage_probe_layers is not None else None
+        )
+        if self._pp_stage_probe_layers is not None and len(self._pp_stage_probe_layers) != self.pp_size:
+            raise ValueError(
+                f"pp_stage_probe_layers length {len(self._pp_stage_probe_layers)} != pp_size={self.pp_size}"
+            )
 
-        self.layout = {
-            "engine_kind": "vllm",
-            "dtype": self.dtype,
-            "layout_tag": "K_THEN_V_NHD",
-            "tp_size": self.tp_size,
-            "kv_rank": self.kv_rank,
-            "head_dim": self.head_dim,
-            "n_kv_heads": self.n_kv_heads,
-        }
-        self.layout_digest = hashlib.sha256(
-            repr(sorted(self.layout.items())).encode("utf-8")
-        ).digest()
+        self.layout = self._build_layout(self.kv_rank, self.pp_rank)
+        self.layout_digest = self._layout_digest_for_rank(self.kv_rank, self.pp_rank)
 
+        # On TP >= 2 or PP >= 2, the Scheduler must intersect chunk availability across EVERY
+        # (pp_rank, tp_rank) pair so a partial-rank eviction or missing peer never triggers a worker cache_miss.
+        if probe_all_ranks is not None:
+            self._probe_all_ranks = bool(probe_all_ranks)
+        else:
+            self._probe_all_ranks = (self.tp_size > 1 or self.pp_size > 1) and (
+                role == KVConnectorRole.SCHEDULER or (not self._standalone and role is None)
+            )
+        if self._probe_all_ranks:
+            self._probe_rank_specs: List[Tuple[int, int, bytes]] = [
+                (p, r, self._layout_digest_for_rank(r, p))
+                for p in range(self.pp_size)
+                for r in range(self.tp_size)
+            ]
+        else:
+            self._probe_rank_specs = [(self.pp_rank, self.kv_rank, self.layout_digest)]
+
+        engine_tag = f"vllm:{model_id}:tp{self.kv_rank}of{self.tp_size}"
+        if self.pp_size > 1:
+            engine_tag = f"{engine_tag}:pp{self.pp_rank}of{self.pp_size}"
         self.client = ShardioKvClient(socket_path, launch_token_hex, timeout_s=60.0)
         self.hello_ack = self.client.hello(
-            engine_id=f"vllm:{model_id}:tp{self.kv_rank}of{self.tp_size}",
+            engine_id=engine_tag,
             layout=self.layout,
             preferred_codec=self.preferred_codec,
         )
@@ -488,9 +566,15 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._active_load_ops: Dict[str, int] = {}
         self._active_save_ops: List[int] = []
         self._saved_attn_layers_this_step: set[str] = set()
-        self._requests_need_load: Dict[str, Tuple[int, bytes]] = {}
+        self._requests_need_load: Dict[str, Tuple[int, int, bytes]] = {}
+        self._req_load_ranges: Dict[str, Tuple[int, int, bytes]] = {}
+        self._async_pending_loads: Dict[str, VllmReqTransfer] = {}
+        self._async_loaded_chunks: Dict[str, Tuple[int, bytes]] = {}
         self._requests_skip_store: set[str] = set()
         self._req_salts: Dict[str, bytes] = {}
+        self._load_error_block_ids: set[int] = set()
+        self._finished_recving: set[str] = set()
+        self._failed_recving: set[str] = set()
 
         if not self._standalone and role == KVConnectorRole.WORKER:
             self.register_kv_caches()
@@ -569,7 +653,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     grp.pool = MemfdPool(
                         g_slots,
                         max(1, grp.slot_bytes),
-                        name=f"shardiokv_attn_g{grp.group_id}",
+                        name=f"shardiokv_attn_tp{self.kv_rank}_g{grp.group_id}",
                     )
                     self.client.register_memfd_pool(grp.pool_id, grp.pool)
                 if grp is self._primary_attn_group:
@@ -591,7 +675,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     self._mamba_pool = MemfdPool(
                         self._mamba_pool_slots,
                         self._mamba_slot_bytes,
-                        name="shardiokv_mamba_slab",
+                        name=f"shardiokv_mamba_tp{self.kv_rank}_slab",
                     )
                     self.client.register_memfd_pool(self._mamba_pool_id, self._mamba_pool)
 
@@ -604,7 +688,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         self._aux_pool = MemfdPool(
                             self._aux_pool_slots,
                             self._aux_slot_bytes,
-                            name="shardiokv_aux_slab",
+                            name=f"shardiokv_aux_tp{self.kv_rank}_slab",
                         )
                         self.client.register_memfd_pool(self._aux_pool_id, self._aux_pool)
 
@@ -638,12 +722,18 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 flush=True,
             )
 
+    def _safe_unregister_pool(self, pool_id: int) -> None:
+        try:
+            self.client.unregister_pool(pool_id)
+        except Exception:
+            pass
+
     def unregister_kv_caches(self) -> None:
         closed_pool_ids: set[int] = set()
         for grp in self._attn_groups:
             if grp.pool is not None:
                 if grp.pool_id not in closed_pool_ids:
-                    self.client.unregister_pool(grp.pool_id)
+                    self._safe_unregister_pool(grp.pool_id)
                     grp.pool.close()
                     closed_pool_ids.add(grp.pool_id)
                 grp.pool = None
@@ -651,19 +741,19 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 self._next_attn_pool_id += 1
         if self._pool is not None:
             if self._pool_id not in closed_pool_ids:
-                self.client.unregister_pool(self._pool_id)
+                self._safe_unregister_pool(self._pool_id)
                 self._pool.close()
                 closed_pool_ids.add(self._pool_id)
             self._pool = None
             self._pool_id = self._next_attn_pool_id
             self._next_attn_pool_id += 1
         if self._mamba_pool is not None:
-            self.client.unregister_pool(self._mamba_pool_id)
+            self._safe_unregister_pool(self._mamba_pool_id)
             self._mamba_pool.close()
             self._mamba_pool = None
             self._mamba_pool_id += 1
         if self._aux_pool is not None:
-            self.client.unregister_pool(self._aux_pool_id)
+            self._safe_unregister_pool(self._aux_pool_id)
             self._aux_pool.close()
             self._aux_pool = None
             self._aux_pool_id += 1
@@ -758,6 +848,26 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 flush=True,
             )
 
+    def _build_layout(self, kv_rank: int, pp_rank: int = 0) -> Dict[str, Any]:
+        layout_tag = (
+            "K_THEN_V_NHD"
+            if self.pp_size <= 1
+            else f"K_THEN_V_NHD:pp{int(pp_rank)}of{self.pp_size}"
+        )
+        return {
+            "engine_kind": "vllm",
+            "dtype": self.dtype,
+            "layout_tag": layout_tag,
+            "tp_size": self.tp_size,
+            "kv_rank": int(kv_rank),
+            "head_dim": self.head_dim,
+            "n_kv_heads": self.n_kv_heads,
+        }
+
+    def _layout_digest_for_rank(self, kv_rank: int, pp_rank: int = 0) -> bytes:
+        layout = self._build_layout(kv_rank, pp_rank)
+        return hashlib.sha256(repr(sorted(layout.items())).encode("utf-8")).digest()
+
     def _chunk_keys_for_request(
         self,
         token_ids: Sequence[int],
@@ -766,10 +876,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         channel: Optional[str] = None,
         max_chunks: Optional[int] = None,
         grp: Optional[AttnGroupSpec] = None,
+        layout_digest: Optional[bytes] = None,
     ) -> List[List[int]]:
         n_full = len(token_ids) // self.chunk_tokens
         if max_chunks is not None:
             n_full = min(n_full, max_chunks)
+        eff_layout_digest = self.layout_digest if layout_digest is None else layout_digest
         keys: List[List[int]] = []
         for idx in range(n_full):
             ch = channel if channel is not None else self._chunk_channel_for_group(idx, grp)
@@ -779,7 +891,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             keys.append(
                 derive_chunk_key(
                     model_digest=self.model_digest,
-                    layout_digest=self.layout_digest,
+                    layout_digest=eff_layout_digest,
                     channel_kind=ch,
                     codec_id=codec,
                     layer_group_id=layer_group_id,
@@ -790,6 +902,119 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 )
             )
         return keys
+
+    def _pp_stage_range(self, pp_rank: int) -> Tuple[int, int]:
+        """Return [start, end) layer range matching vLLM's `vllm.distributed.utils.get_pp_indices`."""
+        if self.pp_size <= 1:
+            return 0, self.n_layers
+        if _HAS_VLLM:
+            try:
+                from vllm.distributed.utils import get_pp_indices
+
+                start, end = get_pp_indices(self.n_layers, pp_rank, self.pp_size)
+                return int(start), int(end)
+            except Exception:
+                pass
+        # Exact standalone mirror of vLLM's get_pp_indices / get_default_pp_partition.
+        partition_env = os.environ.get("VLLM_PP_LAYER_PARTITION")
+        if partition_env is not None and partition_env.strip():
+            partitions = [int(p.strip()) for p in partition_env.split(",")]
+            if len(partitions) != self.pp_size:
+                raise ValueError(
+                    f"VLLM_PP_LAYER_PARTITION length {len(partitions)} != pp_size={self.pp_size}"
+                )
+            if sum(partitions) != self.n_layers:
+                raise ValueError(
+                    f"VLLM_PP_LAYER_PARTITION sum {sum(partitions)} != n_layers={self.n_layers}"
+                )
+            if any(p < 0 for p in partitions):
+                raise ValueError(f"Negative layer count in VLLM_PP_LAYER_PARTITION={partition_env!r}")
+        else:
+            partitions = [self.n_layers // self.pp_size] * self.pp_size
+            for i in range(2, (self.n_layers % self.pp_size) + 2):
+                partitions[-i] += 1
+        start = sum(partitions[:pp_rank])
+        return start, start + partitions[pp_rank]
+
+    def _stage_layer_ids_for_group(
+        self,
+        layer_ids: Sequence[int],
+        *,
+        is_primary: bool = False,
+    ) -> Dict[int, List[int]]:
+        """Partition layer_ids by PP stage ownership so stage `p` only probes layers owned by stage `p`.
+
+        When explicit `pp_stage_probe_layers` is configured on the primary group, it overrides the
+        per-stage primary probe layer. Otherwise, when explicit `self._attn_groups` exist, stages
+        with zero layers in this group receive an empty list rather than inventing a synthetic layer.
+        """
+        if self.pp_size <= 1:
+            return {0: list(layer_ids)}
+        out: Dict[int, List[int]] = {}
+        for p in range(self.pp_size):
+            if is_primary and self._pp_stage_probe_layers is not None:
+                out[p] = [self._pp_stage_probe_layers[p]]
+                continue
+            start, end = self._pp_stage_range(p)
+            owned = [lid for lid in layer_ids if start <= (lid % 10000) < end]
+            if not owned and is_primary and not self._attn_groups and start < end:
+                owned = [start]
+            out[p] = owned
+        return out
+
+    def _batch_exists_layers_all_ranks(
+        self,
+        token_ids: Sequence[int],
+        cache_salt: bytes,
+        stage_layer_ids: Dict[int, List[int]],
+        max_chunks: int,
+        *,
+        channel: Optional[str] = None,
+        grp: Optional[AttnGroupSpec] = None,
+    ) -> List[bool]:
+        """Probe chunk availability across all required (pp_rank, tp_rank, layer_id) tuples in one RPC."""
+        n_chunks = min(len(token_ids) // self.chunk_tokens, max_chunks)
+        if n_chunks <= 0:
+            return []
+        flat_keys: List[List[int]] = []
+        n_series = 0
+        for pp_r, _tp_r, ld in self._probe_rank_specs:
+            lids = stage_layer_ids.get(pp_r, [])
+            for lid in lids:
+                keys = self._chunk_keys_for_request(
+                    token_ids,
+                    cache_salt=cache_salt,
+                    layer_group_id=lid,
+                    channel=channel,
+                    max_chunks=n_chunks,
+                    grp=grp,
+                    layout_digest=ld,
+                )
+                flat_keys.extend(keys)
+                n_series += 1
+        if n_series == 0:
+            return [True] * n_chunks
+        flat_present = self.client.batch_exists(flat_keys)
+        return [
+            all(flat_present[s * n_chunks + c] for s in range(n_series))
+            for c in range(n_chunks)
+        ]
+
+    def locate_prefix(
+        self,
+        token_ids: Sequence[int],
+        cache_salt: bytes = b"",
+    ) -> List[Dict[str, Any]]:
+        """Query per-node prefix affinity across local + configured peer daemons."""
+        keys = self._chunk_keys_for_request(
+            token_ids,
+            cache_salt=cache_salt,
+            layer_group_id=self._probe_layer_id,
+            grp=self._probe_group,
+        )
+        if not keys:
+            return []
+        return self.client.locate(keys)
 
     # ------------------------------------------------------------------
     # Scheduler-side vLLM V1 hooks
@@ -813,25 +1038,54 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 self._req_salts[req_id] = salt
             max_usable_tokens = max(0, len(token_ids) - 1)
 
+        local_tokens = int(num_computed_tokens)
+        if local_tokens < 0:
+            local_tokens = 0
+        # If the local GPU prefix cache ended mid-chunk, skip external loading rather than
+        # overwriting shared local prefix blocks or misaligning chunk boundaries.
+        if local_tokens % self.chunk_tokens != 0:
+            return 0, False
+        local_chunks = local_tokens // self.chunk_tokens
+
         max_chunks = max_usable_tokens // self.chunk_tokens
-        if max_chunks <= 0:
+        if max_chunks <= local_chunks:
             return 0, False
 
-        # 1. Probe primary full-attention layer for longest contiguous prefix.
+        # 1. Probe ALL full-attention (non-SWA) groups across all owned layers & all TP/PP ranks.
+        full_groups = [g for g in self._attn_groups if g.sliding_window is None and g.layer_names]
         try:
-            keys = self._chunk_keys_for_request(
-                token_ids,
-                cache_salt=salt,
-                layer_group_id=self._probe_layer_id,
-                max_chunks=max_chunks,
-                grp=self._probe_group,
-            )
-            present = self.client.batch_exists(keys)
+            if full_groups:
+                present = [True] * max_chunks
+                for fg in full_groups:
+                    fg_lids = sorted({self._attn_layer_id(ln, fg) for ln in fg.layer_names})
+                    stage_map = self._stage_layer_ids_for_group(
+                        fg_lids, is_primary=(fg is self._primary_attn_group)
+                    )
+                    fg_present = self._batch_exists_layers_all_ranks(
+                        token_ids,
+                        cache_salt=salt,
+                        stage_layer_ids=stage_map,
+                        max_chunks=max_chunks,
+                        grp=fg,
+                    )
+                    present = [a and b for a, b in zip(present, fg_present)]
+            else:
+                stage_map = self._stage_layer_ids_for_group(
+                    [self._probe_layer_id], is_primary=True
+                )
+                present = self._batch_exists_layers_all_ranks(
+                    token_ids,
+                    cache_salt=salt,
+                    stage_layer_ids=stage_map,
+                    max_chunks=max_chunks,
+                    grp=self._probe_group,
+                )
         except Exception as exc:
             if self._standalone:
                 raise
             self._warn_fail_open("get_num_new_matched_tokens", exc)
             return 0, False
+
         attn_matched = 0
         for hit in present:
             if hit:
@@ -839,67 +1093,101 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             else:
                 break
 
-        # 2. Verify every SWA group has its trailing sliding window present at the matched boundary.
+        # 2. Pre-fetch presence across EVERY layer of EVERY SWA, recurrent (GDN/Mamba/PLE),
+        # and indexer group, then intersect ALL group constraints simultaneously at each candidate
+        # boundary `c` from `attn_matched` down to 1 (preventing boundary reduction from invalidating
+        # earlier SWA trailing windows).
         matched_chunks = attn_matched
-        for swa_grp in self._attn_groups:
-            if matched_chunks <= 0:
-                break
-            if swa_grp.sliding_window is None or not swa_grp.layer_names:
-                continue
-            swa_lid = self._attn_layer_id(swa_grp.layer_names[0], swa_grp)
-            swa_keys = self._chunk_keys_for_request(
-                token_ids,
-                cache_salt=salt,
-                layer_group_id=swa_lid,
-                max_chunks=matched_chunks,
-                grp=swa_grp,
-            )
-            swa_present = self.client.batch_exists(swa_keys)
-            win_chunks = max(1, math.ceil(swa_grp.sliding_window / self.chunk_tokens))
-            best_c = 0
-            for c in range(matched_chunks, 0, -1):
-                start_w = max(0, c - win_chunks)
-                if all(swa_present[start_w:c]):
+        if attn_matched > 0:
+            try:
+                swa_constraints: List[Tuple[int, List[bool]]] = []
+                for swa_grp in self._attn_groups:
+                    if swa_grp.sliding_window is None or not swa_grp.layer_names:
+                        continue
+                    swa_lids = sorted({self._attn_layer_id(ln, swa_grp) for ln in swa_grp.layer_names})
+                    swa_stage_map = self._stage_layer_ids_for_group(swa_lids)
+                    swa_present = self._batch_exists_layers_all_ranks(
+                        token_ids,
+                        cache_salt=salt,
+                        stage_layer_ids=swa_stage_map,
+                        max_chunks=attn_matched,
+                        grp=swa_grp,
+                    )
+                    win_chunks = max(1, math.ceil(swa_grp.sliding_window / self.chunk_tokens))
+                    swa_constraints.append((win_chunks, swa_present))
+
+                mamba_constraints: List[List[bool]] = []
+                for _m_gid, _m_bs, m_lnames in self._mamba_groups:
+                    if not m_lnames:
+                        continue
+                    m_lids = sorted({self._recurrent_layer_id(ln) for ln in m_lnames})
+                    m_stage_map = self._stage_layer_ids_for_group(m_lids)
+                    m_present = self._batch_exists_layers_all_ranks(
+                        token_ids,
+                        cache_salt=salt,
+                        stage_layer_ids=m_stage_map,
+                        channel="RecurrentState",
+                        max_chunks=attn_matched,
+                    )
+                    mamba_constraints.append(m_present)
+
+                indexer_present: Optional[List[bool]] = None
+                if self._indexer_layer_names:
+                    idx_lids = sorted({10000 + self._layer_id(ln) for ln in self._indexer_layer_names})
+                    idx_stage_map = self._stage_layer_ids_for_group(idx_lids)
+                    indexer_present = self._batch_exists_layers_all_ranks(
+                        token_ids,
+                        cache_salt=salt,
+                        stage_layer_ids=idx_stage_map,
+                        channel="RecurrentState",
+                        max_chunks=attn_matched,
+                    )
+            except Exception as exc:
+                if self._standalone:
+                    raise
+                self._warn_fail_open("get_num_new_matched_tokens(hybrid)", exc)
+                return 0, False
+
+            if swa_constraints or mamba_constraints or indexer_present is not None:
+                best_c = 0
+                for c in range(attn_matched, 0, -1):
+                    if indexer_present is not None and not all(indexer_present[:c]):
+                        continue
+                    if any(not mp[c - 1] for mp in mamba_constraints):
+                        continue
+                    if any(
+                        not all(sp[max(0, c - win_c) : c])
+                        for win_c, sp in swa_constraints
+                    ):
+                        continue
                     best_c = c
                     break
-            matched_chunks = best_c
-
-        # 3. For hybrid GDN/Mamba/PLE models, recurrent state is O(1) at any prefix boundary:
-        # find the deepest chunk <= matched_chunks that has a saved lossless RecurrentState checkpoint.
-        if self._mamba_groups and matched_chunks > 0:
-            last_mamba_names = self._mamba_groups[-1][2]
-            if last_mamba_names:
-                mamba_probe_lid = self._recurrent_layer_id(last_mamba_names[-1])
-                mamba_keys = self._chunk_keys_for_request(
-                    token_ids,
-                    cache_salt=salt,
-                    layer_group_id=mamba_probe_lid,
-                    channel="RecurrentState",
-                    max_chunks=matched_chunks,
-                )
-                mamba_present = self.client.batch_exists(mamba_keys)
-                new_best = 0
-                for idx in range(len(mamba_present) - 1, -1, -1):
-                    if mamba_present[idx]:
-                        new_best = idx + 1
-                        break
-                matched_chunks = new_best
+                matched_chunks = best_c
 
         matched_tokens = matched_chunks * self.chunk_tokens
-        new_matched = max(0, matched_tokens - int(num_computed_tokens))
+        new_matched = max(0, matched_tokens - local_tokens)
+        ext_chunks = new_matched // self.chunk_tokens
         if not isinstance(request, (list, tuple)):
             req_id = getattr(request, "request_id", None)
-            if req_id is not None and new_matched == 0 and matched_chunks >= max_chunks and int(num_computed_tokens) > 0:
-                # Already present in both local GPU prefix cache and shardiokv-daemon; skip redundant re-save.
-                self._requests_skip_store.add(req_id)
+            if req_id is not None:
+                if ext_chunks > 0:
+                    self._req_load_ranges[req_id] = (local_chunks, matched_chunks, salt)
+                else:
+                    self._req_load_ranges.pop(req_id, None)
+                    if matched_chunks >= max_chunks and local_tokens > 0:
+                        # Already present in both local GPU prefix cache and shardiokv-daemon; skip redundant re-save.
+                        self._requests_skip_store.add(req_id)
+
+        is_async_load = bool(ext_chunks > 0 and self._is_multi_group)
         if os.environ.get("SHARDIOKV_DEBUG"):
             print(
                 f"[SHARDIOKV_DBG match] len={len(token_ids)} chunk_tok={self.chunk_tokens} "
-                f"probe_lid={self._probe_layer_id} attn_matched={attn_matched}/{len(present)} "
-                f"matched_chunks={matched_chunks} new_matched={new_matched}",
+                f"probe_lid={self._probe_layer_id} local_chunks={local_chunks} "
+                f"attn_matched={attn_matched}/{len(present)} matched_chunks={matched_chunks} "
+                f"new_matched={new_matched} async={is_async_load}",
                 flush=True,
             )
-        return new_matched, False
+        return new_matched, is_async_load
 
     def request_finished_all_groups(
         self,
@@ -915,17 +1203,52 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         blocks: Any,
         num_external_tokens: int,
     ) -> None:
-        if num_external_tokens > 0:
-            req_id = getattr(request, "request_id", str(request))
-            n_chunks = num_external_tokens // self.chunk_tokens
-            if n_chunks > 0:
-                self._requests_need_load[req_id] = (n_chunks, self._extract_salt(request))
+        req_id = getattr(request, "request_id", str(request))
+        recorded = self._req_load_ranges.pop(req_id, None)
+        if num_external_tokens <= 0:
+            return
+        ext_chunks = num_external_tokens // self.chunk_tokens
+        if ext_chunks <= 0:
+            return
+        if recorded is not None:
+            load_start_chunk, recorded_end, salt = recorded
+            load_end_chunk = min(recorded_end, load_start_chunk + ext_chunks)
+        else:
+            local_tok = int(getattr(request, "num_computed_tokens", 0) or 0)
+            load_start_chunk = local_tok // self.chunk_tokens if (local_tok % self.chunk_tokens == 0) else 0
+            load_end_chunk = load_start_chunk + ext_chunks
+            salt = self._extract_salt(request)
+        if load_end_chunk <= load_start_chunk:
+            return
+        if self._is_multi_group:
+            raw_blocks = blocks.get_block_ids() if hasattr(blocks, "get_block_ids") else blocks
+            group_block_ids = [list(g) for g in raw_blocks]
+            token_ids = list(getattr(request, "prompt_token_ids", None) or [])
+            self._async_pending_loads[req_id] = VllmReqTransfer(
+                req_id=req_id,
+                token_ids=token_ids,
+                group_block_ids=group_block_ids,
+                cache_salt=salt,
+                load_start_chunk=load_start_chunk,
+                load_chunks=load_end_chunk,
+                store_start_chunk=load_end_chunk,
+                total_chunks=load_end_chunk,
+                is_async_load=True,
+            )
+            self._async_loaded_chunks[req_id] = (load_end_chunk, salt)
+        else:
+            self._requests_need_load[req_id] = (load_start_chunk, load_end_chunk, salt)
 
     def build_connector_meta(
         self,
         scheduler_output: Any = None,
     ) -> ShardioKVConnectorMetadata:
         meta = ShardioKVConnectorMetadata()
+        # Emit pending async multi-group loads (WAITING_FOR_REMOTE_KVS) first.
+        if self._async_pending_loads:
+            for tr in self._async_pending_loads.values():
+                meta.requests.append(tr)
+            self._async_pending_loads.clear()
         if scheduler_output is None:
             return meta
 
@@ -939,21 +1262,45 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 else 0
             )
             total_chunks = min(len(token_ids) // self.chunk_tokens, attn_cap)
-            if req_id in self._requests_need_load:
-                load_chunks, salt = self._requests_need_load.pop(req_id)
+            if req_id in self._async_loaded_chunks:
+                loaded_end, salt = self._async_loaded_chunks.pop(req_id)
                 self._req_salts.pop(req_id, None)
                 self._requests_skip_store.discard(req_id)
-                load_chunks = min(load_chunks, attn_cap)
-                if load_chunks > 0 or total_chunks > load_chunks:
+                # If async load failed and vLLM reset num_computed_tokens to 0 for recompute,
+                # save all chunks 0..total_chunks after forward instead of skipping loaded_end.
+                computed_tok = getattr(new_req, "num_computed_tokens", loaded_end * self.chunk_tokens)
+                store_start = 0 if int(computed_tok) == 0 else min(loaded_end, total_chunks)
+                if total_chunks > store_start:
                     meta.requests.append(
                         VllmReqTransfer(
                             req_id=req_id,
                             token_ids=token_ids,
                             group_block_ids=group_block_ids,
                             cache_salt=salt,
-                            load_chunks=load_chunks,
-                            store_start_chunk=load_chunks,
+                            load_start_chunk=0,
+                            load_chunks=0,
+                            store_start_chunk=store_start,
                             total_chunks=total_chunks,
+                            is_async_load=False,
+                        )
+                    )
+            elif req_id in self._requests_need_load:
+                load_start, load_end, salt = self._requests_need_load.pop(req_id)
+                self._req_salts.pop(req_id, None)
+                self._requests_skip_store.discard(req_id)
+                load_end = min(load_end, attn_cap)
+                if load_end > load_start or total_chunks > load_end:
+                    meta.requests.append(
+                        VllmReqTransfer(
+                            req_id=req_id,
+                            token_ids=token_ids,
+                            group_block_ids=group_block_ids,
+                            cache_salt=salt,
+                            load_start_chunk=min(load_start, load_end),
+                            load_chunks=load_end,
+                            store_start_chunk=load_end,
+                            total_chunks=total_chunks,
+                            is_async_load=False,
                         )
                     )
             else:
@@ -968,9 +1315,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             token_ids=token_ids,
                             group_block_ids=group_block_ids,
                             cache_salt=salt,
+                            load_start_chunk=0,
                             load_chunks=0,
                             store_start_chunk=0,
                             total_chunks=total_chunks,
+                            is_async_load=False,
                         )
                     )
 
@@ -1186,11 +1535,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             active_groups = [fallback_grp]
 
         for req in metadata.requests:
-            if req.load_chunks <= 0:
+            if req.load_chunks <= req.load_start_chunk:
                 continue
 
             try:
-                # 1. Load ALL attention groups (full-attention, SWA, FP8/NVFP4, MLA) skipping null blocks.
+                # 1. Load ALL attention groups (full-attention, SWA, FP8/NVFP4, MLA) for
+                # chunks [load_start_chunk, load_chunks), never overwriting local prefix blocks.
                 for grp in active_groups:
                     if grp.pool is None or grp.group_id >= len(req.group_block_ids):
                         continue
@@ -1199,7 +1549,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     max_batch_chunks = max(1, grp.pool.num_slots // cb)
                     # Filter to chunks whose allocated GPU block IDs are all non-null (critical for SWA!).
                     valid_cis: List[int] = []
-                    for ci in range(req.load_chunks):
+                    for ci in range(req.load_start_chunk, req.load_chunks):
                         end_b = (ci + 1) * cb
                         if end_b > len(grp_blocks):
                             break
@@ -1331,7 +1681,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             channel="RecurrentState",
                             max_chunks=req.load_chunks,
                         )
-                        for start_ci in range(0, len(idx_keys), aux_cap):
+                        for start_ci in range(req.load_start_chunk, len(idx_keys), aux_cap):
                             end_ci = min(len(idx_keys), start_ci + aux_cap)
                             transfers = []
                             dst_b = []
@@ -1355,12 +1705,56 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             raw_blocks = [self._aux_pool.read_slot(bi) for bi in range(len(transfers))]
                             self._unpack_recurrent_blocks(layer_cache, dst_b, raw_blocks)
             except Exception as exc:
+                if req.is_async_load or self._is_multi_group or len(req.group_block_ids) > 1:
+                    # Multi-group models MUST report request-level failures via
+                    # `KVConnectorTransferResults.failed_recving` (vLLM 0.36.0 raises RuntimeError
+                    # if block-level `invalid_block_ids` is non-empty when len(kv_cache_groups) > 1).
+                    self._finished_recving.add(req.req_id)
+                    self._failed_recving.add(req.req_id)
+                elif req.group_block_ids:
+                    # Single-group model: report only non-zero destination block IDs for
+                    # externally loaded chunks [load_start_chunk, load_chunks), preserving
+                    # shared local prefix blocks [0, load_start_chunk).
+                    cb = active_groups[0].chunk_blocks if active_groups else self._chunk_blocks
+                    start_b = req.load_start_chunk * cb
+                    end_b = req.load_chunks * cb
+                    for b in req.group_block_ids[0][start_b:end_b]:
+                        if b != 0:
+                            self._load_error_block_ids.add(int(b))
                 self._warn_fail_open(f"start_load_kv({req.req_id})", exc)
                 continue
+
+            if req.is_async_load:
+                self._finished_recving.add(req.req_id)
 
             if torch is not None and torch.cuda.is_available():
                 with gpu_sync_allowed():
                     torch.cuda.synchronize()
+
+    def get_transfer_results(
+        self, finished_req_ids: set[str]
+    ) -> KVConnectorTransferResults:
+        """Return and clear async receive completions and multi-group receive failures."""
+        _ = finished_req_ids
+        done = set(self._finished_recving)
+        failed = set(self._failed_recving)
+        self._finished_recving.clear()
+        self._failed_recving.clear()
+        return KVConnectorTransferResults(
+            finished_sending=set(),
+            finished_recving=done,
+            failed_recving=failed,
+        )
+
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        """Return and clear GPU block IDs whose external KV load failed (single-group models only).
+
+        Multi-group (hybrid SWA/GDN/Mamba/PLE) models report failures via
+        `get_transfer_results().failed_recving` instead, matching vLLM 0.36.0's scheduler contract.
+        """
+        failed = set(self._load_error_block_ids)
+        self._load_error_block_ids.clear()
+        return failed
 
     def wait_for_layer_load(
         self,

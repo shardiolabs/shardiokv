@@ -287,6 +287,11 @@ class ShardioKvClient:
         resp = self._rpc({"op": "batch_exists", "keys": keys})
         return list(resp["present"])
 
+    def locate(self, keys: List[List[int]]) -> List[Dict[str, Any]]:
+        """Query KV prefix locality across the local daemon and all configured peer daemons."""
+        resp = self._rpc({"op": "locate", "keys": keys})
+        return list(resp["nodes"])
+
     def start_save(self, transfers: List[Dict[str, Any]]) -> int:
         op_id = self._next_op_id()
         self._rpc({"op": "start_save", "op_id": op_id, "transfers": transfers})
@@ -318,8 +323,20 @@ class ShardioKvClient:
             }
         )
 
-    def purge_salt(self, cache_salt: bytes) -> Tuple[int, int]:
-        resp = self._rpc({"op": "purge", "scope": {"salt": list(cache_salt)}})
+    def purge_salt(self, cache_salt: bytes, *, propagate: bool = False) -> Tuple[int, int]:
+        resp = self._rpc(
+            {"op": "purge", "scope": {"salt": list(cache_salt)}, "propagate": bool(propagate)}
+        )
+        failed = resp.get("failed_peers") or []
+        if propagate and failed:
+            raise RuntimeError(f"purge_salt propagation failed on peers: {failed}")
+        return int(resp["chunks_removed"]), int(resp["bytes_freed"])
+
+    def purge_all(self, *, propagate: bool = False) -> Tuple[int, int]:
+        resp = self._rpc({"op": "purge", "scope": "all", "propagate": bool(propagate)})
+        failed = resp.get("failed_peers") or []
+        if propagate and failed:
+            raise RuntimeError(f"purge_all propagation failed on peers: {failed}")
         return int(resp["chunks_removed"]), int(resp["bytes_freed"])
 
     def sparse_append_blocks(
