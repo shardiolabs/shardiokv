@@ -32,6 +32,7 @@ import torch.nn.functional as F
 
 from .hisparse_adapter import ShardioSparseOffloadClient
 from .sparse_cache import ShardioSparseCache, _repeat_kv
+from .sparse_guard import enforce_sparse_nope_guard
 
 logger = logging.getLogger(__name__)
 
@@ -570,6 +571,7 @@ class ShardioSparseMetadataBuilder(AttentionMetadataBuilder):
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        enforce_sparse_nope_guard(vllm_config)
         model_id = "vllm-sparse"
         try:
             model_id = str(vllm_config.model_config.model)

@@ -95,6 +95,7 @@ pub(crate) fn run_usage() -> &'static str {
        --sparse-recent <N>           Recent sliding-window tokens kept on GPU in --sparse mode (default: 512)\n\
        --sparse-max-blocks <N>       Max retrieved cold blocks per layer in --sparse mode (default: 48)\n\
        --sparse-refresh <N>          Async NVMe refresh cadence in decode steps (default: 8)\n\
+       --sparse-allow-nope           Override the fail-closed NoPE guard in --sparse mode (experimental)\n\
        --kv-cache-mib <N>            vLLM --kv-cache-memory-bytes pool size in --sparse mode (default: 512)\n\
        --codec <name>                passthrough | fp8 | turboquant35 | turboquant25 | kvtc (default: turboquant35; fp8 with --sparse)\n\
        --l1-mib <N>                  L1 DRAM capacity in MiB (default: 1024)\n\
@@ -186,6 +187,7 @@ pub(crate) struct SparseRunOpts {
     pub(crate) max_cold_blocks: usize,
     pub(crate) refresh_interval: usize,
     pub(crate) kv_cache_mib: u64,
+    pub(crate) allow_nope: bool,
 }
 
 impl Default for SparseRunOpts {
@@ -197,6 +199,7 @@ impl Default for SparseRunOpts {
             max_cold_blocks: 48,
             refresh_interval: 8,
             kv_cache_mib: 512,
+            allow_nope: false,
         }
     }
 }
@@ -253,6 +256,9 @@ pub(crate) fn build_injection_plan(
                 "SHARDIOKV_SPARSE_REFRESH".to_owned(),
                 sparse.refresh_interval.to_string(),
             ));
+            if sparse.allow_nope {
+                extra_env.push(("SHARDIOKV_SPARSE_ALLOW_NOPE".to_owned(), "1".to_owned()));
+            }
         }
         EngineKind::Vllm => {
             if has_flag(&argv, "--kv-transfer-config") {
@@ -523,6 +529,7 @@ pub(crate) fn run_wrapper(args: &[String]) {
                     .filter(|&v| v >= 1)
                     .unwrap_or(8);
             }
+            "--sparse-allow-nope" => sparse.allow_nope = true,
             "--kv-cache-mib" => {
                 i += 1;
                 sparse.kv_cache_mib = args
@@ -687,6 +694,10 @@ pub(crate) fn run_wrapper(args: &[String]) {
     }
 
     let engine = engine_override.unwrap_or_else(|| detect_engine(child_cmd));
+    if sparse.allow_nope && !sparse.enabled {
+        eprintln!("shardiokv run: --sparse-allow-nope requires --sparse");
+        std::process::exit(2);
+    }
     if sparse.enabled && engine != EngineKind::Vllm {
         eprintln!(
             "shardiokv run: --sparse is currently supported for vLLM (detected engine: {})",
