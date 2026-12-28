@@ -101,6 +101,12 @@ pub(crate) fn run_usage() -> &'static str {
        --per-salt-mib <N>            Synchronous per-salt quota cap in MiB\n\
        --l2-dir <path>               Optional L2 NVMe spillover directory\n\
        --l2-max-mib <N>              Optional cap on L2 NVMe directory usage in MiB\n\
+       --l2-durable                  Persist L2 .skv files and atomic manifest across restarts\n\
+       --peer-listen <ip:port>       Optional TCP address to serve compressed chunks to peer daemons\n\
+       --peer <host:port>            Peer daemon TCP address (repeatable)\n\
+       --peer-token-file <path>      Optional 0600 cluster token file for peer TCP auth\n\
+       --peer-timeout-ms <N>         Per-RPC peer TCP timeout in milliseconds (default: 2000)\n\
+       --no-peer-promote             Do not copy remote peer hits into local L1/L2\n\
        --kvtc-calib <path>           Path to .skvcalib file (required for --codec kvtc)\n\
        --kvtc-device <mode>          auto | cpu | cuda (default: auto)\n\
        --head-dim <N>                Default KV head dimension (default: 128)\n\
@@ -455,6 +461,12 @@ pub(crate) fn run_wrapper(args: &[String]) {
     let mut per_salt_mib: Option<u64> = None;
     let mut l2_dir: Option<PathBuf> = None;
     let mut l2_max_mib: Option<u64> = None;
+    let mut l2_durable = false;
+    let mut peer_listen: Option<String> = None;
+    let mut peers: Vec<String> = Vec::new();
+    let mut peer_token_file: Option<PathBuf> = None;
+    let mut peer_timeout_ms: u64 = 2000;
+    let mut peer_promote = true;
     let mut kvtc_calib_path: Option<PathBuf> = None;
     let mut kvtc_use_gpu = true;
     let mut head_dim: usize = 128;
@@ -550,6 +562,26 @@ pub(crate) fn run_wrapper(args: &[String]) {
                 i += 1;
                 l2_max_mib = args.get(i).and_then(|s| s.parse().ok());
             }
+            "--l2-durable" => l2_durable = true,
+            "--peer-listen" => {
+                i += 1;
+                peer_listen = args.get(i).cloned();
+            }
+            "--peer" => {
+                i += 1;
+                if let Some(addr) = args.get(i) {
+                    peers.push(addr.clone());
+                }
+            }
+            "--peer-token-file" => {
+                i += 1;
+                peer_token_file = args.get(i).map(PathBuf::from);
+            }
+            "--peer-timeout-ms" => {
+                i += 1;
+                peer_timeout_ms = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(2000);
+            }
+            "--no-peer-promote" => peer_promote = false,
             "--kvtc-calib" => {
                 i += 1;
                 kvtc_calib_path = args.get(i).map(PathBuf::from);
@@ -790,6 +822,16 @@ pub(crate) fn run_wrapper(args: &[String]) {
             })
         };
 
+        let peer_token_hex = peer_token_file.map(|p| {
+            fs::read_to_string(&p)
+                .unwrap_or_else(|e| {
+                    eprintln!("failed to read peer token file {}: {e}", p.display());
+                    std::process::exit(1);
+                })
+                .trim()
+                .to_owned()
+        });
+
         let cfg = DaemonConfig {
             socket_path: socket_path.clone(),
             launch_token_hex,
@@ -797,6 +839,7 @@ pub(crate) fn run_wrapper(args: &[String]) {
             per_salt_quota_bytes: per_salt_mib.map(|m| m * 1024 * 1024),
             l2_dir,
             l2_max_bytes: l2_max_mib.map(|m| m * 1024 * 1024),
+            l2_durable,
             retention,
             codec,
             head_dim,
@@ -804,6 +847,11 @@ pub(crate) fn run_wrapper(args: &[String]) {
             slot_bytes,
             kvtc_calib_path,
             kvtc_use_gpu,
+            peer_listen,
+            peers,
+            peer_token_hex,
+            peer_timeout_ms,
+            peer_promote,
         };
         let srv = ShardioKvServer::start(cfg).unwrap_or_else(|e| {
             eprintln!("shardiokv run: failed to start managed daemon: {e}");

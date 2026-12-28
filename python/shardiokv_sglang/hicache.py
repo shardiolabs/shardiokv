@@ -58,6 +58,10 @@ class ShardioHiCacheStorage(HiCacheStorage):
         n_kv_heads: int = 8,
         preferred_codec: str = "TurboQuant35",
         cache_salt: bytes = b"",
+        tp_size: Optional[int] = None,
+        tp_rank: Optional[int] = None,
+        pp_size: Optional[int] = None,
+        pp_rank: Optional[int] = None,
     ):
         _ = dynamic_kwargs
         extra = (getattr(storage_config, "extra_config", None) or {}) if storage_config else {}
@@ -78,32 +82,98 @@ class ShardioHiCacheStorage(HiCacheStorage):
         self.default_salt = raw_salt.encode("utf-8") if isinstance(raw_salt, str) else bytes(raw_salt)
         self.mem_pool_host: Optional[Any] = None
 
-        self.layout = {
-            "engine_kind": "sglang",
-            "dtype": str(extra.get("dtype", "bf16")),
-            "layout_tag": "HICACHE_PAGE",
-            "tp_size": int(getattr(storage_config, "tp_size", 1)) if storage_config else 1,
-            "kv_rank": int(getattr(storage_config, "tp_rank", 0)) if storage_config else 0,
-            "head_dim": self.head_dim,
-            "n_kv_heads": self.n_kv_heads,
-        }
-        self.layout_digest = hashlib.sha256(
-            repr(sorted(self.layout.items())).encode("utf-8")
-        ).digest()
+        resolved_tp_size = max(
+            1,
+            int(
+                tp_size
+                if tp_size is not None
+                else extra.get(
+                    "tp_size",
+                    getattr(storage_config, "tp_size", 1) if storage_config else 1,
+                )
+            ),
+        )
+        resolved_tp_rank = max(
+            0,
+            int(
+                tp_rank
+                if tp_rank is not None
+                else extra.get(
+                    "tp_rank",
+                    getattr(storage_config, "tp_rank", 0) if storage_config else 0,
+                )
+            ),
+        )
+        resolved_pp_size = max(
+            1,
+            int(
+                pp_size
+                if pp_size is not None
+                else extra.get(
+                    "pp_size",
+                    getattr(storage_config, "pp_size", 1) if storage_config else 1,
+                )
+            ),
+        )
+        resolved_pp_rank = max(
+            0,
+            int(
+                pp_rank
+                if pp_rank is not None
+                else extra.get(
+                    "pp_rank",
+                    getattr(storage_config, "pp_rank", 0) if storage_config else 0,
+                )
+            ),
+        )
+        self.tp_size = resolved_tp_size
+        self.kv_rank = resolved_tp_rank
+        self.pp_size = resolved_pp_size
+        self.pp_rank = resolved_pp_rank
+        self.dtype = str(extra.get("dtype", "bf16"))
+
+        self.layout = self._build_layout(self.kv_rank, self.pp_rank)
+        self.layout_digest = self._layout_digest_for_rank(self.kv_rank, self.pp_rank)
+
+        engine_tag = f"sglang:{model}:tp{self.kv_rank}of{self.tp_size}"
+        if self.pp_size > 1:
+            engine_tag = f"{engine_tag}:pp{self.pp_rank}of{self.pp_size}"
 
         self._lock = threading.Lock()
         self._fail_open_warnings = 0
         self.client = ShardioKvClient(sock, tok, timeout_s=60.0)
         self.hello_ack = self.client.hello(
-            engine_id=f"sglang:{model}",
+            engine_id=engine_tag,
             layout=self.layout,
             preferred_codec=self.preferred_codec,
         )
         self._pool_id = 101
         self._pool: Optional[MemfdPool] = MemfdPool(
-            self.pool_slots, self.slot_bytes, name="shardiokv_sglang_slab"
+            self.pool_slots,
+            self.slot_bytes,
+            name=f"shardiokv_sglang_tp{self.kv_rank}_slab",
         )
         self.client.register_memfd_pool(self._pool_id, self._pool)
+
+    def _build_layout(self, kv_rank: int, pp_rank: int = 0) -> dict:
+        layout_tag = (
+            "HICACHE_PAGE"
+            if self.pp_size <= 1
+            else f"HICACHE_PAGE:pp{int(pp_rank)}of{self.pp_size}"
+        )
+        return {
+            "engine_kind": "sglang",
+            "dtype": self.dtype,
+            "layout_tag": layout_tag,
+            "tp_size": self.tp_size,
+            "kv_rank": int(kv_rank),
+            "head_dim": self.head_dim,
+            "n_kv_heads": self.n_kv_heads,
+        }
+
+    def _layout_digest_for_rank(self, kv_rank: int, pp_rank: int = 0) -> bytes:
+        layout = self._build_layout(kv_rank, pp_rank)
+        return hashlib.sha256(repr(sorted(layout.items())).encode("utf-8")).digest()
 
     def _ensure_pool_for_page_bytes(self, page_bytes: int) -> int:
         """Resize/re-register the memfd pool cleanly if SGLang's page size differs from default slot_bytes."""
@@ -123,7 +193,11 @@ class ShardioHiCacheStorage(HiCacheStorage):
         self.slot_bytes = page_bytes
         slots = max(4, min(32, (64 * 1024 * 1024) // max(page_bytes, 1)))
         self.pool_slots = slots
-        self._pool = MemfdPool(self.pool_slots, self.slot_bytes, name="shardiokv_sglang_slab")
+        self._pool = MemfdPool(
+            self.pool_slots,
+            self.slot_bytes,
+            name=f"shardiokv_sglang_tp{self.kv_rank}_slab",
+        )
         self.client.register_memfd_pool(self._pool_id, self._pool)
         return 1
 
@@ -149,17 +223,65 @@ class ShardioHiCacheStorage(HiCacheStorage):
                 return "SinkTailVerbatim"
         return "AttentionKv"
 
-    def _key_bytes(self, key: str, salt: Optional[bytes] = None) -> List[int]:
+    def _key_bytes(
+        self,
+        key: str,
+        salt: Optional[bytes] = None,
+        layout_digest: Optional[bytes] = None,
+    ) -> List[int]:
         eff_salt = self.default_salt if salt is None else salt
+        eff_layout = self.layout_digest if layout_digest is None else layout_digest
         h = hashlib.sha256()
         h.update(b"shardiokv:sglang:v1")
         h.update(self.model_digest)
-        h.update(self.layout_digest)
+        h.update(eff_layout)
         h.update(self.preferred_codec.encode("utf-8"))
         h.update(key.encode("utf-8"))
         h.update(b"\x00")
         h.update(eff_salt)
         return list(h.digest())
+
+    def batch_exists_all_ranks(
+        self,
+        keys: Sequence[str],
+        *,
+        salt: Optional[bytes] = None,
+    ) -> int:
+        """Return longest contiguous prefix present across ALL TP/PP ranks."""
+        if not keys:
+            return 0
+        digests = [
+            self._layout_digest_for_rank(r, p)
+            for p in range(self.pp_size)
+            for r in range(self.tp_size)
+        ]
+        n_keys = len(keys)
+        flat = [self._key_bytes(k, salt=salt, layout_digest=ld) for ld in digests for k in keys]
+        try:
+            with self._lock:
+                present = self.client.batch_exists(flat)
+        except Exception as exc:
+            self._warn_fail_open("batch_exists_all_ranks", exc)
+            return 0
+        n_ranks = len(digests)
+        hits = 0
+        for idx in range(n_keys):
+            if all(present[r * n_keys + idx] for r in range(n_ranks)):
+                hits += 1
+            else:
+                break
+        return hits
+
+    def locate(self, keys: Sequence[str], *, salt: Optional[bytes] = None) -> List[dict]:
+        """Query per-node prefix locality across local and configured peer daemons."""
+        if not keys:
+            return []
+        try:
+            with self._lock:
+                return self.client.locate([self._key_bytes(k, salt=salt) for k in keys])
+        except Exception as exc:
+            self._warn_fail_open("locate", exc)
+            return []
 
     def _tensor_to_bytes(self, value: Any) -> bytes:
         if isinstance(value, (bytes, bytearray, memoryview)):
@@ -329,9 +451,9 @@ class ShardioHiCacheStorage(HiCacheStorage):
             out.append(self.get(k, target_location=tgt))
         return out
 
-    def clear(self) -> None:
+    def clear(self, *, propagate: bool = False) -> None:
         with self._lock:
-            self.client.purge_salt(self.default_salt)
+            self.client.purge_salt(self.default_salt, propagate=propagate)
 
     def close(self) -> None:
         with self._lock:

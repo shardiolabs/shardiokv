@@ -91,6 +91,14 @@ pub enum WireRequest {
     },
     Purge {
         scope: PurgeScope,
+        /// When true and multi-node peers are configured, propagate purge to all peers synchronously.
+        #[serde(default)]
+        propagate: bool,
+    },
+    /// Query KV-cache prefix locality across the local daemon and all configured peer daemons.
+    /// Used by routers / Keystone to route requests to the node with the longest warm prefix.
+    Locate {
+        keys: Vec<ChunkKey>,
     },
     /// Phase 2 sparse offload: index cold blocks with `DC-Box` (`B=16`) and store compressed.
     SparseAppendBlocks {
@@ -145,6 +153,24 @@ pub enum WireRequest {
     Metrics,
 }
 
+/// Per-node prefix match summary returned by `WireRequest::Locate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodePrefixMatch {
+    /// `"local"` for this daemon, or the configured peer address (e.g. `"10.0.0.2:7755"`).
+    pub node_id: String,
+    /// Length of the longest contiguous matching prefix starting at `keys[0]`.
+    pub matched_prefix_chunks: u32,
+    /// Total number of requested keys present on this node (contiguous or non-contiguous).
+    pub total_present_chunks: u32,
+    /// Whether this node answered cleanly within the peer timeout (`true` for local).
+    #[serde(default = "default_true")]
+    pub reachable: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Content-free daemon metrics exported to Keystone and operators.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ShardioKvMetrics {
@@ -159,6 +185,18 @@ pub struct ShardioKvMetrics {
     pub quota_rejections_total: u64,
     pub encode_p50_us: u64,
     pub decode_p50_us: u64,
+    #[serde(default)]
+    pub l2_durable_recovered_chunks: u64,
+    #[serde(default)]
+    pub peer_hits: u64,
+    #[serde(default)]
+    pub peer_misses: u64,
+    #[serde(default)]
+    pub peer_bytes_received: u64,
+    #[serde(default)]
+    pub peer_errors: u64,
+    #[serde(default)]
+    pub peers_configured: u32,
 }
 
 /// Control-plane responses returned by `shardiokv`.
@@ -170,12 +208,17 @@ pub enum WireResponse {
         active_codec: CodecId,
         l1_capacity_bytes: u64,
         l2_enabled: bool,
+        #[serde(default)]
+        l2_durable: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         calib_digest: Option<Digest32>,
     },
     Ok,
     ExistsResult {
         present: Vec<bool>,
+    },
+    LocateResult {
+        nodes: Vec<NodePrefixMatch>,
     },
     SaveComplete {
         raw_bytes: u64,

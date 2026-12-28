@@ -44,8 +44,15 @@ The daemon computes the SHA-256 digest of the `.skvcalib` file and returns it in
 
 ---
 
-## Sizing L1 DRAM and L2 NVMe
+## Sizing L1 DRAM, Durable L2 NVMe, and Multi-Node Peer Pools
 
 - **`--l1-mib <N>`**: Hard cap on compressed bytes held in L1 DRAM (true LRU eviction, protected by a 5-second `BatchExists → StartLoad` pin lease so an evicted chunk is never dropped mid-fetch).
 - **`--per-salt-mib <N>`**: Optional hard cap per `cache_salt` so no single tenant can evict another tenant's hot prefix cache.
-- **`--l2-dir <path>` + `--l2-max-mib <N>`**: Optional L2 NVMe spillover. Evicted L1 chunks spill atomically (`temp + rename`, mode `0600`) with `POSIX_FADV_DONTNEED` to avoid polluting the Linux page cache. Orphan temporary files are swept automatically on daemon startup.
+- **`--l2-dir <path>` + `--l2-max-mib <N>`**: Optional L2 NVMe spillover. Evicted L1 chunks spill atomically (`temp + rename`, mode `0600`) with `POSIX_FADV_DONTNEED` to avoid polluting the Linux page cache. Without `--l2-durable`, `.skv` files are swept on daemon startup.
+- **`--l2-durable`**: Opt-in restart persistence for standard L2 (requires `--l2-dir`, refused under `--retention zero`). Maintains an atomic `0600` `manifest.v1.json` in `--l2-dir`, flushes hot L1 chunks to L2 on graceful `SIGTERM`/`SIGINT` shutdown, verifies BLAKE3 payload integrity on every L2 read (evicting corrupt files cleanly), and sweeps orphaned `.skv` / `.tmp` files on startup while honoring `--l2-max-mib` and `--per-salt-mib`.
+- **Multi-Node Peer KV Pool (`--peer-listen` / `--peer`)**: Opt-in peer mesh across `shardiokv` daemons (single-host daemons open zero network sockets unless `--peer-listen` is configured).
+  - `--peer-listen <ip:port>`: Serve compressed `EncodedChunk`s over authenticated TCP to peer daemons.
+  - `--peer <host:port>` (repeatable): Peer daemons queried in parallel on local `BatchExists`/`StartLoad` misses (fail-open under `--peer-timeout-ms`, default `2000`). Compressed bytes travel directly over TCP and are promoted into local L1/L2 unless `--no-peer-promote` is set.
+  - `--peer-token-file <path>`: Optional `0600` shared cluster token file (defaults to `--token-file`).
+  - `shardiokv purge ... --propagate`: Synchronously fans out salt, model, or full purges across all configured peers.
+  - `Locate` RPC (`client.locate(keys)`): Returns per-node contiguous prefix match lengths across `"local"` and every peer for KV-aware routing.
