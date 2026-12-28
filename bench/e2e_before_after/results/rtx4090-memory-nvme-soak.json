@@ -1,0 +1,49 @@
+{
+  "hardware": "RTX 4090 Laptop (16 GiB)",
+  "engine": "vLLM 0.36.0 (--max-num-batched-tokens 2048 --no-enable-prefix-caching --enforce-eager)",
+  "model": "Qwen/Qwen3-0.6B",
+  "chunked_prefill_8k": {
+    "tokens": 8007,
+    "cold_ttft_s": 4.3602,
+    "warm_ttft_s": 3.0196,
+    "hits": 868,
+    "l2_reads": 800,
+    "cold_needle_ok": true,
+    "warm_needle_ok": true
+  },
+  "soak_16_tenants_l1_16mib_l2_128mib": {
+    "vram_boot_mib": 5515,
+    "vram_min_mib": 5627,
+    "vram_max_mib": 5627,
+    "vram_growth_mib": 112,
+    "max_l1_mib": 15.94,
+    "max_l2_mib": 511.89,
+    "rss_first_half_max_mib": 183.33,
+    "rss_second_half_max_mib": 170.14,
+    "total_spills": 14688,
+    "total_evictions": 12687
+  },
+  "nvme_replays": [
+    {
+      "salt": "soak-tenant-14",
+      "ttft_s": 2.8701,
+      "needle_ok": true,
+      "hit_delta": 868,
+      "l2_read_delta": 868
+    },
+    {
+      "salt": "soak-tenant-15",
+      "ttft_s": 2.973,
+      "needle_ok": true,
+      "hit_delta": 868,
+      "l2_read_delta": 800
+    }
+  ],
+  "post_purge": {
+    "l1_bytes": 0,
+    "l2_bytes": 0,
+    "skv_files_remaining": 0,
+    "rss_before_mib": 193.37,
+    "rss_after_mib": 114.07
+  }
+}

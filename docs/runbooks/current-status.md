@@ -6,6 +6,22 @@ live under [docs/changes/](../changes/README.md).
 **CPU and synthetic unit tests are not live GPU qualification.** Every item
 below states explicitly what was proved live on GPU vs. unit-tested.
 
+## 0.6.0 High-Throughput Data Plane, Durable L2, Multi-Node Peer Pool & Live `TP=2`/`PP=2` Qualification — 2026-12-28
+
+### Live-GPU Verified (`RTX 4090 Laptop` & `1× / 2× GB10 121 GiB`, `vLLM 0.35.0–0.36.0`)
+- **High-throughput vLLM data plane + zero-copy `Arc<Vec<u8>>` L1 arena + parallel direct-into-`memfd` decode + fast Rust codecs (`#11`):**
+  - **GB10 `Muse-Glimmer-1.5-30B-fp8` (`vLLM 0.35.0`, `27,960` tok, 5×28K = `139.8K` tok, `SupportsHMA`):** Stock `19.33 s` cold / `19.38–19.42 s` warm → `Passthrough` **`0.296–0.326 s`** warm (`65.4×` vs stock, `0.372 s` post-restart, exact recall); `Fp8E4m3` (`1.95×`) **`19.33 s` cold (`+0.00 s` overhead) / `0.310–0.319 s` warm (`62.6×` vs stock, `0.346 s` post-restart, `decode p50 = 37 µs`, exact recall, `4,405 MiB` vs `7,210 MiB` 5×28K RSS)**; `TurboQuant35` (`4.14×`, `2,191 MiB` 5×28K RSS) `19.21 s` cold / `0.344–0.350 s` warm / `0.365 s` post-restart and **`0.445 s`** post-`SIGTERM` durable NVMe L2 (`1,729/1,729` parallel NVMe reads, `43.6×` vs stock; Turn 1 exact, Turn 2 missed on raw completion under 3.5-bit lossy quantization on NoPE `head_dim=512`). Receipt: `bench/e2e_before_after/results/gb10-muse-glimmer-15-30b-v060.json`.
+  - **RTX 4090 Laptop `Qwen/Qwen3-0.6B` (`vLLM 0.36.0`, `7,944` tok) apples-to-apples vs. `LMCache 0.6.0rc2 MP`:** Stock `0.279 s` cold / `0.241–0.252 s` warm; LMCache MP (`3,142 MiB` boot / `4,987 MiB` loaded RSS) `0.293 s` cold / `0.147–0.149 s` warm (`0.292 s` post-restart); Shardio KV `Fp8E4m3` (`3.96 MiB` boot / `2,280 MiB` 4×8K RSS) `0.454 s` cold / **`0.164–0.194 s` warm (`1.47×` vs stock, `0.182 s` post-restart, `decode p50 = 0.95 ms`)**; `Passthrough` `0.684 s` cold / **`0.173–0.201 s` warm (`0.181 s` post-restart)**; `TurboQuant35` (`3.86×`, `1,241 MiB` 4×8K RSS) `0.421 s` cold / `0.346–0.380 s` warm. Receipt: `bench/e2e_before_after/results/rtx4090-shardiokv-vs-lmcache-060rc2.json`.
+- **Two-host GB10 durable L2, peer KV pool, `TP=2`, and `PP=2` qualification (`#9`, `Qwen/Qwen3-4B`, `vLLM 0.35.0`, `11,992` tok, `200 GbE`):**
+  - Durable L2 (`--l1-mib 16 --l2-durable`, `SIGTERM` + restart): `1,656/1,656` chunks (`415.72 MiB`) recovered, `21.11 s → 6.61 s` (`3.20×`), exact needle.
+  - Two-host peer pool: `1,656` remote hits (`415.72 MiB` transferred & promoted), `7.04 s → 4.36 s` (`1.61×`), `0` cross-tenant hits, `purge --propagate` freed `3,312` chunks across both hosts (`0` post-purge hits), exact needle.
+  - Two-host `TP=2`: exact 50/50 shard split (`211.04 MiB` / `1,656` hits per host), `3.42 s → 2.92 s` (`1.17×`), exact needle.
+  - Two-host `PP=2`: exact 50/50 stage split (`110.82 MiB` / `414` hits per host), `3.51 s → 3.39 s` (`1.03×`), exact needle. Receipt: `bench/e2e_before_after/results/gb10-two-host-v060-qual.json`.
+- **RTX 4090 Laptop chunked prefill & 16-tenant NVMe/RSS soak (`#10`, `vLLM 0.36.0`, `Qwen/Qwen3-0.6B`, `--max-num-batched-tokens 2048`, `--l1-mib 16 --l2-max-mib 512 --l2-durable`):**
+  - 4-step 8,007-tok chunked prefill cached `868/868` chunks (`4.36 s → 3.02 s`, `800` parallel NVMe reads, exact needle); 16-tenant churn (`14,688` spills, `12,687` evictions) held GPU VRAM flat at `5,627 MiB` (`109 MiB` idle on shutdown), `L1 = 15.94/16 MiB`, `L2 = 511.89/512 MiB`, bounded daemon RSS (`183.3 → 170.1 MiB`, `114.1 MiB` after `purge --all` with `0` `.skv` left), and `868/868` post-churn NVMe replay hits (`2.87 s` / `2.97 s`, exact needle). Receipt: `bench/e2e_before_after/results/rtx4090-memory-nvme-soak.json`.
+- **Documentation & release guard (`#7`, `#8`):** Shipped engineering-first README/Quickstart/benchmarks rewrite and automated `scripts/check-release-docs.sh` CI guard.
+- **Still pending live GPU qualification:** SGLang multi-rank `TP >= 2` (`batch_exists_all_ranks()` / `locate()`), live TensorFold/TensorRT-LLM/MLX GPU runs, and live two-host `PP >= 2` re-check under multi-step chunked prefill microbatches.
+
 ## 0.5.0 Native vLLM Constant-VRAM Sparse Offload (`shardiokv run --sparse`) & 27B–32B GB10 Qualification — 2026-12-27
 
 ### Live-GPU Verified (`RTX 4090 Laptop` & `GB10 121 GiB`, `vLLM 0.35.0–0.36.0`)

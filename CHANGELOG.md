@@ -2,6 +2,36 @@
 
 All notable changes to `shardiokv` are documented in this file.
 
+## [0.6.0] - 2026-12-28
+
+### Added
+- **Durable L2 cache persistence (`--l2-durable`)**:
+  - Standard L2 `.skv` files now survive graceful `shardiokv serve` restarts via an O(1) append-only WAL (`manifest.v2.wal`, 64-spill `Put` group-sync with immediate `Del` sync and fail-closed mid-WAL verification) and BLAKE3-checksummed fixed-width binary snapshot (`manifest.v2.bin`, bounded at 250,000 L2 entries via LRU eviction), with quiesced deadline-bounded shutdown flushing (`TimeoutStopSec=60s`), `O_NOFOLLOW` + BLAKE3 read integrity checks, fail-closed snapshot recovery, and `--retention zero` enforcement.
+- **Opt-in multi-node peer KV pool (`--peer-listen`, `--peer`, `--peer-token-file`, `--peer-timeout-ms`, `--no-peer-promote`)**:
+  - Connect multiple `shardiokv` daemons over an authenticated TCP mesh (for trusted private networks or tunnels; single-host daemons open zero network sockets by default) with split `Exists`/`Get` deadlines, per-peer failure cooldowns, fallback owners, verified remote promotion fenced against concurrent purges, propagated purges (`shardiokv purge --propagate`) with explicit `failed_peers` reporting, and non-pinning per-node prefix affinity via `Locate`.
+- **Multi-rank `TP >= 2` and `PP >= 2` support**:
+  - `ShardioKVConnector` resolves distributed TP/PP ranks (failing fast on multi-rank workers rather than aliasing rank 0), mirrors vLLM's `get_pp_indices` (including `VLLM_PP_LAYER_PARTITION`), probes stage-owned layers across all `(pp_rank, tp_rank)` shards, intersects full-attention, SWA, recurrent (GDN/Mamba/PLE), and indexer constraints simultaneously, and reports load failures via `get_block_ids_with_load_errors()` (single-group) or async `KVConnectorTransferResults.failed_recving` (multi-group hybrid models) while suppressing delta saves on failed synchronous loads.
+  - `ShardioHiCacheStorage` adds multi-rank keying, `batch_exists_all_ranks()`, and `locate()`.
+- **Automated release docs sync guard (`scripts/check-release-docs.sh`)**:
+  - Enforces exact version parity across `Cargo.toml`, `pyproject.toml`, `README.md`, public guides, `CHANGELOG.md`, `docs/runbooks/current-status.md`, and `docs/operations/release-notes-<version>.md` in CI.
+
+### Performance
+- **High-throughput vLLM data plane**:
+  - Replaced `O(L × C²)` per-token Python `struct.pack` hashing with `O(N)` chained prefix digests (`compute_prefix_token_digests` + `derive_chunk_key_from_prefix_digest`, `~15.0 s → ~3 ms` at 28K × 52 layers) and C-speed `array("I")` packing in `derive_chunk_key`.
+  - Added best-effort CUDA host pinning (`MemfdPool.pin_cuda()` via stdlib `ctypes` `cudaHostRegister`, `10.8 GB/s` H2D on RTX 4090 Laptop with zero compiled PyTorch extensions), zero-copy `torch.frombuffer` views, GPU-side pack/unpack, direct GPU-to-GPU transfers for `CudaIpcPool`, a dedicated CUDA copy stream + secondary UDS I/O worker for double-buffered async save and pipelined load, and removal of redundant live-mode `WaitLayer`/`WaitSave(0)` roundtrips.
+- **Zero-copy L1 arena, lock-free parallel NVMe L2, and fast Rust codecs**:
+  - Stored L1 payloads in `Arc<Vec<u8>>` (`SharedEncodedChunk`), eliminated per-chunk `1 MiB` `mmap`/`munmap` output allocations via pairwise-disjoint parallel Rayon `decode_slice_into` directly into `memfd`, parallelized `StartSave` `memfd` gathers off the mutex with zero-clone `Passthrough` (`encode_with_codec_owned`), and made local `StartLoad` NVMe L2 reads lock-free and parallel.
+  - Added a 256-entry `Fp8E4m3` decode LUT (`14.97 ms → 0.95 ms` on RTX 4090, `37 µs` on GB10) and vectorized `TurboQuant35`/`TurboQuant25` (`as_chunks` unscaled FWHT, fused scaling, branchless quantization, `~4×` faster).
+  - Added throttled Linux glibc `malloc_trim(0)`, throttled read-lease pruning, and `process_rss_bytes`, `l2_spills_total`, and `l2_reads_total` in `shardiokv status`.
+- **Full prompt caching under vLLM chunked prefill & `PP >= 2` microbatches**:
+  - `ShardioKVConnector` continues saving across `scheduled_cached_reqs`, preserves load/salt state across same-step preemption resume, fails closed on unknown tenant salt, and cleans up all per-request scheduler state on finish/abort/preemption.
+
+### Live GPU Verification (`RTX 4090 Laptop` & `1× / 2× GB10 121 GiB`, `vLLM 0.35.0–0.36.0`)
+- **GB10 `Muse-Glimmer-1.5-30B-fp8` (`vLLM 0.35.0`, `27,960` tok, HMA):** Stock `19.33 s` cold / `19.38–19.42 s` warm → `Passthrough` **`0.296–0.326 s`** (`65×`, exact recall); `Fp8E4m3` (`1.95×`) **`19.33 s` cold (`+0.00 s`) / `0.310–0.319 s` warm (`63×`, exact recall, `37 µs` decode p50)**; `TurboQuant35` (`4.14×`, `2.14 GiB` vs `7.04 GiB` 5×28K RSS) `0.344–0.350 s` warm and **`0.445 s`** post-`SIGTERM` durable NVMe L2 (`44×`, `1,729` parallel NVMe reads; Turn 1 exact, Turn 2 missed on raw completion under 3.5-bit lossy quantization on NoPE `head_dim=512`).
+- **RTX 4090 Laptop `Qwen/Qwen3-0.6B` (`vLLM 0.36.0`, `7,944` tok) vs. `LMCache 0.6.0rc2 MP`:** Stock `0.241–0.252 s` warm; LMCache MP (`3.07 GiB` boot / `4.87 GiB` loaded RSS) `0.147–0.149 s` warm (`0.292 s` post-restart); Shardio KV `Fp8E4m3` (`3.96 MiB` boot / `2.23 GiB` 4×8K RSS) **`0.164–0.194 s`** warm (`1.47×` vs stock) and **`0.182 s`** post-restart (`1.61×` faster than LMCache); `Passthrough` **`0.173–0.201 s`** warm (`0.181 s` post-restart); `TurboQuant35` (`3.86×`, `1.21 GiB` 4×8K RSS) `0.421 s` cold / `0.346–0.380 s` warm.
+- **2× GB10 `Qwen/Qwen3-4B` (`vLLM 0.35.0`, `11,992` tok, `200 GbE`):** Durable L2 `SIGTERM` restart (`1,656/1,656` recovered, `21.11 s → 6.61 s`), two-host peer pool (`7.04 s → 4.36 s`, `purge --propagate` cleared `3,312` chunks), two-host `TP=2` (`3.42 s → 2.92 s`), and two-host `PP=2` (`3.51 s → 3.39 s`), all exact needle recall.
+- **RTX 4090 Laptop 16-tenant NVMe/RSS soak (`vLLM 0.36.0`, `Qwen/Qwen3-0.6B`, `--l1-mib 16 --l2-max-mib 512 --l2-durable`):** 4-step 8,007-tok chunked prefill `4.36 s → 3.02 s` (`868/868` hits), 16-tenant churn (`14,688` spills, `12,687` evictions) held GPU VRAM flat at `5,627 MiB` and daemon RSS bounded (`183 → 170 MiB`, `114 MiB` after `purge --all` with `0` `.skv` files remaining), exact needle recall.
+
 ## [0.5.0] - 2026-12-27
 
 ### Added

@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "shardiokv-capi"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "libc",
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "shardiokv-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "serde",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "shardiokv-daemon"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "flate2",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "shardiokv-ipc"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "libc",
  "thiserror",
