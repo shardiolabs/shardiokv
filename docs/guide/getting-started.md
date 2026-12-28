@@ -98,11 +98,11 @@ shardiokv proxy \
   --salt-from-bearer
 ```
 
-Verify cold-restart persistence:
+Verify cold-restart persistence (use non-streaming `"stream": false` so buffered save headers and `timings.cache_n` appear directly in the response):
 
-1. Send a `/v1/chat/completions` request to `http://127.0.0.1:8080` with `Authorization: Bearer tenant-a` and a long system message (`>= 128` bytes; ~1,500+ tokens recommended). Response headers show `X-Shardio-Cache-Status: MISS` and `X-Shardio-Cache-Saved: 1`.
+1. Send a non-streaming `/v1/chat/completions` request to `http://127.0.0.1:8080` with `Authorization: Bearer tenant-a` and a long system message (`>= 128` bytes; ~1,500+ tokens recommended). Response headers show `X-Shardio-Cache-Status: MISS` and `X-Shardio-Cache-Saved: 1` (confirming the buffered save succeeded).
 2. Kill and restart **only `llama-server`** in Terminal 2.
-3. Repeat with a new user turn under the same system message and Bearer header. Response headers show **`X-Shardio-Cache-Status: HIT`** and `timings.cache_n > 0`.
+3. Repeat with a new user turn under the same system message and Bearer header (`"stream": false`). Response headers show **`X-Shardio-Cache-Status: HIT`** and the JSON response body shows `timings.cache_n > 0`.
 4. Scrape Prometheus metrics at `http://127.0.0.1:8080/shardiokv/metrics`.
 
 ### `X-Shardio-Cache-Status` Headers
@@ -121,7 +121,7 @@ Verify cold-restart persistence:
 | Goal | Command | Key Behavior & Limits |
 |---|---|---|
 | Ephemeral external cache (vLLM / SGLang) | `shardiokv run -- vllm serve ...` | Private daemon exits with engine; zero cross-restart persistence. |
-| Persistent cache across engine restarts | `shardiokv serve` + `shardiokv run --attach -- ...` | Survives engine restarts while daemon runs; daemon restart clears L1 and L2 spill files. |
+| Persistent cache across engine restarts | `shardiokv serve` + `shardiokv run --attach -- ...` | Survives engine restarts while daemon runs; daemon restart clears L1 and standard L2 `.skv` spill files. |
 | Bounded active GPU KV on long contexts (vLLM only) | `shardiokv run --sparse --l2-dir /path/on/nvme -- vllm serve ...` | Separate `CUSTOM` backend; **disables prefix caching** (no cross-request reuse); approximate retrieval with latency/recall tradeoffs. Pass `--l2-dir` on local NVMe/SSD so cold `.sseg` files do not land on tmpfs. |
 | Zero-Python `llama.cpp` slot persistence | `shardiokv serve --codec passthrough` + `shardiokv proxy --engine llamacpp` | Restores opaque slot snapshots across `llama-server` restarts. |
 | Per-tenant `cache_salt` from API keys (vLLM) | `shardiokv proxy --engine vllm --salt-from-bearer` | Derives a BLAKE3 `cache_salt` from `Authorization: Bearer <key>`. Cache namespace isolation only — authenticate clients upstream. |
