@@ -493,6 +493,14 @@ impl ShardioKvServer {
             ));
         }
 
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        unsafe {
+            // Keep typical 128 KiB–2 MiB KV chunk buffers in glibc's thread-local arenas rather
+            // than hitting per-chunk kernel mmap()/munmap() + TLB shootdowns across Rayon threads.
+            // `KvArena::maybe_trim_allocator` calls `malloc_trim(0)` on L1->L2 spill and Purge.
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 4 * 1024 * 1024);
+        }
+
         if let Some(parent) = cfg.socket_path.parent() {
             fs::create_dir_all(parent)?;
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
@@ -772,6 +780,7 @@ fn handle_connection(
                             l2_enabled: shared.cfg.l2_dir.is_some(),
                             l2_durable: shared.cfg.l2_durable,
                             calib_digest: shared.kvtc.as_ref().map(|k| k.calib_digest()),
+                            hex_keys: true,
                         },
                     )?;
                 }
@@ -925,7 +934,8 @@ fn dispatch(
             }
 
             // 1. Gather raw bytes out of memfd in parallel off the mutex so the caller can reuse
-            //    slots immediately after `StartSave` returns `Ok`.
+            //    slots immediately after `StartSave` returns `Ok`, then run codec compression +
+            //    arena insertion asynchronously in `rayon::spawn`.
             enum GatherPlan {
                 Memfd {
                     tr: shardiokv_core::TransferSpec,

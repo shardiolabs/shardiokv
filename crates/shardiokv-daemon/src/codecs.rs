@@ -30,12 +30,12 @@ const LLOYD_THRESH_3B: [f32; 7] = [
 ];
 
 /// Fast BF16 (u16) <-> f32 helpers.
-#[inline]
+#[inline(always)]
 fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
 }
 
-#[inline]
+#[inline(always)]
 fn f32_to_bf16(v: f32) -> u16 {
     let bits = v.to_bits();
     // Round-to-nearest-even for BF16
@@ -512,7 +512,7 @@ fn unpack_2bit(bytes: &[u8], out: &mut [u8]) {
 }
 
 /// Fast IEEE-like FP8 E4M3FN conversion (`[-448.0, 448.0]`, bias=7, no Inf, 0x7F/0xFF = NaN).
-#[inline]
+#[inline(always)]
 fn f32_to_fp8_e4m3(x: f32) -> u8 {
     if !x.is_finite() {
         return 0;
@@ -611,27 +611,34 @@ impl KvCodec for Fp8E4m3RustCodec {
         }
         let n_vecs = raw.len() / vec_bytes;
         // Header: magic(4) + n_vecs(4) + dim(2) + per-vector [scale_bf16(2) + fp8(d)]
-        let mut payload = Vec::with_capacity(10 + n_vecs * (2 + d));
-        payload.extend_from_slice(b"FP8M");
-        payload.extend_from_slice(&(n_vecs as u32).to_le_bytes());
-        payload.extend_from_slice(&(d as u16).to_le_bytes());
+        let stride = 2 + d;
+        let mut payload = vec![0u8; 10 + n_vecs * stride];
+        payload[0..4].copy_from_slice(b"FP8M");
+        payload[4..8].copy_from_slice(&(n_vecs as u32).to_le_bytes());
+        payload[8..10].copy_from_slice(&(d as u16).to_le_bytes());
 
         let mut row = vec![0.0f32; d];
-        for v in 0..n_vecs {
+        let body = &mut payload[10..];
+        for (raw_vec, dst_vec) in raw
+            .chunks_exact(vec_bytes)
+            .zip(body.chunks_exact_mut(stride))
+        {
             let mut amax = 0.0f32;
-            for (i, slot) in row.iter_mut().enumerate() {
-                let off = (v * d + i) * 2;
-                let val = bf16_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
+            for (slot, bf) in row.iter_mut().zip(raw_vec.as_chunks::<2>().0) {
+                let val = bf16_to_f32(u16::from_le_bytes(*bf));
                 *slot = val;
-                amax = amax.max(val.abs());
+                let a = val.abs();
+                if a > amax {
+                    amax = a;
+                }
             }
             let scale = (amax / 448.0).max(1e-6);
             let scale_bf = f32_to_bf16(scale);
             let scale_eff = bf16_to_f32(scale_bf).max(1e-6);
-            payload.extend_from_slice(&scale_bf.to_le_bytes());
+            dst_vec[0..2].copy_from_slice(&scale_bf.to_le_bytes());
             let inv = 1.0 / scale_eff;
-            for &val in &row {
-                payload.push(f32_to_fp8_e4m3(val * inv));
+            for (dst_b, &val) in dst_vec[2..].iter_mut().zip(row.iter()) {
+                *dst_b = f32_to_fp8_e4m3(val * inv);
             }
         }
         Ok(EncodedChunk {

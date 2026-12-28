@@ -129,8 +129,86 @@ pub struct ChunkKeyInput<'a> {
 }
 
 /// Deterministic 32-byte chunk key scoped by model, layout, codec, channel, and salt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// Serializes as a 32-byte array for wire-v1 backwards compatibility and deserializes from
+/// either a 64-char hex string or a 32-element byte array `[u8; 32]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct ChunkKey(pub Digest32);
+
+impl<'de> Deserialize<'de> for ChunkKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_digest32_compat(deserializer).map(Self)
+    }
+}
+
+/// Deserializes a 32-byte digest from either a 64-char hex string or a 32-element byte array.
+pub fn deserialize_digest32_compat<'de, D>(deserializer: D) -> Result<Digest32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Digest32Visitor;
+
+    impl<'de> serde::de::Visitor<'de> for Digest32Visitor {
+        type Value = Digest32;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a 64-character hex string or a 32-element byte array")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            let bytes = v.as_bytes();
+            if bytes.len() != 64 {
+                return Err(E::custom(format!(
+                    "expected 64 hex characters for 32-byte digest, got {}",
+                    bytes.len()
+                )));
+            }
+            let mut out = [0u8; 32];
+            for i in 0..32 {
+                let hi = hex_nibble(bytes[i * 2])
+                    .ok_or_else(|| E::custom("invalid hex character in 32-byte digest"))?;
+                let lo = hex_nibble(bytes[i * 2 + 1])
+                    .ok_or_else(|| E::custom("invalid hex character in 32-byte digest"))?;
+                out[i] = (hi << 4) | lo;
+            }
+            Ok(out)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut out = [0u8; 32];
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
+            }
+            if seq.next_element::<u8>()?.is_some() {
+                return Err(serde::de::Error::invalid_length(33, &self));
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_any(Digest32Visitor)
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
 
 impl ChunkKey {
     /// Validates invariants and derives a canonical BLAKE3 [`ChunkKey`].
