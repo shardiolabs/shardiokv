@@ -31,8 +31,8 @@ Start on a Linux (`x86_64` or `aarch64`) machine where your inference engine alr
 ### 1. Install the native `shardiokv` binary
 
 ```bash
-curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.4.0/install.sh \
-  | sh -s -- --version v0.4.0
+curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.5.0/install.sh \
+  | sh -s -- --version v0.5.0
 ```
 
 *(Installs `shardiokv`, the `shardiokv-daemon` compatibility alias, `libshardiokv_client.so`, `shardiokv.h`, and `shardiokv-llamacpp-slot` under `~/.local`. Leaves your engines, models, and GPU drivers untouched.)*
@@ -43,7 +43,7 @@ Activate the Python `>= 3.10` environment that runs vLLM or SGLang, then install
 
 ```bash
 python -m pip install --no-deps \
-  https://github.com/shardiolabs/shardiokv/releases/download/v0.4.0/shardiokv-0.4.0-py3-none-any.whl
+  https://github.com/shardiolabs/shardiokv/releases/download/v0.5.0/shardiokv-0.5.0-py3-none-any.whl
 ```
 
 ### 3. Check your setup and launch your model
@@ -72,7 +72,7 @@ Want cached prompts to survive an engine restart, or want to watch live cache me
 
 ---
 
-## `v0.4.0` Support Matrix (Honest Qualification Status)
+## `v0.5.0` Support Matrix (Honest Qualification Status)
 
 > **CPU and synthetic unit tests are not live GPU qualification.** Every row below states explicitly what was proved live on GPU hardware vs. daemon-E2E unit-tested.
 

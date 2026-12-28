@@ -6,6 +6,16 @@ live under [docs/changes/](../changes/README.md).
 **CPU and synthetic unit tests are not live GPU qualification.** Every item
 below states explicitly what was proved live on GPU vs. unit-tested.
 
+## 0.5.0 Native vLLM Constant-VRAM Sparse Offload (`shardiokv run --sparse`) & 27B–32B GB10 Qualification — 2026-12-27
+
+### Live-GPU Verified (`RTX 4090 Laptop` & `GB10 121 GiB`, `vLLM 0.35.0–0.36.0`)
+- **`shardiokv run --sparse` native vLLM plugin (`SHARDIO_SPARSE` on `AttentionBackendEnum.CUSTOM` + `CircularBufferManager` + 8-bank isolated async prefetch allocator)**:
+  - **RTX 4090 (`vLLM 0.36.0`, `Qwen3-0.6B`)**: dead-flat `2,485 MiB` total VRAM across `32,071 → 64,064 → 120,072` tokens (`0 MiB` growth, `6.48 GiB` FP8 cold NVMe); ~30K ChatML exact recall at 15% & 80% depth + absent-fact refusal (`2,461 MiB` VRAM).
+  - **GB10 Dense 32B (`vLLM 0.35.0`, `Qwen3-32B-NVFP4`, 64 full-attn)**: `31.4 → 32.1 → 32.7 GiB` (`+3.1 → +4.4 GiB` vs boot, `14.38 GiB` FP8 NVMe), `3/4` exact at 30K, exact recall at `64,132` tokens, `NOT PRESENT` at 120K.
+  - **GB10 Hybrid 27B (`vLLM 0.35.0`, `Qwen3.8-27B-NVFP4`, 48 GDN + 16 full-attn)**: `44.8 → 45.2 → 45.6 GiB` (`+219 → +936 MiB` vs boot, `5.84 GiB` FP8 NVMe), exact recall at `124,421` tokens (`75.4 s`, `1,650 tok/s`).
+  - **GB10 `Muse-Glimmer-1.5-30B-fp8` (`39` SWA + `13` NoPE full-attn)**: standard `shardiokv run` (`SupportsHMA`, `TurboQuant35`) live-qualified at **`3.54×`** (`208.00 → 58.72 MiB`), **`416/416` hits (`0` misses)**, `decode p50 = 1.01 ms`, exact recall across 28K turns; `--sparse` held dead-flat `39.3 GiB` across `30K–120K` with NoPE needle-recall degradation documented honestly (recommend standard HMA mode for Glimmer 1.5).
+- **Documentation & Onboarding**: shipped `docs/guide/getting-started.md`, rewrote `README.md` without internal phase labels, updated `install.md`/`engines.md`/`benchmarks.md`, and shipped the Shardio Labs `/projects/shardiokv` page + `/shardiokv/install.sh` redirect (`shardioai/platform#1735`).
+
 ## 0.4.0 Phase 2 Live Constant-VRAM Sparse Offload, vLLM CUDA IPC & Multi-Slot Proxy — 2026-12-27
 
 ### Live-GPU Verified (`RTX 4090 Laptop`, Frozen `Qwen3-0.6B`, `Fp8E4m3`)

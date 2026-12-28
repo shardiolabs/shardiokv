@@ -2,6 +2,27 @@
 
 All notable changes to `shardiokv` are documented in this file.
 
+## [0.5.0] - 2026-12-27
+
+### Added
+- **Native vLLM Constant-VRAM Sparse Offload (`shardiokv run --sparse`)**:
+  - Added automatic `vllm.general_plugins` registration (`shardiokv_vllm.plugin:register`) binding `ShardioSparseAttentionBackend` onto `AttentionBackendEnum.CUSTOM` when `SHARDIOKV_SPARSE=1`, with zero edits to vLLM.
+  - Pairs with vLLM V1's `CircularBufferManager` (`1` physical block per active request) so vLLM's scheduler and block pool remain `O(1)` regardless of `max_model_len`, while `ShardioSparseRuntime` offloads cold full-attention blocks to `0600` packed `.sseg` NVMe files (`Fp8E4m3` by default) and automatically purges old segments on slot recycle.
+  - Supports **dense**, **hybrid linear+attention** (non-zero `first_layer_idx`, e.g. 48 GDN + 16 full-attention), **interleaved SWA + full-attention** (native in-VRAM rolling window for SWA layers with zero daemon RPCs), **multimodal vision encoders** (`ENCODER` / `ENCODER_ONLY` passthrough), and **FP8 KV dtypes** required by ModelOpt NVFP4 checkpoints.
+  - Added `--sparse`, `--sparse-sink`, `--sparse-recent`, `--sparse-max-blocks`, `--sparse-refresh` (default `8`), and `--kv-cache-mib` (default `512`) to `shardiokv run`.
+- **Unified New-User Documentation**:
+  - Added [docs/guide/getting-started.md](docs/guide/getting-started.md) with step-by-step vLLM and zero-Python `llama.cpp` walkthroughs, rewrote [README.md](README.md) for first-time users, and updated [docs/guide/engines.md](docs/guide/engines.md), [docs/guide/install.md](docs/guide/install.md), and [docs/guide/benchmarks.md](docs/guide/benchmarks.md).
+
+### Fixed
+- **Isolated Async Prefetch Staging Banks (`shardiokv_vllm.hisparse_adapter`)**: replaced the 2-slot ping-pong parity toggle with a free-list bank allocator (Bank 0 exclusively for synchronous RPCs, 8 exclusive banks for in-flight async prefetches), eliminating cross-layer `memfd` overwrites when multiple layers stagger prefetches concurrently.
+- **Cloned vLLM K/V scratch views**: `ShardioSparseRuntime` now clones incoming vLLM `key`/`value` tensors before storing them in `[sink | recent]`, preventing vLLM activation buffer reuse from corrupting cached tokens across steps.
+
+### Live GPU Verification (`RTX 4090 Laptop` & `GB10 121 GiB`, `vLLM 0.35.0–0.36.0`)
+- **RTX 4090 (`vLLM 0.36.0`, `Qwen3-0.6B`, `shardiokv run --sparse`)**: dead-flat `2,485 MiB` total VRAM across `32,071 → 64,064 → 120,072` tokens (`0 MiB` VRAM growth, `6.48 GiB` FP8 cold NVMe); native ~30K ChatML recall hit 15% & 80% needles + absent-fact refusal (`2,461 MiB` VRAM).
+- **GB10 Dense 32B (`vLLM 0.35.0`, `Qwen3-32B-NVFP4`, 64 full-attn)**: `31.4 → 32.1 → 32.7 GiB` (`+3.1 → +4.4 GiB` vs boot, `14.38 GiB` FP8 cold NVMe vs `~29.3 GiB` theoretical full BF16 KV), `3/4` exact at 30K + exact `COBALT-8841-RIDGE` at `64,132` tokens + `NOT PRESENT` at 120K.
+- **GB10 Hybrid 27B (`vLLM 0.35.0`, `Qwen3.8-27B-NVFP4`, 48 GDN + 16 full-attn)**: `44.8 → 45.2 → 45.6 GiB` (`+219 → +936 MiB` vs boot, `5.84 GiB` FP8 cold NVMe), exact `VAULT_CODE_ALPHA: COBALT-8841-RIDGE` at `124,421` tokens (`75.4 s`, `1,650 tok/s`).
+- **GB10 Glimmer 1.5 (`vLLM 0.35.0`, `Muse-Glimmer-1.5-30B-fp8`, 39 SWA + 13 NoPE full-attn)**: standard `shardiokv run` (`TurboQuant35`, `SupportsHMA`) achieved **`3.54×`** (`208.00 → 58.72 MiB`), **`416/416` hits (`0` misses)**, `decode p50 = 1.01 ms`, and exact recall on both 28K turns; `--sparse` held memory dead-flat at `39.3 GiB` across `30K → 120K`, while showing NoPE full-attention layers degrade sparse needle recall (use standard HMA mode for Glimmer 1.5).
+
 ## [0.4.0] - 2026-12-27
 
 ### Added

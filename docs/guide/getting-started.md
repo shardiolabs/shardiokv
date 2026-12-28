@@ -22,8 +22,8 @@ When a language model reads a long prompt — a 50-page document, a codebase, or
 Installs `shardiokv`, `shardiokv-daemon` (compatibility alias), `libshardiokv_client.so`, `shardiokv.h`, and `shardiokv-llamacpp-slot` under `~/.local`. Your engines, models, and GPU drivers are untouched.
 
 ```bash
-curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.4.0/install.sh \
-  | sh -s -- --version v0.4.0
+curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.5.0/install.sh \
+  | sh -s -- --version v0.5.0
 ```
 
 ### Python connector wheel (required for vLLM & SGLang; skip for `llama.cpp` proxy)
@@ -32,7 +32,7 @@ Activate the Python `>= 3.10` environment that runs your engine:
 
 ```bash
 python -m pip install --no-deps \
-  https://github.com/shardiolabs/shardiokv/releases/download/v0.4.0/shardiokv-0.4.0-py3-none-any.whl
+  https://github.com/shardiolabs/shardiokv/releases/download/v0.5.0/shardiokv-0.5.0-py3-none-any.whl
 ```
 
 Run `shardiokv doctor` to check your binary, CUDA runtime libraries, and Python connector imports. *(If you have not started `shardiokv serve` yet, `doctor` reporting that the daemon is not running is expected.)*
