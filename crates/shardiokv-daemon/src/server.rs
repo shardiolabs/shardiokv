@@ -21,7 +21,8 @@ use shardiokv_core::{
 };
 
 use crate::arena::{
-    ArenaConfig, ArenaError, KvArena, ReadPlan, SharedEncodedChunk, execute_l2_read,
+    ArenaConfig, ArenaError, DEFAULT_MEMORY_ONLY_MAX_TTL_SECS, KvArena, ReadPlan,
+    SharedEncodedChunk, execute_l2_read,
 };
 use crate::codecs::{decode_slice_into, decode_with_codec, encode_with_codec_owned};
 use crate::cuda_ipc::CudaIpcPool;
@@ -57,6 +58,11 @@ pub struct DaemonConfig {
     /// Persist L2 `.skv` files + atomic manifest across restarts (requires `l2_dir.is_some()`).
     pub l2_durable: bool,
     pub retention: RetentionMode,
+    /// Optional maximum chunk lifetime. Defaults to 1800s under `RetentionMode::MemoryOnly`.
+    pub max_ttl: Option<Duration>,
+    /// Allow starting `--retention memory-only` on a host with active swap when `mlockall` fails
+    /// (for non-production / development testing only).
+    pub allow_swap: bool,
     pub codec: CodecId,
     pub head_dim: usize,
     pub n_kv_heads: usize,
@@ -450,9 +456,104 @@ pub struct ShardioKvServer {
     shared: Arc<SharedDaemon>,
 }
 
+/// Parses Linux `/proc/swaps` content and returns `true` if any active swap device/file is listed.
+pub fn proc_swaps_has_active_swap(contents: &str) -> bool {
+    contents.lines().skip(1).any(|line| !line.trim().is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn apply_memory_only_hardening(allow_swap: bool) -> io::Result<()> {
+    // Suppress core dumps even when kernel core_pattern pipes to an external handler.
+    let zero_limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let rc = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const zero_limit) };
+    if rc != 0 {
+        return Err(io::Error::other(format!(
+            "failed to set RLIMIT_CORE=0 for memory-only retention: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    if rc != 0 {
+        return Err(io::Error::other(format!(
+            "failed to set PR_SET_DUMPABLE=0 for memory-only retention: {}",
+            io::Error::last_os_error()
+        )));
+    }
+
+    let swap_active = match fs::read_to_string("/proc/swaps") {
+        Ok(contents) => proc_swaps_has_active_swap(&contents),
+        Err(e) => {
+            if allow_swap {
+                false
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "retention: memory-only cannot inspect /proc/swaps ({e}); \
+                         verify swap is disabled or pass --allow-swap for non-production testing"
+                    ),
+                ));
+            }
+        }
+    };
+
+    if swap_active && !allow_swap {
+        let rc = unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "retention: memory-only refused because host swap is active and mlockall failed ({err}); \
+                     disable swap, raise RLIMIT_MEMLOCK, or pass --allow-swap for non-production testing"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_memory_only_hardening(_allow_swap: bool) -> io::Result<()> {
+    #[cfg(unix)]
+    unsafe {
+        let zero_limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let _ = libc::setrlimit(libc::RLIMIT_CORE, &raw const zero_limit);
+    }
+    Ok(())
+}
+
 impl ShardioKvServer {
     /// Starts the daemon on `cfg.socket_path` (`0700` parent dir, `0600` socket).
-    pub fn start(cfg: DaemonConfig) -> Result<Self, io::Error> {
+    pub fn start(mut cfg: DaemonConfig) -> Result<Self, io::Error> {
+        if cfg.retention == RetentionMode::MemoryOnly {
+            if cfg.l2_dir.is_some() || cfg.l2_durable || cfg.l2_max_bytes.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "retention: memory-only forbids L2 disk storage (--l2-dir / --l2-durable / --l2-max-mib)",
+                ));
+            }
+            if cfg.peer_listen.is_some()
+                || !cfg.peers.is_empty()
+                || cfg.peer_tls.as_ref().is_some_and(|t| !t.is_empty())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "retention: memory-only forbids peer networking (--peer-listen / --peer / --peer-tls-*)",
+                ));
+            }
+            if cfg.max_ttl.is_none() {
+                cfg.max_ttl = Some(Duration::from_secs(DEFAULT_MEMORY_ONLY_MAX_TTL_SECS));
+            }
+            apply_memory_only_hardening(cfg.allow_swap)?;
+        }
+
         let arena = KvArena::new(ArenaConfig {
             l1_capacity_bytes: cfg.l1_capacity_bytes,
             per_salt_quota_bytes: cfg.per_salt_quota_bytes,
@@ -460,12 +561,16 @@ impl ShardioKvServer {
             l2_max_bytes: cfg.l2_max_bytes,
             l2_durable: cfg.l2_durable,
             retention: cfg.retention,
+            max_ttl: cfg.max_ttl,
         })
         .map_err(|e| match e {
             ArenaError::ZeroRetentionForbidden => {
                 io::Error::new(io::ErrorKind::PermissionDenied, e.to_string())
             }
-            ArenaError::DurableRequiresL2Dir => {
+            ArenaError::MemoryOnlyForbidsL2
+            | ArenaError::EmptySaltForbidden
+            | ArenaError::InvalidMaxTtl
+            | ArenaError::DurableRequiresL2Dir => {
                 io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
             }
             ArenaError::CorruptManifest(_) => {
@@ -596,7 +701,16 @@ impl ShardioKvServer {
 
         let shared_bg = Arc::clone(&shared);
         let handle = thread::spawn(move || {
+            let mut last_ttl_sweep = Instant::now();
             while !stop_bg.load(Ordering::Acquire) {
+                if shared_bg.cfg.max_ttl.is_some()
+                    && last_ttl_sweep.elapsed() >= Duration::from_secs(1)
+                {
+                    if let Ok(mut st) = shared_bg.state.lock() {
+                        let _ = st.arena.evict_expired();
+                    }
+                    last_ttl_sweep = Instant::now();
+                }
                 match listener.accept() {
                     Ok((stream, _addr)) => {
                         let prev = shared_bg.active_conns.fetch_add(1, Ordering::AcqRel);
@@ -664,7 +778,11 @@ impl ShardioKvServer {
         }
         self.shared.wait_all_saves();
         self.shared.wait_all_prefetches();
-        if self.shared.cfg.l2_durable {
+        if self.shared.cfg.retention == RetentionMode::MemoryOnly {
+            let mut st = self.shared.state.lock().unwrap();
+            let _ = st.arena.purge(&PurgeScope::All);
+            let _ = st.sparse.purge_all();
+        } else if self.shared.cfg.l2_durable {
             let mut st = self.shared.state.lock().unwrap();
             let deadline = Instant::now() + Duration::from_secs(20);
             if let Err(e) = st.arena.flush_l1_to_l2_with_deadline(deadline) {
@@ -805,6 +923,9 @@ fn handle_connection(
                             l2_durable: shared.cfg.l2_durable,
                             calib_digest: shared.kvtc.as_ref().map(|k| k.calib_digest()),
                             hex_keys: true,
+                            retention: (shared.cfg.retention != RetentionMode::Standard)
+                                .then_some(shared.cfg.retention),
+                            max_ttl_secs: shared.cfg.max_ttl.map(|d| d.as_secs().max(1)),
                         },
                     )?;
                 }
@@ -945,6 +1066,14 @@ fn dispatch(
             WireResponse::ExistsResult { present }
         }
         WireRequest::StartSave { op_id, transfers } => {
+            if shared.cfg.retention == RetentionMode::MemoryOnly
+                && transfers.iter().any(|tr| tr.cache_salt.is_empty())
+            {
+                return WireResponse::Error {
+                    code: "empty_salt_forbidden".into(),
+                    message: "retention: memory-only requires a non-empty cache_salt".into(),
+                };
+            }
             let codec_id = conn_codec;
             let default_slot_bytes = shared.cfg.slot_bytes;
 
@@ -1633,6 +1762,12 @@ fn dispatch(
             cache_salt,
             model_digest,
         } => {
+            if shared.cfg.retention == RetentionMode::MemoryOnly && cache_salt.is_empty() {
+                return WireResponse::Error {
+                    code: "empty_salt_forbidden".into(),
+                    message: "retention: memory-only requires a non-empty cache_salt".into(),
+                };
+            }
             let mut st = shared.state.lock().unwrap();
             let default_slot_bytes = shared.cfg.slot_bytes;
             let codec_id = conn_codec;
@@ -1697,20 +1832,28 @@ fn dispatch(
             pool_id,
             dst_slot_ids,
             cache_salt,
-        } => run_sparse_query_and_scatter(
-            shared,
-            conn_id,
-            &session_id,
-            &cache_salt,
-            layer_id,
-            &query,
-            top_ub,
-            top_mid,
-            expand_lo,
-            expand_hi,
-            pool_id,
-            &dst_slot_ids,
-        ),
+        } => {
+            if shared.cfg.retention == RetentionMode::MemoryOnly && cache_salt.is_empty() {
+                return WireResponse::Error {
+                    code: "empty_salt_forbidden".into(),
+                    message: "retention: memory-only requires a non-empty cache_salt".into(),
+                };
+            }
+            run_sparse_query_and_scatter(
+                shared,
+                conn_id,
+                &session_id,
+                &cache_salt,
+                layer_id,
+                &query,
+                top_ub,
+                top_mid,
+                expand_lo,
+                expand_hi,
+                pool_id,
+                &dst_slot_ids,
+            )
+        }
         WireRequest::SparsePrefetchStart {
             prefetch_id,
             session_id,
@@ -1724,6 +1867,12 @@ fn dispatch(
             dst_slot_ids,
             cache_salt,
         } => {
+            if shared.cfg.retention == RetentionMode::MemoryOnly && cache_salt.is_empty() {
+                return WireResponse::Error {
+                    code: "empty_salt_forbidden".into(),
+                    message: "retention: memory-only requires a non-empty cache_salt".into(),
+                };
+            }
             {
                 let (lock, _) = &shared.prefetches;
                 let mut tr = lock.lock().unwrap();
@@ -1940,6 +2089,8 @@ mod tests {
             l2_max_bytes: None,
             l2_durable: false,
             retention: RetentionMode::Standard,
+            max_ttl: None,
+            allow_swap: false,
             codec: CodecId::TurboQuant35,
             head_dim: 128,
             n_kv_heads: 8,
@@ -3969,6 +4120,177 @@ mod tests {
 
         node_b.stop();
         node_a.stop();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn proc_swaps_parser_detects_active_swap_entries() {
+        let no_swap = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n";
+        assert!(!proc_swaps_has_active_swap(no_swap));
+
+        let with_swap = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n\
+                         /swapfile                               file            8388604         0               -2\n";
+        assert!(proc_swaps_has_active_swap(with_swap));
+    }
+
+    #[test]
+    fn memory_only_zdr_enforces_no_l2_no_peers_non_empty_salt_and_ttl() {
+        let tmp = std::env::temp_dir().join(format!(
+            "shardiokv_memonly_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sock = tmp.join("shardiokv.sock");
+        let token = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".to_string();
+        let slot_bytes = 64 * 128 * 2;
+
+        // 1. Refuse L2 and peers under MemoryOnly.
+        let mut bad_l2 = base_cfg(
+            sock.clone(),
+            token.clone(),
+            Some(tmp.join("l2")),
+            slot_bytes,
+        );
+        bad_l2.retention = RetentionMode::MemoryOnly;
+        bad_l2.allow_swap = true;
+        assert!(ShardioKvServer::start(bad_l2).is_err());
+
+        let mut bad_peer = base_cfg(sock.clone(), token.clone(), None, slot_bytes);
+        bad_peer.retention = RetentionMode::MemoryOnly;
+        bad_peer.allow_swap = true;
+        bad_peer.peers = vec!["127.0.0.1:19850".into()];
+        assert!(ShardioKvServer::start(bad_peer).is_err());
+
+        // 2. Start MemoryOnly server with short TTL for deterministic expiry verification.
+        let mut cfg = base_cfg(sock.clone(), token.clone(), None, slot_bytes);
+        cfg.retention = RetentionMode::MemoryOnly;
+        cfg.max_ttl = Some(Duration::from_millis(80));
+        cfg.allow_swap = true;
+        let mut srv = ShardioKvServer::start(cfg).unwrap();
+
+        let stream = UnixStream::connect(&sock).unwrap();
+        let layout = KvLayoutFingerprint {
+            engine_kind: "vllm".into(),
+            dtype: "bf16".into(),
+            layout_tag: "test".into(),
+            tp_size: 1,
+            kv_rank: 0,
+            head_dim: 128,
+            n_kv_heads: 8,
+        };
+        let ack = rpc(
+            &stream,
+            &WireRequest::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                launch_token_hex: token,
+                engine_id: "zdr-test".into(),
+                layout: layout.clone(),
+                preferred_codec: CodecId::Passthrough,
+                calib_digest: [0u8; 32],
+            },
+            None,
+        );
+        assert!(matches!(
+            ack,
+            WireResponse::HelloAck {
+                l2_enabled: false,
+                l2_durable: false,
+                retention: Some(RetentionMode::MemoryOnly),
+                max_ttl_secs: Some(1),
+                ..
+            }
+        ));
+
+        let memfd = create_memfd(slot_bytes * 2);
+        let reg_ack = rpc(
+            &stream,
+            &WireRequest::RegisterPool {
+                pool_id: 1,
+                kind: PoolKind::Memfd,
+                byte_len: (slot_bytes * 2) as u64,
+                ipc_handle: Vec::new(),
+                slot_bytes: Some(slot_bytes as u32),
+            },
+            Some(memfd.as_raw_fd()),
+        );
+        assert!(matches!(reg_ack, WireResponse::Ok));
+
+        let key_empty = ChunkKey([0xAA; 32]);
+        let bad_save = rpc(
+            &stream,
+            &WireRequest::StartSave {
+                op_id: 1,
+                transfers: vec![TransferSpec {
+                    key: key_empty,
+                    channel: ChannelKind::AttentionKv,
+                    layer_group_id: 0,
+                    rope_offset: 0,
+                    pool_id: 1,
+                    slot_ids: vec![0],
+                    cache_salt: Vec::new(),
+                    model_digest: [0x11; 32],
+                }],
+            },
+            None,
+        );
+        assert!(matches!(
+            bad_save,
+            WireResponse::Error { ref code, .. } if code == "empty_salt_forbidden"
+        ));
+
+        let key_ok = ChunkKey([0xBB; 32]);
+        let ok_save = rpc(
+            &stream,
+            &WireRequest::StartSave {
+                op_id: 2,
+                transfers: vec![TransferSpec {
+                    key: key_ok,
+                    channel: ChannelKind::AttentionKv,
+                    layer_group_id: 0,
+                    rope_offset: 0,
+                    pool_id: 1,
+                    slot_ids: vec![0],
+                    cache_salt: b"tenant-zdr".to_vec(),
+                    model_digest: [0x11; 32],
+                }],
+            },
+            None,
+        );
+        assert!(matches!(ok_save, WireResponse::Ok));
+        let wait_ack = rpc(
+            &stream,
+            &WireRequest::WaitSave {
+                op_id: 2,
+                timeout_ms: 5000,
+            },
+            None,
+        );
+        assert!(matches!(wait_ack, WireResponse::SaveComplete { .. }));
+
+        let WireResponse::ExistsResult { present: before } = rpc(
+            &stream,
+            &WireRequest::BatchExists { keys: vec![key_ok] },
+            None,
+        ) else {
+            panic!("expected ExistsResult");
+        };
+        assert_eq!(before, vec![true]);
+
+        // Wait past TTL -> chunk expires automatically.
+        std::thread::sleep(Duration::from_millis(120));
+        let WireResponse::ExistsResult { present: after } = rpc(
+            &stream,
+            &WireRequest::BatchExists { keys: vec![key_ok] },
+            None,
+        ) else {
+            panic!("expected ExistsResult");
+        };
+        assert_eq!(after, vec![false]);
+
+        srv.stop();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

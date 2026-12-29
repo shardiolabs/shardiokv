@@ -1271,6 +1271,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 return sorted({self._attn_layer_id(ln, grp) for ln in owners})
         return sorted({self._attn_layer_id(ln, grp) for ln in grp.layer_names})
 
+    def _is_memory_only_retention(self) -> bool:
+        return getattr(self.client, "retention_mode", "standard") == "memory_only"
+
     def get_num_new_matched_tokens(
         self,
         request: Any,
@@ -1278,6 +1281,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         cache_salt: Optional[bytes] = None,
     ) -> Tuple[int, bool]:
         """Probes `shardiokv-daemon` for longest contiguous cached prefix under `cache_salt`."""
+        req_id = None
         if isinstance(request, (list, tuple)):
             token_ids: Sequence[int] = request
             salt = cache_salt if cache_salt is not None else b""
@@ -1289,6 +1293,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             if req_id is not None:
                 self._req_salts[req_id] = salt
             max_usable_tokens = max(0, len(token_ids) - 1)
+
+        if self._is_memory_only_retention() and not salt:
+            if req_id is not None:
+                self._requests_skip_store.add(str(req_id))
+            return 0, False
 
         local_tokens = int(num_computed_tokens)
         if local_tokens < 0:
@@ -1674,7 +1683,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     self._requests_skip_store.discard(req_id)
                     self._inflight_prefill_reqs.pop(req_id, None)
                     continue
-                if req_id in self._requests_skip_store:
+                if req_id in self._requests_skip_store or (
+                    self._is_memory_only_retention() and not salt
+                ):
                     self._requests_skip_store.discard(req_id)
                     self._inflight_prefill_reqs.pop(req_id, None)
                     continue

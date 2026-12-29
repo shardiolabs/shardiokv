@@ -58,12 +58,15 @@ impl CodecId {
     }
 }
 
-/// Data retention policy aligned with Keystone ADR 0033 / ADR 0058.
+/// Data retention policy aligned with Keystone ADR 0033 / ADR 0058 / ADR 0059 A3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RetentionMode {
     #[default]
     Standard,
+    /// Temporary, account-salted, RAM-only caching with bounded TTL, no L2 disk,
+    /// no peer network, core-dump suppression, and swap protection.
+    MemoryOnly,
     /// External KV caching and disk persistence are prohibited.
     Zero,
 }
@@ -112,6 +115,8 @@ pub enum KeyError {
     MissingCalibrationDigest { codec: CodecId },
     #[error("retention: zero forbids external KV cache addressing")]
     ZeroRetentionForbidden,
+    #[error("retention: memory-only requires a non-empty cache_salt")]
+    EmptySaltForbidden,
 }
 
 /// All canonical fields hashed into a [`ChunkKey`].
@@ -215,6 +220,9 @@ impl ChunkKey {
     pub fn derive(input: &ChunkKeyInput<'_>, retention: RetentionMode) -> Result<Self, KeyError> {
         if retention == RetentionMode::Zero {
             return Err(KeyError::ZeroRetentionForbidden);
+        }
+        if retention == RetentionMode::MemoryOnly && input.cache_salt.is_empty() {
+            return Err(KeyError::EmptySaltForbidden);
         }
         if input.cache_salt.len() > MAX_CACHE_SALT_BYTES {
             return Err(KeyError::SaltTooLong {
@@ -388,6 +396,17 @@ mod tests {
             ChunkKey::derive(&base_input(b"salt"), RetentionMode::Zero),
             Err(KeyError::ZeroRetentionForbidden)
         );
+    }
+
+    #[test]
+    fn memory_only_retention_requires_non_empty_salt() {
+        assert_eq!(
+            ChunkKey::derive(&base_input(b""), RetentionMode::MemoryOnly),
+            Err(KeyError::EmptySaltForbidden)
+        );
+        let k_a = ChunkKey::derive(&base_input(b"tenant-a"), RetentionMode::MemoryOnly).unwrap();
+        let k_b = ChunkKey::derive(&base_input(b"tenant-b"), RetentionMode::MemoryOnly).unwrap();
+        assert_ne!(k_a, k_b);
     }
 
     #[test]
