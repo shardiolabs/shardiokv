@@ -210,7 +210,7 @@ fn read_strict_pem_bytes(
     }
     #[cfg(unix)]
     if require_owner_only {
-        let mode = meta.permissions().mode() & 0o777;
+        let mode = meta.permissions().mode() & 0o7777;
         if !matches!(mode, 0o600 | 0o400) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1658,12 +1658,18 @@ mod tests {
         ));
         assert!(server_name_for_peer_addr("[::1").is_err());
 
-        // Strict exact key mode: 0700 and 0500 must be rejected (only 0600 or 0400 allowed).
-        let key_0700 = dir.join("key0700.pem");
-        fs::copy(&key_path, &key_0700).unwrap();
-        #[cfg(unix)]
-        fs::set_permissions(&key_0700, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(load_pem_private_key(&key_0700).is_err());
+        // Strict exact key mode: 0700, 0500, and special-bit modes (e.g. 01600) must be rejected;
+        // only exact 0600 or 0400 are allowed.
+        for bad_mode in [0o700u32, 0o500u32, 0o1600u32] {
+            let bad_key = dir.join(format!("key_{bad_mode:04o}.pem"));
+            fs::copy(&key_path, &bad_key).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(&bad_key, fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert!(
+                load_pem_private_key(&bad_key).is_err(),
+                "private key with mode {bad_mode:04o} must be rejected"
+            );
+        }
 
         let key_0400 = dir.join("key0400.pem");
         fs::copy(&key_path, &key_0400).unwrap();
@@ -1735,19 +1741,32 @@ mod tests {
         .build_client_config()
         .unwrap();
 
-        // 1. Fragmented slow handshake (1 byte every 50ms) MUST time out strictly near 250ms,
+        // 1. Fragmented valid TLS ClientHello record (trickled 1 byte every 40ms) MUST time out
+        //    strictly near 250ms with TimedOut/WouldBlock, NOT reject early as invalid TLS and
         //    NOT reset the timeout on every byte!
         {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
+            let sni = server_name_for_peer_addr(&addr.to_string()).unwrap();
+            let mut probe_client = ClientConnection::new(Arc::clone(&client_cfg), sni).unwrap();
+            let mut valid_client_hello = Vec::new();
+            probe_client.write_tls(&mut valid_client_hello).unwrap();
+            assert!(
+                valid_client_hello.len() > 40,
+                "expected full rustls ClientHello record"
+            );
             let trickle = thread::spawn(move || {
                 let mut client = TcpStream::connect(addr).unwrap();
-                for _ in 0..30 {
-                    if client.write_all(&[0x16]).is_err() {
+                let _ = client.set_nodelay(true);
+                // Trickle a strict prefix of the valid ClientHello record so rustls stays in
+                // handshake read loops waiting for the remaining bytes of the record.
+                let prefix_len = valid_client_hello.len().min(40);
+                for &b in &valid_client_hello[..prefix_len] {
+                    if client.write_all(&[b]).is_err() {
                         break;
                     }
                     let _ = client.flush();
-                    thread::sleep(Duration::from_millis(50));
+                    thread::sleep(Duration::from_millis(40));
                 }
             });
             let (srv_tcp, _) = listener.accept().unwrap();
@@ -1758,19 +1777,90 @@ mod tests {
                 conn,
                 DeadlineTcpStream::new(srv_tcp, deadline),
             )));
-            let res = s.complete_handshake_deadline(deadline);
+            let err = s
+                .complete_handshake_deadline(deadline)
+                .expect_err("fragmented valid handshake must time out at deadline");
             let elapsed = t0.elapsed();
-            assert!(res.is_err(), "fragmented handshake must fail at deadline");
             assert!(
-                elapsed < Duration::from_millis(700),
-                "fragmented handshake exceeded absolute deadline: {elapsed:?}"
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ),
+                "expected timeout error on fragmented handshake, got: {err:?}"
             );
+            assert!(
+                elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(700),
+                "fragmented handshake fell outside absolute deadline window: {elapsed:?}"
+            );
+            drop(s);
             let _ = trickle.join();
         }
 
-        // 2. Complete TLS handshake cleanly (IP-derived SAN 127.0.0.1), then verify:
-        //    (a) fragmented slow application record read times out strictly at deadline, and
-        //    (b) blocked write into a full socket buffer times out strictly at deadline.
+        // 2. Fragmented valid encrypted TLS application record (trickled 2 bytes every 40ms across
+        //    multiple underlying reads) MUST time out strictly near 250ms with TimedOut/WouldBlock.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let scfg = Arc::clone(&server_cfg);
+            let srv_thread = thread::spawn(move || {
+                let (mut srv_tcp, _) = listener.accept().unwrap();
+                let _ = srv_tcp.set_nodelay(true);
+                let mut sconn = ServerConnection::new(scfg).unwrap();
+                while sconn.is_handshaking() {
+                    if sconn.complete_io(&mut srv_tcp).is_err() {
+                        return;
+                    }
+                }
+                // Encrypt one valid TLS application record into an in-memory buffer, then trickle
+                // its ciphertext 2 bytes at a time so rustls cannot assemble the record before the
+                // client's 250ms absolute deadline expires.
+                sconn.writer().write_all(&[0x42u8; 256]).unwrap();
+                let mut encrypted_record = Vec::new();
+                sconn.write_tls(&mut encrypted_record).unwrap();
+                assert!(encrypted_record.len() > 256);
+                for chunk in encrypted_record[..encrypted_record.len() - 1].chunks(2) {
+                    if srv_tcp.write_all(chunk).is_err() {
+                        break;
+                    }
+                    let _ = srv_tcp.flush();
+                    thread::sleep(Duration::from_millis(40));
+                }
+            });
+
+            let cli_tcp = TcpStream::connect(addr).unwrap();
+            let hs_dl = Instant::now() + Duration::from_secs(5);
+            let sni = server_name_for_peer_addr(&addr.to_string()).unwrap();
+            let cconn = ClientConnection::new(Arc::clone(&client_cfg), sni).unwrap();
+            let mut cs = PeerStream::TlsClient(Box::new(rustls::StreamOwned::new(
+                cconn,
+                DeadlineTcpStream::new(cli_tcp, hs_dl),
+            )));
+            cs.complete_handshake_deadline(hs_dl).unwrap();
+
+            let t_read = Instant::now();
+            let mut app_buf = [0u8; 256];
+            let err =
+                read_exact_deadline(&mut cs, &mut app_buf, t_read + Duration::from_millis(250))
+                    .expect_err("fragmented encrypted TLS record read must time out");
+            let read_elapsed = t_read.elapsed();
+            assert!(
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ),
+                "expected timeout error on fragmented app record, got: {err:?}"
+            );
+            assert!(
+                read_elapsed >= Duration::from_millis(200)
+                    && read_elapsed < Duration::from_millis(700),
+                "fragmented app record read fell outside absolute deadline window: {read_elapsed:?}"
+            );
+            drop(cs);
+            let _ = srv_thread.join();
+        }
+
+        // 3. Blocked TLS write into a full socket buffer with a non-reading peer MUST time out
+        //    strictly near 250ms with TimedOut/WouldBlock.
         {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
@@ -1786,8 +1876,6 @@ mod tests {
                     DeadlineTcpStream::new(srv_tcp, dl),
                 )));
                 s.complete_handshake_deadline(dl).unwrap();
-                write_all_deadline(&mut s, &[0x04, 0x00], dl).unwrap();
-                let _ = s.flush();
                 while hold_bg.load(Ordering::Acquire) {
                     thread::sleep(Duration::from_millis(25));
                 }
@@ -1803,26 +1891,22 @@ mod tests {
             )));
             cs.complete_handshake_deadline(hs_dl).unwrap();
 
-            // (a) Fragmented application record read MUST time out near 250ms.
-            let t_read = Instant::now();
-            let mut hdr = [0u8; 4];
-            let r_res = read_exact_deadline(&mut cs, &mut hdr, t_read + Duration::from_millis(250));
-            let read_elapsed = t_read.elapsed();
-            assert!(r_res.is_err(), "fragmented app read must time out");
-            assert!(
-                read_elapsed < Duration::from_millis(700),
-                "fragmented app read exceeded absolute deadline: {read_elapsed:?}"
-            );
-
-            // (b) Blocked write with non-reading peer MUST time out near 250ms.
             let t_write = Instant::now();
             let big = vec![0xABu8; 32 * 1024 * 1024];
-            let w_res = write_all_deadline(&mut cs, &big, t_write + Duration::from_millis(250));
+            let err = write_all_deadline(&mut cs, &big, t_write + Duration::from_millis(250))
+                .expect_err("blocked TLS write must time out");
             let write_elapsed = t_write.elapsed();
-            assert!(w_res.is_err(), "blocked TLS write must time out");
             assert!(
-                write_elapsed < Duration::from_millis(900),
-                "blocked TLS write exceeded absolute deadline: {write_elapsed:?}"
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ),
+                "expected timeout error on blocked TLS write, got: {err:?}"
+            );
+            assert!(
+                write_elapsed >= Duration::from_millis(200)
+                    && write_elapsed < Duration::from_millis(900),
+                "blocked TLS write fell outside absolute deadline window: {write_elapsed:?}"
             );
 
             hold.store(false, Ordering::Release);
