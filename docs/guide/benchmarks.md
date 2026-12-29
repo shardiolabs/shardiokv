@@ -4,7 +4,7 @@
 
 ---
 
-## 0. `v0.6.0` Live GPU Benchmarks (Data Plane, Durable L2, Peer Pool, `TP=2`/`PP=2`, and LMCache Comparison)
+## 0. `v0.6.0`–`v0.7.0` Live GPU Benchmarks (Data Plane, Durable L2, Peer Pool, `TP=2`/`PP=2`, and LMCache Comparison)
 
 ### 0A. GB10 Unified Memory (`121 GiB`): `Muse-Glimmer-1.5-30B-fp8` (`vLLM 0.35.0`, `27,960`-Token Shared Prefix)
 
