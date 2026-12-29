@@ -1,29 +1,432 @@
-//! Opt-in authenticated TCP peer KV pool for multi-node `shardiokv` deployments.
+//! Opt-in authenticated TCP / TLS / mTLS peer KV pool for multi-node `shardiokv` deployments.
 //!
 //! Disabled by default (single-host daemons open zero network sockets). When enabled via
 //! `--peer-listen <ip:port>` and/or `--peer <host:port>`, daemons form a flat peer mesh
-//! that transfers already-compressed [`EncodedChunk`] payloads over TCP without decompressing,
+//! that transfers already-compressed [`EncodedChunk`] payloads without decompressing,
 //! answers cross-node `BatchExists` / `StartLoad` lookups with strict absolute deadlines,
 //! per-peer failure cooldowns, fallback owners, and fail-open behavior, propagates `Purge`
 //! requests with explicit partial-failure reporting, and exposes non-pinning per-node prefix
 //! affinity via `Locate`.
 //!
-//! Security note: peer TCP is plaintext TCP protected by constant-time shared-token auth.
-//! Run peer links only over loopback, a private cluster VLAN, WireGuard/Tailscale, or a TLS tunnel.
+//! Transport security:
+//! - Built-in TLS 1.3/1.2 and mutual TLS (mTLS) are supported via `--peer-tls-cert`,
+//!   `--peer-tls-key` (strict owner-only `0600`/`0400`), `--peer-tls-ca`, and
+//!   `--peer-tls-server-name` (pure-Rust `rustls` + `ring`, zero plaintext downgrade).
+//! - Constant-time shared-token auth (`--peer-token-file`) is always enforced on every RPC,
+//!   including inside TLS/mTLS tunnels (defense in depth).
+//! - When `--peer-tls-*` flags are omitted, peer links use plaintext TCP and should only run
+//!   over loopback, a private cluster VLAN, WireGuard/Tailscale, or an external TLS tunnel.
 
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::fs::OpenOptions;
+use std::io::{self, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
 use serde::{Deserialize, Serialize};
 use shardiokv_core::{
     ChannelKind, ChunkKey, CodecId, Digest32, EncodedChunk, NodePrefixMatch, PROTOCOL_VERSION,
     PurgeScope,
 };
+
+/// Maximum PEM file size accepted for peer TLS certificates, keys, and CA bundles (4 MiB).
+const MAX_TLS_PEM_BYTES: u64 = 4 * 1024 * 1024;
+
+#[allow(deprecated)]
+fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // Use `ring` to keep pure-Cargo builds free of CMake/Go/NASM toolchains across Linux arches.
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Optional TLS / mTLS configuration for multi-node peer TCP connections.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerTlsConfig {
+    /// PEM-encoded certificate chain (server cert for `--peer-listen`, client cert for mTLS).
+    pub cert_path: Option<PathBuf>,
+    /// PEM-encoded private key matching `cert_path` (must be owner-only `0600`/`0400`, not symlink).
+    pub key_path: Option<PathBuf>,
+    /// PEM-encoded CA certificate bundle (enables mTLS client verification on `--peer-listen`
+    /// and verifies remote peer server certificates on outbound `--peer` connections).
+    pub ca_path: Option<PathBuf>,
+    /// Optional TLS SNI / server name override for outbound `--peer` connections.
+    pub server_name: Option<String>,
+}
+
+impl PeerTlsConfig {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cert_path.is_none()
+            && self.key_path.is_none()
+            && self.ca_path.is_none()
+            && self.server_name.is_none()
+    }
+
+    /// Validates cross-field invariants regardless of server/client role.
+    pub fn validate_common(&self) -> io::Result<()> {
+        if self.cert_path.is_some() != self.key_path.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--peer-tls-cert and --peer-tls-key must be provided together",
+            ));
+        }
+        if let Some(ref sni) = self.server_name {
+            if sni.trim().is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--peer-tls-server-name must not be empty",
+                ));
+            }
+            ServerName::try_from(sni.clone()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid --peer-tls-server-name: {sni:?}"),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Builds a strict TLS (or mTLS when `ca_path` is set) `rustls::ServerConfig` for `--peer-listen`.
+    pub fn build_server_config(&self) -> io::Result<Arc<ServerConfig>> {
+        self.validate_common()?;
+        let (Some(cert_path), Some(key_path)) = (&self.cert_path, &self.key_path) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--peer-listen with --peer-tls-* requires both --peer-tls-cert and --peer-tls-key",
+            ));
+        };
+        let certs = load_pem_certs(cert_path)?;
+        let key = load_pem_private_key(key_path)?;
+        let provider = tls_crypto_provider();
+        let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+
+        let cfg = if let Some(ref ca_path) = self.ca_path {
+            let roots = load_root_store(ca_path)?;
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            builder
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(certs, key)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?
+        } else {
+            builder
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?
+        };
+        Ok(Arc::new(cfg))
+    }
+
+    /// Builds a strict TLS (or mTLS when `cert_path`/`key_path` are also set) `rustls::ClientConfig`.
+    pub fn build_client_config(
+        &self,
+    ) -> io::Result<(Arc<ClientConfig>, Option<ServerName<'static>>)> {
+        self.validate_common()?;
+        let Some(ref ca_path) = self.ca_path else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "outbound --peer with --peer-tls-* requires --peer-tls-ca to verify peer certificates",
+            ));
+        };
+        let roots = load_root_store(ca_path)?;
+        let provider = tls_crypto_provider();
+        let builder = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?
+            .with_root_certificates(roots);
+
+        let cfg = if let (Some(cert_path), Some(key_path)) = (&self.cert_path, &self.key_path) {
+            let certs = load_pem_certs(cert_path)?;
+            let key = load_pem_private_key(key_path)?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?
+        } else {
+            builder.with_no_client_auth()
+        };
+        let sni = match &self.server_name {
+            Some(s) => Some(ServerName::try_from(s.clone()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid --peer-tls-server-name: {s:?}"),
+                )
+            })?),
+            None => None,
+        };
+        Ok((Arc::new(cfg), sni))
+    }
+}
+
+fn read_strict_pem_bytes(
+    path: &Path,
+    require_owner_only: bool,
+    label: &str,
+) -> io::Result<Vec<u8>> {
+    // Open once with O_NOFOLLOW | O_NONBLOCK so symlink, file-type, permission, and size
+    // checks inspect the exact file descriptor being read (no TOCTOU or FIFO hang).
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(path).map_err(|e| {
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{label} {} must be a regular file (not a symlink)",
+                    path.display()
+                ),
+            )
+        } else {
+            io::Error::new(
+                e.kind(),
+                format!("failed to open {label} {}: {e}", path.display()),
+            )
+        }
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("failed to fstat {label} {}: {e}", path.display()),
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} {} must be a regular file", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    if require_owner_only {
+        let mode = meta.permissions().mode() & 0o7777;
+        if !matches!(mode, 0o600 | 0o400) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{label} {} has unsafe permissions {:04o}; expected exact 0600 or 0400",
+                    path.display(),
+                    mode
+                ),
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_TLS_PEM_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("failed to read {label} {}: {e}", path.display()),
+            )
+        })?;
+    if buf.is_empty() || buf.len() as u64 > MAX_TLS_PEM_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{label} {} has invalid size {} bytes (must be 1..={MAX_TLS_PEM_BYTES})",
+                path.display(),
+                buf.len()
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
+fn load_pem_certs(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
+    let bytes = read_strict_pem_bytes(path, false, "peer TLS certificate")?;
+    let mut reader = BufReader::new(bytes.as_slice());
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("failed to parse PEM certs from {}: {e}", path.display()),
+            )
+        })?;
+    if certs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("no PEM certificates found in {}", path.display()),
+        ));
+    }
+    Ok(certs)
+}
+
+fn load_pem_private_key(path: &Path) -> io::Result<PrivateKeyDer<'static>> {
+    let bytes = read_strict_pem_bytes(path, true, "peer TLS private key")?;
+    let mut reader = BufReader::new(bytes.as_slice());
+    rustls_pemfile::private_key(&mut reader)
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "failed to parse PEM private key from {}: {e}",
+                    path.display()
+                ),
+            )
+        })?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("no PEM private key found in {}", path.display()),
+            )
+        })
+}
+
+fn load_root_store(path: &Path) -> io::Result<RootCertStore> {
+    let certs = load_pem_certs(path)?;
+    let mut roots = RootCertStore::empty();
+    let (added, _) = roots.add_parsable_certificates(certs);
+    if added == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("no valid CA certificates found in {}", path.display()),
+        ));
+    }
+    Ok(roots)
+}
+
+fn server_name_for_peer_addr(addr: &str) -> io::Result<ServerName<'static>> {
+    let host = if let Some(rest) = addr.strip_prefix('[') {
+        rest.split_once(']').map(|(h, _)| h).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("malformed bracketed peer address: {addr}"),
+            )
+        })?
+    } else {
+        addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr)
+    };
+    ServerName::try_from(host.to_owned()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cannot derive TLS server name from peer address {addr:?}; set --peer-tls-server-name"),
+        )
+    })
+}
+
+/// `TcpStream` wrapper that recomputes and applies the remaining absolute wall-clock deadline
+/// before EVERY underlying socket `read`, `write`, or `flush` — including multi-syscall loops
+/// inside `rustls` (`complete_io`, `read`, `write`, `flush`).
+struct DeadlineTcpStream {
+    inner: TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineTcpStream {
+    fn new(inner: TcpStream, deadline: Instant) -> Self {
+        Self { inner, deadline }
+    }
+
+    fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+    }
+}
+
+impl Read for DeadlineTcpStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        apply_deadline(&self.inner, self.deadline)?;
+        self.inner.read(buf)
+    }
+}
+
+impl Write for DeadlineTcpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        apply_deadline(&self.inner, self.deadline)?;
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        apply_deadline(&self.inner, self.deadline)?;
+        self.inner.flush()
+    }
+}
+
+/// Transport stream abstracting plaintext TCP and `rustls` TLS/mTLS with absolute per-syscall deadlines.
+enum PeerStream {
+    Plain(DeadlineTcpStream),
+    TlsClient(Box<rustls::StreamOwned<ClientConnection, DeadlineTcpStream>>),
+    TlsServer(Box<rustls::StreamOwned<ServerConnection, DeadlineTcpStream>>),
+}
+
+impl PeerStream {
+    fn set_deadline(&mut self, deadline: Instant) {
+        match self {
+            Self::Plain(s) => s.set_deadline(deadline),
+            Self::TlsClient(s) => s.sock.set_deadline(deadline),
+            Self::TlsServer(s) => s.sock.set_deadline(deadline),
+        }
+    }
+
+    fn complete_handshake_deadline(&mut self, deadline: Instant) -> io::Result<()> {
+        self.set_deadline(deadline);
+        match self {
+            Self::Plain(_) => Ok(()),
+            Self::TlsClient(s) => {
+                while s.conn.is_handshaking() {
+                    let _ = remaining_until(deadline)?;
+                    match s.conn.complete_io(&mut s.sock) {
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            }
+            Self::TlsServer(s) => {
+                while s.conn.is_handshaking() {
+                    let _ = remaining_until(deadline)?;
+                    match s.conn.complete_io(&mut s.sock) {
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Read for PeerStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::TlsClient(s) => s.read(buf),
+            Self::TlsServer(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for PeerStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::TlsClient(s) => s.write(buf),
+            Self::TlsServer(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::TlsClient(s) => s.flush(),
+            Self::TlsServer(s) => s.flush(),
+        }
+    }
+}
 
 /// Maximum JSON header frame size over the peer TCP link (16 MiB).
 const MAX_PEER_HEADER_BYTES: usize = 16 * 1024 * 1024;
@@ -166,6 +569,7 @@ pub struct PeerPool {
     timeout: Duration,
     cooldown_duration: Duration,
     promote_to_local: bool,
+    tls_client: Option<(Arc<ClientConfig>, Option<ServerName<'static>>)>,
     cooldowns: Mutex<HashMap<String, Instant>>,
     peer_hits: AtomicU64,
     peer_misses: AtomicU64,
@@ -181,20 +585,40 @@ impl PeerPool {
         timeout_ms: u64,
         promote_to_local: bool,
     ) -> Self {
+        Self::with_tls(peers, token_hex, timeout_ms, promote_to_local, None)
+            .expect("plaintext PeerPool construction cannot fail")
+    }
+
+    pub fn with_tls(
+        peers: Vec<String>,
+        token_hex: String,
+        timeout_ms: u64,
+        promote_to_local: bool,
+        tls_cfg: Option<&PeerTlsConfig>,
+    ) -> io::Result<Self> {
+        let tls_client = match tls_cfg {
+            Some(cfg) if !cfg.is_empty() && !peers.is_empty() => Some(cfg.build_client_config()?),
+            Some(cfg) if !cfg.is_empty() => {
+                cfg.validate_common()?;
+                None
+            }
+            _ => None,
+        };
         let timeout = Duration::from_millis(timeout_ms.max(50));
         let cooldown_duration = (timeout * 2).max(Duration::from_secs(2));
-        Self {
+        Ok(Self {
             peers,
             token_hex,
             timeout,
             cooldown_duration,
             promote_to_local,
+            tls_client,
             cooldowns: Mutex::new(HashMap::new()),
             peer_hits: AtomicU64::new(0),
             peer_misses: AtomicU64::new(0),
             peer_bytes_received: AtomicU64::new(0),
             peer_errors: AtomicU64::new(0),
-        }
+        })
     }
 
     #[must_use]
@@ -503,14 +927,27 @@ impl PeerPool {
         (total_chunks, total_bytes, failed_peers)
     }
 
-    fn connect(&self, addr: &str, deadline: Instant) -> io::Result<TcpStream> {
+    fn connect(&self, addr: &str, deadline: Instant) -> io::Result<PeerStream> {
         let remaining = remaining_until(deadline)?;
         let sock_addr = resolve_addr_bounded(addr, remaining)?;
         let rem_conn = remaining_until(deadline)?;
-        let stream = TcpStream::connect_timeout(&sock_addr, rem_conn)?;
-        let _ = stream.set_nodelay(true);
-        apply_deadline(&stream, deadline)?;
-        Ok(stream)
+        let tcp = TcpStream::connect_timeout(&sock_addr, rem_conn)?;
+        let _ = tcp.set_nodelay(true);
+        apply_deadline(&tcp, deadline)?;
+        let d_tcp = DeadlineTcpStream::new(tcp, deadline);
+        if let Some((ref client_cfg, ref sni_override)) = self.tls_client {
+            let server_name = match sni_override {
+                Some(s) => s.clone(),
+                None => server_name_for_peer_addr(addr)?,
+            };
+            let conn = ClientConnection::new(Arc::clone(client_cfg), server_name)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            let mut stream = PeerStream::TlsClient(Box::new(rustls::StreamOwned::new(conn, d_tcp)));
+            stream.complete_handshake_deadline(deadline)?;
+            Ok(stream)
+        } else {
+            Ok(PeerStream::Plain(d_tcp))
+        }
     }
 
     fn rpc_exists(
@@ -717,8 +1154,21 @@ impl PeerServer {
         token_hex: String,
         handler: Arc<dyn PeerHandler>,
     ) -> io::Result<Self> {
+        Self::start_with_tls(listen_addr, token_hex, None, handler)
+    }
+
+    pub fn start_with_tls(
+        listen_addr: &str,
+        token_hex: String,
+        tls_cfg: Option<&PeerTlsConfig>,
+        handler: Arc<dyn PeerHandler>,
+    ) -> io::Result<Self> {
         validate_peer_token(&token_hex)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let tls_server_cfg = match tls_cfg {
+            Some(cfg) if !cfg.is_empty() => Some(cfg.build_server_config()?),
+            _ => None,
+        };
         let listener = TcpListener::bind(listen_addr)?;
         let local_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -736,23 +1186,28 @@ impl PeerServer {
                         let prev = active_conns.fetch_add(1, Ordering::AcqRel);
                         if prev >= MAX_PEER_CONNECTIONS {
                             active_conns.fetch_sub(1, Ordering::AcqRel);
-                            let mut s = stream;
-                            let _ = write_json_frame_deadline(
-                                &mut s,
-                                &PeerResponse::Error {
-                                    code: "too_many_connections".into(),
-                                    message: "peer connection limit reached".into(),
-                                },
-                                Instant::now() + Duration::from_secs(2),
-                            );
+                            if tls_server_cfg.is_none() {
+                                let err_deadline = Instant::now() + Duration::from_secs(2);
+                                let mut s =
+                                    PeerStream::Plain(DeadlineTcpStream::new(stream, err_deadline));
+                                let _ = write_json_frame_deadline(
+                                    &mut s,
+                                    &PeerResponse::Error {
+                                        code: "too_many_connections".into(),
+                                        message: "peer connection limit reached".into(),
+                                    },
+                                    err_deadline,
+                                );
+                            }
                             continue;
                         }
                         let conns = Arc::clone(&active_conns);
                         let tok = Arc::clone(&token_arc);
                         let h = Arc::clone(&handler);
+                        let tls = tls_server_cfg.clone();
                         thread::spawn(move || {
                             let _guard = PeerConnGuard { conns };
-                            let _ = handle_peer_connection(stream, &tok, h.as_ref());
+                            let _ = handle_peer_connection(stream, &tok, tls.as_ref(), h.as_ref());
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -807,14 +1262,26 @@ impl Drop for PeerConnGuard {
 }
 
 fn handle_peer_connection(
-    mut stream: TcpStream,
+    tcp: TcpStream,
     expected_token_hex: &str,
+    tls_server_cfg: Option<&Arc<ServerConfig>>,
     handler: &dyn PeerHandler,
 ) -> io::Result<()> {
-    stream.set_nonblocking(false)?;
-    let _ = stream.set_nodelay(true);
+    tcp.set_nonblocking(false)?;
+    let _ = tcp.set_nodelay(true);
     let read_deadline = Instant::now() + INBOUND_REQUEST_DEADLINE;
     let write_deadline = Instant::now() + Duration::from_secs(30);
+
+    let d_tcp = DeadlineTcpStream::new(tcp, read_deadline);
+    let mut stream = if let Some(cfg) = tls_server_cfg {
+        let conn = ServerConnection::new(Arc::clone(cfg))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let mut s = PeerStream::TlsServer(Box::new(rustls::StreamOwned::new(conn, d_tcp)));
+        s.complete_handshake_deadline(read_deadline)?;
+        s
+    } else {
+        PeerStream::Plain(d_tcp)
+    };
 
     // Enforce absolute request-read deadline (defends against Slowloris trickle connections).
     let req: PeerRequest = match read_json_frame_deadline(&mut stream, read_deadline) {
@@ -925,7 +1392,7 @@ fn handle_peer_connection(
             for payload in payloads {
                 write_all_deadline(&mut stream, &payload, write_deadline)?;
             }
-            apply_deadline(&stream, write_deadline)?;
+            stream.set_deadline(write_deadline);
             stream.flush()?;
         }
         PeerOp::Purge { scope, fence_ms } => match handler.handle_purge(&scope, fence_ms) {
@@ -1040,9 +1507,14 @@ fn summarize_node(node_id: String, present: Option<&[bool]>) -> NodePrefixMatch 
     }
 }
 
-fn write_all_deadline(stream: &mut TcpStream, mut buf: &[u8], deadline: Instant) -> io::Result<()> {
+fn write_all_deadline(
+    stream: &mut PeerStream,
+    mut buf: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    stream.set_deadline(deadline);
     while !buf.is_empty() {
-        apply_deadline(stream, deadline)?;
+        let _ = remaining_until(deadline)?;
         match stream.write(buf) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -1059,12 +1531,13 @@ fn write_all_deadline(stream: &mut TcpStream, mut buf: &[u8], deadline: Instant)
 }
 
 fn read_exact_deadline(
-    stream: &mut TcpStream,
+    stream: &mut PeerStream,
     mut buf: &mut [u8],
     deadline: Instant,
 ) -> io::Result<()> {
+    stream.set_deadline(deadline);
     while !buf.is_empty() {
-        apply_deadline(stream, deadline)?;
+        let _ = remaining_until(deadline)?;
         match stream.read(buf) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -1084,7 +1557,7 @@ fn read_exact_deadline(
 }
 
 fn write_json_frame_deadline<T: Serialize>(
-    stream: &mut TcpStream,
+    stream: &mut PeerStream,
     msg: &T,
     deadline: Instant,
 ) -> io::Result<()> {
@@ -1098,12 +1571,12 @@ fn write_json_frame_deadline<T: Serialize>(
     let len = u32::try_from(body.len()).map_err(io::Error::other)?;
     write_all_deadline(stream, &len.to_le_bytes(), deadline)?;
     write_all_deadline(stream, &body, deadline)?;
-    apply_deadline(stream, deadline)?;
+    stream.set_deadline(deadline);
     stream.flush()
 }
 
 fn read_json_frame_deadline<T: for<'de> Deserialize<'de>>(
-    stream: &mut TcpStream,
+    stream: &mut PeerStream,
     deadline: Instant,
 ) -> io::Result<T> {
     let mut hdr = [0u8; 4];
@@ -1129,4 +1602,317 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, SanType};
+    use std::fs;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn mint_test_certs(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let write_pem = |name: &str, pem: &str, mode: u32| -> PathBuf {
+            let p = dir.join(name);
+            fs::write(&p, pem.as_bytes()).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_kp = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
+        let ca_path = write_pem("ca.pem", &ca_cert.pem(), 0o644);
+
+        let mut leaf_params = CertificateParams::new(vec!["peer.internal".to_string()]).unwrap();
+        leaf_params
+            .subject_alt_names
+            .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        let leaf_kp = KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_kp, &ca_cert, &ca_kp).unwrap();
+        let cert_path = write_pem("leaf.crt", &leaf_cert.pem(), 0o644);
+        let key_path = write_pem("leaf.key", &leaf_kp.serialize_pem(), 0o600);
+        (ca_path, cert_path, key_path)
+    }
+
+    #[test]
+    fn tls_pem_and_host_extraction_validation() {
+        let dir = std::env::temp_dir().join(format!("skv_peer_tls_val_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (ca_path, cert_path, key_path) = mint_test_certs(&dir);
+
+        // Bracketed IPv6, IPv4, and DNS extraction.
+        assert!(matches!(
+            server_name_for_peer_addr("[::1]:7755").unwrap(),
+            ServerName::IpAddress(_)
+        ));
+        assert!(matches!(
+            server_name_for_peer_addr("127.0.0.1:7755").unwrap(),
+            ServerName::IpAddress(_)
+        ));
+        assert!(matches!(
+            server_name_for_peer_addr("node-b.internal:7755").unwrap(),
+            ServerName::DnsName(_)
+        ));
+        assert!(server_name_for_peer_addr("[::1").is_err());
+
+        // Strict exact key mode: 0700, 0500, and special-bit modes (e.g. 01600) must be rejected;
+        // only exact 0600 or 0400 are allowed.
+        for bad_mode in [0o700u32, 0o500u32, 0o1600u32] {
+            let bad_key = dir.join(format!("key_{bad_mode:04o}.pem"));
+            fs::copy(&key_path, &bad_key).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(&bad_key, fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert!(
+                load_pem_private_key(&bad_key).is_err(),
+                "private key with mode {bad_mode:04o} must be rejected"
+            );
+        }
+
+        let key_0400 = dir.join("key0400.pem");
+        fs::copy(&key_path, &key_0400).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&key_0400, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(load_pem_private_key(&key_0400).is_ok());
+
+        // Empty, malformed, and oversized (> 4 MiB) PEMs fail closed.
+        let empty = dir.join("empty.pem");
+        fs::write(&empty, b"").unwrap();
+        assert!(load_pem_certs(&empty).is_err());
+
+        let malformed = dir.join("malformed.pem");
+        fs::write(&malformed, b"not a pem block").unwrap();
+        assert!(load_pem_certs(&malformed).is_err());
+
+        let oversized = dir.join("oversized.pem");
+        fs::write(&oversized, vec![b'A'; (MAX_TLS_PEM_BYTES as usize) + 16]).unwrap();
+        assert!(load_pem_certs(&oversized).is_err());
+
+        // Invalid SNI fails validation immediately.
+        let bad_sni = PeerTlsConfig {
+            cert_path: None,
+            key_path: None,
+            ca_path: Some(ca_path.clone()),
+            server_name: Some("bad host name!".into()),
+        };
+        assert!(bad_sni.build_client_config().is_err());
+
+        // Server-only TLS (no ca_path on server -> client needs only ca_path, no client cert).
+        let server_only = PeerTlsConfig {
+            cert_path: Some(cert_path),
+            key_path: Some(key_path),
+            ca_path: None,
+            server_name: None,
+        };
+        let client_only = PeerTlsConfig {
+            cert_path: None,
+            key_path: None,
+            ca_path: Some(ca_path),
+            server_name: None,
+        };
+        assert!(server_only.build_server_config().is_ok());
+        assert!(client_only.build_client_config().is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tls_absolute_deadlines_bound_fragmented_handshake_records_and_blocked_writes() {
+        let dir = std::env::temp_dir().join(format!("skv_peer_tls_dl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (ca_path, cert_path, key_path) = mint_test_certs(&dir);
+        let server_cfg = PeerTlsConfig {
+            cert_path: Some(cert_path),
+            key_path: Some(key_path),
+            ca_path: None,
+            server_name: None,
+        }
+        .build_server_config()
+        .unwrap();
+        let (client_cfg, _) = PeerTlsConfig {
+            cert_path: None,
+            key_path: None,
+            ca_path: Some(ca_path),
+            server_name: None,
+        }
+        .build_client_config()
+        .unwrap();
+
+        // 1. Fragmented valid TLS ClientHello record (trickled 1 byte every 40ms) MUST time out
+        //    strictly near 250ms with TimedOut/WouldBlock, NOT reject early as invalid TLS and
+        //    NOT reset the timeout on every byte!
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let sni = server_name_for_peer_addr(&addr.to_string()).unwrap();
+            let mut probe_client = ClientConnection::new(Arc::clone(&client_cfg), sni).unwrap();
+            let mut valid_client_hello = Vec::new();
+            probe_client.write_tls(&mut valid_client_hello).unwrap();
+            assert!(
+                valid_client_hello.len() > 40,
+                "expected full rustls ClientHello record"
+            );
+            let trickle = thread::spawn(move || {
+                let mut client = TcpStream::connect(addr).unwrap();
+                let _ = client.set_nodelay(true);
+                // Trickle a strict prefix of the valid ClientHello record so rustls stays in
+                // handshake read loops waiting for the remaining bytes of the record.
+                let prefix_len = valid_client_hello.len().min(40);
+                for &b in &valid_client_hello[..prefix_len] {
+                    if client.write_all(&[b]).is_err() {
+                        break;
+                    }
+                    let _ = client.flush();
+                    thread::sleep(Duration::from_millis(40));
+                }
+            });
+            let (srv_tcp, _) = listener.accept().unwrap();
+            let t0 = Instant::now();
+            let deadline = t0 + Duration::from_millis(250);
+            let conn = ServerConnection::new(Arc::clone(&server_cfg)).unwrap();
+            let mut s = PeerStream::TlsServer(Box::new(rustls::StreamOwned::new(
+                conn,
+                DeadlineTcpStream::new(srv_tcp, deadline),
+            )));
+            let err = s
+                .complete_handshake_deadline(deadline)
+                .expect_err("fragmented valid handshake must time out at deadline");
+            let elapsed = t0.elapsed();
+            assert!(
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ),
+                "expected timeout error on fragmented handshake, got: {err:?}"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(700),
+                "fragmented handshake fell outside absolute deadline window: {elapsed:?}"
+            );
+            drop(s);
+            let _ = trickle.join();
+        }
+
+        // 2. Fragmented valid encrypted TLS application record (trickled 2 bytes every 40ms across
+        //    multiple underlying reads) MUST time out strictly near 250ms with TimedOut/WouldBlock.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let scfg = Arc::clone(&server_cfg);
+            let srv_thread = thread::spawn(move || {
+                let (mut srv_tcp, _) = listener.accept().unwrap();
+                let _ = srv_tcp.set_nodelay(true);
+                let mut sconn = ServerConnection::new(scfg).unwrap();
+                while sconn.is_handshaking() {
+                    if sconn.complete_io(&mut srv_tcp).is_err() {
+                        return;
+                    }
+                }
+                // Encrypt one valid TLS application record into an in-memory buffer, then trickle
+                // its ciphertext 2 bytes at a time so rustls cannot assemble the record before the
+                // client's 250ms absolute deadline expires.
+                sconn.writer().write_all(&[0x42u8; 256]).unwrap();
+                let mut encrypted_record = Vec::new();
+                sconn.write_tls(&mut encrypted_record).unwrap();
+                assert!(encrypted_record.len() > 256);
+                for chunk in encrypted_record[..encrypted_record.len() - 1].chunks(2) {
+                    if srv_tcp.write_all(chunk).is_err() {
+                        break;
+                    }
+                    let _ = srv_tcp.flush();
+                    thread::sleep(Duration::from_millis(40));
+                }
+            });
+
+            let cli_tcp = TcpStream::connect(addr).unwrap();
+            let hs_dl = Instant::now() + Duration::from_secs(5);
+            let sni = server_name_for_peer_addr(&addr.to_string()).unwrap();
+            let cconn = ClientConnection::new(Arc::clone(&client_cfg), sni).unwrap();
+            let mut cs = PeerStream::TlsClient(Box::new(rustls::StreamOwned::new(
+                cconn,
+                DeadlineTcpStream::new(cli_tcp, hs_dl),
+            )));
+            cs.complete_handshake_deadline(hs_dl).unwrap();
+
+            let t_read = Instant::now();
+            let mut app_buf = [0u8; 256];
+            let err =
+                read_exact_deadline(&mut cs, &mut app_buf, t_read + Duration::from_millis(250))
+                    .expect_err("fragmented encrypted TLS record read must time out");
+            let read_elapsed = t_read.elapsed();
+            assert!(
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ),
+                "expected timeout error on fragmented app record, got: {err:?}"
+            );
+            assert!(
+                read_elapsed >= Duration::from_millis(200)
+                    && read_elapsed < Duration::from_millis(700),
+                "fragmented app record read fell outside absolute deadline window: {read_elapsed:?}"
+            );
+            drop(cs);
+            let _ = srv_thread.join();
+        }
+
+        // 3. Blocked TLS write into a full socket buffer with a non-reading peer MUST time out
+        //    strictly near 250ms with TimedOut/WouldBlock.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let scfg = Arc::clone(&server_cfg);
+            let hold = Arc::new(AtomicBool::new(true));
+            let hold_bg = Arc::clone(&hold);
+            let srv_thread = thread::spawn(move || {
+                let (srv_tcp, _) = listener.accept().unwrap();
+                let dl = Instant::now() + Duration::from_secs(5);
+                let conn = ServerConnection::new(scfg).unwrap();
+                let mut s = PeerStream::TlsServer(Box::new(rustls::StreamOwned::new(
+                    conn,
+                    DeadlineTcpStream::new(srv_tcp, dl),
+                )));
+                s.complete_handshake_deadline(dl).unwrap();
+                while hold_bg.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(25));
+                }
+            });
+
+            let cli_tcp = TcpStream::connect(addr).unwrap();
+            let hs_dl = Instant::now() + Duration::from_secs(5);
+            let sni = server_name_for_peer_addr(&addr.to_string()).unwrap();
+            let cconn = ClientConnection::new(Arc::clone(&client_cfg), sni).unwrap();
+            let mut cs = PeerStream::TlsClient(Box::new(rustls::StreamOwned::new(
+                cconn,
+                DeadlineTcpStream::new(cli_tcp, hs_dl),
+            )));
+            cs.complete_handshake_deadline(hs_dl).unwrap();
+
+            let t_write = Instant::now();
+            let big = vec![0xABu8; 32 * 1024 * 1024];
+            let err = write_all_deadline(&mut cs, &big, t_write + Duration::from_millis(250))
+                .expect_err("blocked TLS write must time out");
+            let write_elapsed = t_write.elapsed();
+            assert!(
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ),
+                "expected timeout error on blocked TLS write, got: {err:?}"
+            );
+            assert!(
+                write_elapsed >= Duration::from_millis(200)
+                    && write_elapsed < Duration::from_millis(900),
+                "blocked TLS write fell outside absolute deadline window: {write_elapsed:?}"
+            );
+
+            hold.store(false, Ordering::Release);
+            let _ = srv_thread.join();
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

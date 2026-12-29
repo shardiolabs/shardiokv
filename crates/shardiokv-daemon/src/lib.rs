@@ -18,7 +18,7 @@ pub use codecs::{
 pub use cuda_blas::CudaBlas;
 pub use cuda_ipc::CudaIpcPool;
 pub use kvtc::{KvtcCalibration, KvtcPerLayerRustCodec};
-pub use peer::{PeerMetricsSnapshot, PeerPool, PeerServer};
+pub use peer::{PeerMetricsSnapshot, PeerPool, PeerServer, PeerTlsConfig};
 pub use server::{DaemonConfig, ShardioKvServer};
 pub use shm::{MappedPool, ShmError};
 pub use sparse::SparseSessionStore;
