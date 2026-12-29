@@ -26,7 +26,7 @@ shardiokv run -- vllm serve Qwen/Qwen3-0.6B --host 127.0.0.1
 
 ![Shardio KV v0.6.0 architecture](docs/assets/shardiokv-architecture.svg)
 
-- **Control plane:** Authenticated Unix domain socket (`AF_UNIX`) with peer UID verification, `0600` launch token, and connection-scoped pools. Zero network listeners open by default; optional multi-node peer serving (`--peer-listen` / `--peer`) uses constant-time shared-token auth over private networks or tunnels.
+- **Control plane:** Authenticated Unix domain socket (`AF_UNIX`) with peer UID verification, `0600` launch token, and connection-scoped pools. Zero network listeners open by default; optional multi-node peer serving (`--peer-listen` / `--peer`) supports constant-time shared-token auth with built-in pure-Rust TLS / mutual TLS (`--peer-tls-cert`, `--peer-tls-key`, `--peer-tls-ca`).
 - **Data plane:** Multi-bank (`4 × 32 MiB`) Linux `memfd` pools transferred via `SCM_RIGHTS` and page-locked via stdlib `ctypes` `cudaHostRegister` (`10.8 GB/s` H2D on a 16 GiB discrete GPU, matching `torch.empty(..., pin_memory=True)`), GPU-side pack/unpack, async CUDA copy stream overlapping saves with forward layers, O(1) LRU `Arc<Vec<u8>>` L1 arena with lazy L2 BLAKE3 hashing, negotiated 64-char hex wire keys, parallel direct-into-`memfd` Rayon decode, plus opt-in `CUDA IPC`. Optional L2 spills to `0600` files (`POSIX_FADV_DONTNEED`, parallel lock-free NVMe reads); `--l2-durable` adds a BLAKE3-checksummed binary snapshot (`manifest.v2.bin`) + WAL (`manifest.v2.wal`) surviving graceful daemon restarts.
 - **Channel-enforced codecs:** Lossy codecs (`fp8e4m3`, `turboquant35`, `turboquant25`, calibrated `kvtc`) apply only to attention KV. On `RecurrentState` (Mamba/GDN/PLE) and `SinkTailVerbatim`, the daemon automatically forces `passthrough` storage and Rust key derivation rejects lossy codecs with `LossyCodecOnLosslessChannel`.
 - **Two distinct vLLM paths:** Standard `shardiokv run` wires the V1 KV connector for cross-request prefix reuse (supporting `TP >= 2`, `PP >= 2`, chunked prefill, and `SupportsHMA`). `shardiokv run --sparse` installs a separate vLLM `CUSTOM` attention backend (`vllm.general_plugins`), disables prefix caching (`--no-enable-prefix-caching`), and bounds active GPU KV per sequence with approximate retrieval (no cross-request prefix reuse).
@@ -61,7 +61,7 @@ Full hardware configs, standalone Hugging Face full-KV vs. sparse comparisons, a
 ## Use Something Else When
 
 - **Your prefixes already fit in GPU VRAM:** engine-native prefix caching has lower latency and zero serialization overhead.
-- **You need RDMA fabric transfers, GPUDirect Storage, CacheBlend non-prefix reuse, or prefill/decode disaggregation:** use **LMCache**, **Mooncake**, or **NVIDIA Dynamo / NIXL**. Shardio KV's opt-in peer pool uses plaintext TCP over private networks or tunnels for small clusters without RDMA/GDS infrastructure.
+- **You need RDMA fabric transfers, GPUDirect Storage, CacheBlend non-prefix reuse, or prefill/decode disaggregation:** use **LMCache**, **Mooncake**, or **NVIDIA Dynamo / NIXL**. Shardio KV's opt-in peer pool uses TCP (with optional built-in TLS / mTLS) for small clusters without RDMA/GDS infrastructure.
 - **You need cross-engine KV interchange:** blocks written by vLLM are read by compatible vLLM configs; SGLang and `llama.cpp` maintain their own layouts.
 - **You need exact long-context recall:** do not use `--sparse`; sparse retrieval is approximate, slower when full KV fits, and turns off cross-request prefix caching.
 
@@ -73,7 +73,7 @@ Full hardware configs, standalone Hugging Face full-KV vs. sparse comparisons, a
 |---|---|---|
 | `shardiokv run -- vllm serve ...` | Single-command external KV cache | Private temporary daemon; exits with the engine. |
 | `shardiokv serve --l2-dir /nvme/skv --l2-durable` + `shardiokv run --attach -- ...` | Persist cache across engine **and** daemon restarts | WAL + BLAKE3 binary snapshot (`manifest.v2.bin`) survives graceful `SIGTERM`; omit `--l2-durable` for ephemeral overflow. |
-| `shardiokv serve --peer-listen ... --peer ... --peer-token-file ...` | Multi-node peer KV pool (private LAN/tunnel) | Shares compressed chunks over authenticated TCP with `Locate` affinity and `shardiokv purge --propagate`. |
+| `shardiokv serve --peer-listen ... --peer ... --peer-token-file ... [--peer-tls-cert ... --peer-tls-key ... --peer-tls-ca ...]` | Multi-node peer KV pool (TCP or built-in TLS/mTLS) | Shares compressed chunks over authenticated TCP or built-in `rustls` TLS/mTLS with `Locate` affinity and `shardiokv purge --propagate`. |
 | `shardiokv run --sparse --l2-dir /nvme/skv -- vllm serve ...` | Bounded active GPU KV on long contexts (vLLM only) | Disables prefix caching; approximate retrieval; pass `--l2-dir` on local NVMe/SSD for cold `.sseg` spill. |
 | `shardiokv serve --codec passthrough` + `shardiokv proxy --engine llamacpp` | Cold-restart slot restore for `llama-server` | Zero Python; shares `--slot-save-path` with `llama-server --slots`. |
 | `shardiokv proxy --engine vllm --salt-from-bearer` | Derive per-tenant `cache_salt` from Bearer keys | Cache namespace isolation only — not client authentication. |

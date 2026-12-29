@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use shardiokv_core::{CodecId, PROTOCOL_VERSION, RetentionMode};
-use shardiokv_daemon::{DaemonConfig, ShardioKvServer};
+use shardiokv_daemon::{DaemonConfig, PeerTlsConfig, ShardioKvServer};
 
 pub(crate) static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -74,6 +74,10 @@ fn serve_usage() -> &'static str {
        --peer-token-file <path>      Optional 0600 cluster token file for peer TCP auth (defaults to --token-file)\n\
        --peer-timeout-ms <N>         Per-RPC peer TCP timeout in milliseconds (default: 2000)\n\
        --no-peer-promote             Do not copy remote peer hits into local L1/L2\n\
+       --peer-tls-cert <path>        PEM certificate chain for peer TLS/mTLS\n\
+       --peer-tls-key <path>         PEM private key for peer TLS/mTLS (0600/0400, not symlink)\n\
+       --peer-tls-ca <path>          PEM CA bundle verifying peer certs (enables mTLS on --peer-listen)\n\
+       --peer-tls-server-name <name> Optional TLS SNI / server name override for outbound --peer\n\
        --codec <name>                passthrough | fp8 | turboquant35 | turboquant25 | kvtc (default: turboquant35)\n\
        --kvtc-calib <path>           Path to .skvcalib file (required for --codec kvtc)\n\
        --kvtc-device <mode>          auto | cpu | cuda (default: auto)\n\
@@ -651,6 +655,7 @@ fn run_serve(args: &[String]) {
     let mut peer_token_file: Option<PathBuf> = None;
     let mut peer_timeout_ms: u64 = 2000;
     let mut peer_promote = true;
+    let mut peer_tls = PeerTlsConfig::default();
     let mut kvtc_calib_path: Option<PathBuf> = None;
     let mut kvtc_use_gpu = true;
     let mut codec = CodecId::TurboQuant35;
@@ -706,6 +711,38 @@ fn run_serve(args: &[String]) {
                 peer_timeout_ms = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(2000);
             }
             "--no-peer-promote" => peer_promote = false,
+            "--peer-tls-cert" => {
+                i += 1;
+                peer_tls.cert_path = Some(PathBuf::from(args.get(i).unwrap_or_else(|| {
+                    eprintln!("--peer-tls-cert requires a path");
+                    std::process::exit(2);
+                })));
+            }
+            "--peer-tls-key" => {
+                i += 1;
+                peer_tls.key_path = Some(PathBuf::from(args.get(i).unwrap_or_else(|| {
+                    eprintln!("--peer-tls-key requires a path");
+                    std::process::exit(2);
+                })));
+            }
+            "--peer-tls-ca" => {
+                i += 1;
+                peer_tls.ca_path = Some(PathBuf::from(args.get(i).unwrap_or_else(|| {
+                    eprintln!("--peer-tls-ca requires a path");
+                    std::process::exit(2);
+                })));
+            }
+            "--peer-tls-server-name" => {
+                i += 1;
+                peer_tls.server_name = Some(
+                    args.get(i)
+                        .unwrap_or_else(|| {
+                            eprintln!("--peer-tls-server-name requires a value");
+                            std::process::exit(2);
+                        })
+                        .clone(),
+                );
+            }
             "--kvtc-calib" => {
                 i += 1;
                 kvtc_calib_path = args.get(i).map(PathBuf::from);
@@ -843,6 +880,11 @@ fn run_serve(args: &[String]) {
         peer_token_hex,
         peer_timeout_ms,
         peer_promote,
+        peer_tls: if peer_tls.is_empty() {
+            None
+        } else {
+            Some(peer_tls.clone())
+        },
     };
 
     install_signal_handlers();
@@ -852,8 +894,15 @@ fn run_serve(args: &[String]) {
         std::process::exit(1);
     });
     if let Some(paddr) = server.peer_addr() {
+        let peer_transport = if peer_tls.cert_path.is_some() && peer_tls.ca_path.is_some() {
+            "peer mTLS"
+        } else if peer_tls.cert_path.is_some() {
+            "peer TLS"
+        } else {
+            "peer TCP"
+        };
         eprintln!(
-            "shardiokv {} listening on {} (peer TCP: {paddr}, token: {})",
+            "shardiokv {} listening on {} ({peer_transport}: {paddr}, token: {})",
             env!("CARGO_PKG_VERSION"),
             socket_path.display(),
             token_path.display()

@@ -26,7 +26,9 @@ use crate::arena::{
 use crate::codecs::{decode_slice_into, decode_with_codec, encode_with_codec_owned};
 use crate::cuda_ipc::CudaIpcPool;
 use crate::kvtc::{KvtcCalibration, KvtcPerLayerRustCodec};
-use crate::peer::{PeerHandler, PeerPool, PeerServer, VerifiedPeerChunk, validate_peer_token};
+use crate::peer::{
+    PeerHandler, PeerPool, PeerServer, PeerTlsConfig, VerifiedPeerChunk, validate_peer_token,
+};
 use crate::shm::{MappedPool, ShmError, recv_frame_with_fd, send_frame_with_fd, verify_peer_uid};
 use crate::sparse::{SparseSessionStore, execute_sparse_decode_plan};
 
@@ -73,6 +75,8 @@ pub struct DaemonConfig {
     pub peer_timeout_ms: u64,
     /// Promote compressed chunks fetched from peers into local L1/L2 arena (default true).
     pub peer_promote: bool,
+    /// Optional built-in TLS / mTLS configuration for `--peer-listen` and `--peer`.
+    pub peer_tls: Option<PeerTlsConfig>,
 }
 
 enum PoolBackend {
@@ -524,7 +528,19 @@ impl ShardioKvServer {
             cfg.l2_max_bytes,
             cfg.per_salt_quota_bytes,
         );
-        let peer_pool = PeerPool::new(
+        if let Some(ref tls) = cfg.peer_tls
+            && !tls.is_empty()
+            && cfg.peer_listen.is_none()
+            && cfg.peers.is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--peer-tls-* requires --peer-listen or --peer",
+            ));
+        }
+
+        let peer_tls_cfg = cfg.peer_tls.clone();
+        let peer_pool = PeerPool::with_tls(
             cfg.peers.clone(),
             effective_peer_token.clone(),
             if cfg.peer_timeout_ms == 0 {
@@ -533,7 +549,8 @@ impl ShardioKvServer {
                 cfg.peer_timeout_ms
             },
             cfg.peer_promote,
-        );
+            peer_tls_cfg.as_ref(),
+        )?;
         let peer_listen_opt = cfg.peer_listen.clone();
         let shared = Arc::new(SharedDaemon {
             cfg,
@@ -555,9 +572,10 @@ impl ShardioKvServer {
         });
 
         let peer_server = if let Some(listen_addr) = peer_listen_opt {
-            match PeerServer::start(
+            match PeerServer::start_with_tls(
                 &listen_addr,
                 effective_peer_token,
+                peer_tls_cfg.as_ref(),
                 Arc::clone(&shared) as Arc<dyn PeerHandler>,
             ) {
                 Ok(ps) => Some(ps),
@@ -1927,6 +1945,7 @@ mod tests {
             peer_token_hex: None,
             peer_timeout_ms: 2000,
             peer_promote: true,
+            peer_tls: None,
         }
     }
 
@@ -3528,6 +3547,414 @@ mod tests {
         node_c.stop();
         bh_stop.store(true, Ordering::Release);
         let _ = bh_handle.join();
+        node_b.stop();
+        node_a.stop();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn multinode_peer_mtls_and_negative_security_guards() {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, SanType};
+        use std::net::IpAddr;
+
+        let tmp = std::env::temp_dir().join(format!("shardiokv_mtls_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let write_pem = |name: &str, pem: &str, mode: u32| -> PathBuf {
+            let p = tmp.join(name);
+            fs::write(&p, pem.as_bytes()).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+
+        // Mint cluster CA + leaf cert (IP SAN 127.0.0.1 + DNS SAN peer.internal) + rogue CA.
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_kp = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
+        let ca_path = write_pem("ca.pem", &ca_cert.pem(), 0o644);
+
+        let mut leaf_params = CertificateParams::new(vec!["peer.internal".to_string()]).unwrap();
+        leaf_params
+            .subject_alt_names
+            .push(SanType::IpAddress(IpAddr::V4(
+                std::net::Ipv4Addr::LOCALHOST,
+            )));
+        let leaf_kp = KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_kp, &ca_cert, &ca_kp).unwrap();
+        let cert_path = write_pem("peer.crt", &leaf_cert.pem(), 0o644);
+        let key_path = write_pem("peer.key", &leaf_kp.serialize_pem(), 0o600);
+        let bad_mode_key = write_pem("bad_mode.key", &leaf_kp.serialize_pem(), 0o644);
+        let symlink_key = tmp.join("symlink.key");
+        std::os::unix::fs::symlink(&key_path, &symlink_key).unwrap();
+
+        let mut rogue_ca_params = CertificateParams::default();
+        rogue_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let rogue_ca_kp = KeyPair::generate().unwrap();
+        let rogue_ca_cert = rogue_ca_params.self_signed(&rogue_ca_kp).unwrap();
+        let mut rogue_leaf_params =
+            CertificateParams::new(vec!["peer.internal".to_string()]).unwrap();
+        rogue_leaf_params
+            .subject_alt_names
+            .push(SanType::IpAddress(IpAddr::V4(
+                std::net::Ipv4Addr::LOCALHOST,
+            )));
+        let rogue_leaf_kp = KeyPair::generate().unwrap();
+        let rogue_leaf_cert = rogue_leaf_params
+            .signed_by(&rogue_leaf_kp, &rogue_ca_cert, &rogue_ca_kp)
+            .unwrap();
+        let rogue_cert_path = write_pem("rogue.crt", &rogue_leaf_cert.pem(), 0o644);
+        let rogue_key_path = write_pem("rogue.key", &rogue_leaf_kp.serialize_pem(), 0o600);
+
+        let token = "99".repeat(32);
+        let peer_secret = "88".repeat(32);
+        let slot_bytes = 2 * 8 * 16 * 128 * 2;
+        let layout = KvLayoutFingerprint {
+            engine_kind: "vllm".into(),
+            dtype: "bf16".into(),
+            layout_tag: "NHD".into(),
+            tp_size: 1,
+            kv_rank: 0,
+            head_dim: 128,
+            n_kv_heads: 8,
+        };
+
+        // 1. Fail-closed startup validation checks.
+        let check_startup_rejected = |label: &str, cfg: DaemonConfig| {
+            assert!(
+                ShardioKvServer::start(cfg).is_err(),
+                "expected startup failure for {label}"
+            );
+        };
+        {
+            let mut c = base_cfg(tmp.join("v1.sock"), token.clone(), None, slot_bytes);
+            c.peer_tls = Some(PeerTlsConfig {
+                cert_path: Some(cert_path.clone()),
+                key_path: Some(key_path.clone()),
+                ca_path: Some(ca_path.clone()),
+                server_name: None,
+            });
+            check_startup_rejected("tls without peer-listen or peer", c);
+        }
+        {
+            let mut c = base_cfg(tmp.join("v2.sock"), token.clone(), None, slot_bytes);
+            c.peer_listen = Some("127.0.0.1:0".into());
+            c.peer_token_hex = Some(peer_secret.clone());
+            c.peer_tls = Some(PeerTlsConfig {
+                cert_path: Some(cert_path.clone()),
+                key_path: Some(bad_mode_key.clone()),
+                ca_path: Some(ca_path.clone()),
+                server_name: None,
+            });
+            check_startup_rejected("0644 key permissions", c);
+        }
+        {
+            let mut c = base_cfg(tmp.join("v3.sock"), token.clone(), None, slot_bytes);
+            c.peer_listen = Some("127.0.0.1:0".into());
+            c.peer_token_hex = Some(peer_secret.clone());
+            c.peer_tls = Some(PeerTlsConfig {
+                cert_path: Some(cert_path.clone()),
+                key_path: Some(symlink_key.clone()),
+                ca_path: Some(ca_path.clone()),
+                server_name: None,
+            });
+            check_startup_rejected("symlink key", c);
+        }
+        {
+            let mut c = base_cfg(tmp.join("v4.sock"), token.clone(), None, slot_bytes);
+            c.peer_listen = Some("127.0.0.1:0".into());
+            c.peer_token_hex = Some(peer_secret.clone());
+            c.peer_tls = Some(PeerTlsConfig {
+                cert_path: Some(cert_path.clone()),
+                key_path: None,
+                ca_path: Some(ca_path.clone()),
+                server_name: None,
+            });
+            check_startup_rejected("cert without key", c);
+        }
+        {
+            let mut c = base_cfg(tmp.join("v5.sock"), token.clone(), None, slot_bytes);
+            c.peer_listen = Some("127.0.0.1:0".into());
+            c.peer_token_hex = Some(peer_secret.clone());
+            c.peer_tls = Some(PeerTlsConfig {
+                cert_path: None,
+                key_path: None,
+                ca_path: Some(ca_path.clone()),
+                server_name: None,
+            });
+            check_startup_rejected("listener with ca but no cert/key", c);
+        }
+        {
+            let mut c = base_cfg(tmp.join("v6.sock"), token.clone(), None, slot_bytes);
+            c.peers = vec!["127.0.0.1:1".into()];
+            c.peer_token_hex = Some(peer_secret.clone());
+            c.peer_tls = Some(PeerTlsConfig {
+                cert_path: Some(cert_path.clone()),
+                key_path: Some(key_path.clone()),
+                ca_path: None,
+                server_name: None,
+            });
+            check_startup_rejected("outbound peer with cert/key but no ca", c);
+        }
+
+        // 2. Start Node A with mTLS (`--peer-listen` + cert + key + ca).
+        let mtls_cfg = PeerTlsConfig {
+            cert_path: Some(cert_path.clone()),
+            key_path: Some(key_path.clone()),
+            ca_path: Some(ca_path.clone()),
+            server_name: None,
+        };
+        let sock_a = tmp.join("node_a.sock");
+        let mut cfg_a = base_cfg(sock_a.clone(), token.clone(), None, slot_bytes);
+        cfg_a.peer_listen = Some("127.0.0.1:0".into());
+        cfg_a.peer_token_hex = Some(peer_secret.clone());
+        cfg_a.peer_tls = Some(mtls_cfg.clone());
+        let mut node_a = ShardioKvServer::start(cfg_a).unwrap();
+        let peer_a_addr = node_a.peer_addr().unwrap().to_string();
+
+        // Save one chunk on Node A.
+        let stream_a = UnixStream::connect(&sock_a).unwrap();
+        let _ = rpc(
+            &stream_a,
+            &WireRequest::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                launch_token_hex: token.clone(),
+                engine_id: "mtls-a".into(),
+                layout: layout.clone(),
+                preferred_codec: CodecId::Passthrough,
+                calib_digest: [0u8; 32],
+            },
+            None,
+        );
+        let fd_a = create_memfd(slot_bytes);
+        let pool_a = MappedPool::from_fd(fd_a.try_clone().unwrap(), slot_bytes).unwrap();
+        let payload = vec![0x5Au8; slot_bytes];
+        unsafe {
+            pool_a
+                .scatter_slots_locked(&[0], slot_bytes, &payload)
+                .unwrap()
+        };
+        assert_eq!(
+            rpc(
+                &stream_a,
+                &WireRequest::RegisterPool {
+                    pool_id: 1,
+                    kind: PoolKind::Memfd,
+                    byte_len: slot_bytes as u64,
+                    ipc_handle: vec![],
+                    slot_bytes: Some(slot_bytes as u32),
+                },
+                Some(fd_a.as_raw_fd()),
+            ),
+            WireResponse::Ok
+        );
+        let key = ChunkKey([0x77; 32]);
+        let salt = b"tenant-mtls".to_vec();
+        let md = [0x42; 32];
+        assert_eq!(
+            rpc(
+                &stream_a,
+                &WireRequest::StartSave {
+                    op_id: 1,
+                    transfers: vec![shardiokv_core::TransferSpec {
+                        key,
+                        channel: shardiokv_core::ChannelKind::AttentionKv,
+                        pool_id: 1,
+                        slot_ids: vec![0],
+                        layer_group_id: 0,
+                        rope_offset: 0,
+                        cache_salt: salt.clone(),
+                        model_digest: md,
+                    }],
+                },
+                None,
+            ),
+            WireResponse::Ok
+        );
+        let _ = rpc(
+            &stream_a,
+            &WireRequest::WaitSave {
+                op_id: 1,
+                timeout_ms: 5000,
+            },
+            None,
+        );
+
+        // 3. Negative peer clients against mTLS Node A:
+        //    (a) plaintext client, (b) TLS without client cert, (c) rogue CA client cert,
+        //    (d) valid mTLS + wrong token, (e) valid mTLS + mismatched SNI.
+        let neg_cases: Vec<(&str, String, Option<PeerTlsConfig>)> = vec![
+            ("plaintext_client", peer_secret.clone(), None),
+            (
+                "tls_without_client_cert",
+                peer_secret.clone(),
+                Some(PeerTlsConfig {
+                    cert_path: None,
+                    key_path: None,
+                    ca_path: Some(ca_path.clone()),
+                    server_name: None,
+                }),
+            ),
+            (
+                "rogue_client_cert",
+                peer_secret.clone(),
+                Some(PeerTlsConfig {
+                    cert_path: Some(rogue_cert_path),
+                    key_path: Some(rogue_key_path),
+                    ca_path: Some(ca_path.clone()),
+                    server_name: None,
+                }),
+            ),
+            (
+                "valid_mtls_wrong_token",
+                "77".repeat(32),
+                Some(mtls_cfg.clone()),
+            ),
+            (
+                "valid_mtls_wrong_sni",
+                peer_secret.clone(),
+                Some(PeerTlsConfig {
+                    cert_path: Some(cert_path.clone()),
+                    key_path: Some(key_path.clone()),
+                    ca_path: Some(ca_path.clone()),
+                    server_name: Some("wrong.internal".into()),
+                }),
+            ),
+        ];
+        for (label, tok_hex, tls_opt) in neg_cases {
+            let pool = PeerPool::with_tls(
+                vec![peer_a_addr.clone()],
+                tok_hex,
+                1500,
+                true,
+                tls_opt.as_ref(),
+            )
+            .unwrap();
+            let hits = pool.batch_exists_any(&[key]);
+            assert_eq!(hits, vec![false], "negative case {label} must not hit");
+            assert!(
+                pool.metrics().peer_errors >= 1,
+                "negative case {label} must record peer error"
+            );
+        }
+
+        // 4. Positive Node B with matching mTLS + DNS SNI (`peer.internal`): Exists, Load +
+        //    local promotion, Locate, and Purge --propagate MUST all succeed end-to-end!
+        let sock_b = tmp.join("node_b.sock");
+        let mut cfg_b = base_cfg(sock_b.clone(), token.clone(), None, slot_bytes);
+        cfg_b.peers = vec![peer_a_addr.clone()];
+        cfg_b.peer_token_hex = Some(peer_secret);
+        cfg_b.peer_tls = Some(PeerTlsConfig {
+            cert_path: Some(cert_path),
+            key_path: Some(key_path),
+            ca_path: Some(ca_path),
+            server_name: Some("peer.internal".into()),
+        });
+        let mut node_b = ShardioKvServer::start(cfg_b).unwrap();
+        let stream_b = UnixStream::connect(&sock_b).unwrap();
+        let _ = rpc(
+            &stream_b,
+            &WireRequest::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                launch_token_hex: token,
+                engine_id: "mtls-b".into(),
+                layout,
+                preferred_codec: CodecId::Passthrough,
+                calib_digest: [0u8; 32],
+            },
+            None,
+        );
+        let fd_b = create_memfd(slot_bytes);
+        let pool_b = MappedPool::from_fd(fd_b.try_clone().unwrap(), slot_bytes).unwrap();
+        assert_eq!(
+            rpc(
+                &stream_b,
+                &WireRequest::RegisterPool {
+                    pool_id: 1,
+                    kind: PoolKind::Memfd,
+                    byte_len: slot_bytes as u64,
+                    ipc_handle: vec![],
+                    slot_bytes: Some(slot_bytes as u32),
+                },
+                Some(fd_b.as_raw_fd()),
+            ),
+            WireResponse::Ok
+        );
+
+        let WireResponse::ExistsResult { present } = rpc(
+            &stream_b,
+            &WireRequest::BatchExists { keys: vec![key] },
+            None,
+        ) else {
+            panic!("expected ExistsResult");
+        };
+        assert_eq!(present, vec![true]);
+
+        assert_eq!(
+            rpc(
+                &stream_b,
+                &WireRequest::StartLoad {
+                    op_id: 2,
+                    request_id: "mtls-req".into(),
+                    transfers: vec![shardiokv_core::TransferSpec {
+                        key,
+                        channel: shardiokv_core::ChannelKind::AttentionKv,
+                        pool_id: 1,
+                        slot_ids: vec![0],
+                        layer_group_id: 0,
+                        rope_offset: 0,
+                        cache_salt: salt.clone(),
+                        model_digest: md,
+                    }],
+                },
+                None,
+            ),
+            WireResponse::Ok
+        );
+        let loaded = pool_b.gather_slots(&[0], slot_bytes).unwrap();
+        assert_eq!(loaded, payload);
+
+        let WireResponse::LocateResult { nodes } =
+            rpc(&stream_b, &WireRequest::Locate { keys: vec![key] }, None)
+        else {
+            panic!("expected LocateResult");
+        };
+        assert_eq!(nodes.len(), 2);
+        assert!(
+            nodes
+                .iter()
+                .all(|n| n.reachable && n.matched_prefix_chunks == 1)
+        );
+
+        let WireResponse::Purged {
+            chunks_removed,
+            failed_peers,
+            ..
+        } = rpc(
+            &stream_b,
+            &WireRequest::Purge {
+                scope: PurgeScope::Salt(salt),
+                propagate: true,
+            },
+            None,
+        )
+        else {
+            panic!("expected Purged");
+        };
+        assert_eq!(failed_peers, Vec::<String>::new());
+        assert_eq!(chunks_removed, 2);
+
+        let WireResponse::ExistsResult { present: after } = rpc(
+            &stream_a,
+            &WireRequest::BatchExists { keys: vec![key] },
+            None,
+        ) else {
+            panic!("expected ExistsResult");
+        };
+        assert_eq!(after, vec![false]);
+
         node_b.stop();
         node_a.stop();
         let _ = fs::remove_dir_all(&tmp);
