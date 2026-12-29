@@ -123,7 +123,7 @@ Verified end-to-end across dense, hybrid linear+attention, and interleaved SWA+N
 
 | Model (Architecture) | Context | Total Mem (`MemUsed`, delta vs boot) | Cold NVMe (`Fp8`) | Elapsed | Live Recall & Notes |
 |---|---|---:|---:|---:|---|
-| **`Qwen3-32B-NVFP4`** (Dense, `64` full-attn, `kvh=8, hd=128`, YaRN 4×) | **30K** (`30,140` tok) | `31,282–31,500 MiB` (`+3,063–3,281 MiB`) | `3,756.9 MiB` | `70.7–75.7 s` | **`2/3` needles + absent control** (`ALPHA@15%`, `GAMMA@80%`, `ABSENT` passed; `BETA@50%` missed) |
+| **`Qwen3-32B-NVFP4`** (Dense, `64` full-attn, `kvh=8, hd=128`, YaRN 4×) | **30K** (`30,140–30,142` tok) | `31,282–31,500 MiB` (`+3,063–3,281 MiB`) | `3,754.9–3,758.9 MiB` | `70.7–75.7 s` | **`2/3` needles + absent control** (`ALPHA@15%`, `GAMMA@80%`, `ABSENT` passed; `BETA@50%` missed) |
 | **`Qwen3-32B-NVFP4`** | **64K** (`64,132` tok) | `32,132 MiB` (`+3,913 MiB`) | `8,072.6 MiB` | `156.5 s` | **Exact `COBALT-8841-RIDGE`** (vs `16.0 GiB` full BF16 KV) |
 | **`Qwen3-32B-NVFP4`** | **120K** (`120,132` tok) | `32,741 MiB` (`+4,522 MiB`) | `14,723.1 MiB` | `292.97 s` | **Missed** (`NOT PRESENT` returned for present needle; `14.38 GiB` cold FP8 vs `~29.3 GiB` theoretical full BF16 KV). Receipt: [gb10-qwen3-32b-dense-sparse.json](../../bench/e2e_before_after/results/gb10-qwen3-32b-dense-sparse.json) |
 | **`Qwen3.8-27B-NVFP4`** (Hybrid, `48` GDN + `16` full-attn, `kvh=4, hd=256`) | **31K** (`31,215` tok) | `44,840–44,966 MiB` (`+219–345 MiB`) | `965.3–1,930.5 MiB` | `16.8–18.1 s` | **`0/3` exact positive probes** (`ALPHA@15%` partial `COBALT-8841`, `BETA@50%` & `GAMMA@80%` missed); `ABSENT` control passed |

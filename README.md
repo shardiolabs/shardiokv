@@ -96,8 +96,8 @@ CPU and synthetic daemon tests do not establish live GPU engine qualification.
 
 | Engine | Integration | Tested Versions & Hardware | Scope & Limits |
 |---|---|---|---|
-| **vLLM** | V1 `KVConnector` (`shardiokv_vllm.connector`) | `0.35.0`, `0.36.0` (1× & 2× GB10, 16 GiB discrete GPU / RTX 4090 Mobile) | Per-request `cache_salt`, `SupportsHMA`, `fp8`, `cumem` sleep/wake, `PURGE(Salt)`, chunked prefill, durable L2, 2-host peer pool, `TP=2`, `PP=2`. |
-| **vLLM (`--sparse`)** | `vllm.general_plugins` (`CUSTOM` backend) | `0.35.0`, `0.36.0` (GB10, 16 GiB discrete GPU / RTX 4090 Mobile) | Dense & hybrid models; no cross-request prefix reuse; approximate recall (refuses NoPE models by default unless `--sparse-allow-nope`). |
+| **vLLM** | V1 `KVConnector` (`shardiokv_vllm.connector`) | `0.35.0`, `0.36.0` (1× & 2× GB10, 16 GiB discrete GPU / RTX 4090 Mobile) | Per-request `cache_salt`, `SupportsHMA`, `fp8`, `cumem` sleep/wake, `PURGE(Salt)`, chunked prefill, durable L2, 2-host peer pool, `TP=2`, `PP=2`. *(Built-in peer TLS/mTLS is CPU/synthetic-tested only.)* |
+| **vLLM (`--sparse`)** | `vllm.general_plugins` (`CUSTOM` backend) | `0.35.0`, `0.36.0` (GB10, 16 GiB discrete GPU / RTX 4090 Mobile) | Dense & hybrid models; no cross-request prefix reuse; approximate recall. *(Default NoPE refusal guard and `--sparse-allow-nope` override are CPU/synthetic-tested only.)* |
 | **SGLang** | Dynamic `HiCacheStorage` L3 (`shardiokv_sglang.hicache`) | `1.0.1` (16 GiB discrete GPU / RTX 4090 Mobile, `TP=1`) | Deployment-scoped salt; BF16 & `fp8_e4m3`. Multi-rank `batch_exists_all_ranks()` / `locate()` CPU-tested only. |
 | **`llama.cpp`** | Native `shardiokv proxy` + C++17 `shardiokv-llamacpp-slot` | `v1.2.0` (16 GiB discrete GPU / RTX 4090 Mobile) | Opaque passthrough slot snapshots; requires shared `--slot-save-path`. |
 
