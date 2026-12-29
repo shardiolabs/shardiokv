@@ -97,7 +97,9 @@ class ShardioSparseOffloadClient:
         self.max_staging_blocks = int(max_staging_blocks)
         self.num_prefetch_banks = max(2, int(num_prefetch_banks))
 
-        self.client = ShardioKvClient(socket_path, launch_token_hex)
+        # Use a 60s UDS timeout (above `sparse_prefetch_wait`'s 30s timeout) so slow cold NVMe
+        # prefetches never trigger a premature client socket close.
+        self.client = ShardioKvClient(socket_path, launch_token_hex, timeout_s=60.0)
         self.client.hello(
             engine_id=f"hisparse:{model_id}",
             layout={
