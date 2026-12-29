@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use shardiokv_core::{CodecId, RetentionMode};
+use shardiokv_daemon::arena::{
+    DEFAULT_MEMORY_ONLY_MAX_TTL_SECS, MAX_MAX_TTL_SECS, MIN_MAX_TTL_SECS,
+};
 use shardiokv_daemon::{DaemonConfig, PeerTlsConfig, ShardioKvServer};
 
 use crate::{
@@ -117,7 +120,9 @@ pub(crate) fn run_usage() -> &'static str {
        --head-dim <N>                Default KV head dimension (default: 128)\n\
        --n-kv-heads <N>              Default KV head count (default: 8)\n\
        --slot-bytes <N>              Default pool slot stride in bytes (default: 16384)\n\
-       --retention <mode>            standard | zero (default: standard)\n\
+       --retention <mode>            standard | memory-only | zero (default: standard)\n\
+       --max-ttl-secs <N>            Maximum chunk lifetime in seconds (60..=3600; default 1800 under memory-only)\n\
+       --allow-swap                  Allow memory-only mode when host swap is active and mlockall fails (dev/test only)\n\
        --chunk-blocks <N>            vLLM chunk_blocks granularity (default: 4)\n\
        --slot-save-path <dir>        Override llama-server --slot-save-path or TensorFold --prompt-cache-disk\n\
        --engine <kind>               auto | vllm | sglang | llamacpp | tensorfold | generic (default: auto)\n\
@@ -484,6 +489,8 @@ pub(crate) fn run_wrapper(args: &[String]) {
     let mut n_kv_heads: usize = 8;
     let mut slot_bytes: usize = 16 * 1024;
     let mut retention = RetentionMode::Standard;
+    let mut max_ttl_secs: Option<u64> = None;
+    let mut allow_swap = false;
     let mut chunk_blocks: usize = 4;
     let mut slot_save_path: Option<PathBuf> = None;
     let mut engine_override: Option<EngineKind> = None;
@@ -657,13 +664,36 @@ pub(crate) fn run_wrapper(args: &[String]) {
                 i += 1;
                 retention = match args.get(i).map(String::as_str) {
                     Some("standard") => RetentionMode::Standard,
+                    Some("memory-only" | "memory_only") => RetentionMode::MemoryOnly,
                     Some("zero") => RetentionMode::Zero,
                     other => {
-                        eprintln!("unsupported --retention: {other:?}");
+                        eprintln!(
+                            "unsupported --retention: {other:?} (expected standard|memory-only|zero)"
+                        );
                         std::process::exit(2);
                     }
                 };
             }
+            "--max-ttl-secs" => {
+                i += 1;
+                let parsed: u64 = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| {
+                        eprintln!(
+                            "--max-ttl-secs requires an integer in {MIN_MAX_TTL_SECS}..={MAX_MAX_TTL_SECS}"
+                        );
+                        std::process::exit(2);
+                    });
+                if !(MIN_MAX_TTL_SECS..=MAX_MAX_TTL_SECS).contains(&parsed) {
+                    eprintln!(
+                        "--max-ttl-secs {parsed} out of range (expected {MIN_MAX_TTL_SECS}..={MAX_MAX_TTL_SECS})"
+                    );
+                    std::process::exit(2);
+                }
+                max_ttl_secs = Some(parsed);
+            }
+            "--allow-swap" => allow_swap = true,
             "--chunk-blocks" => {
                 i += 1;
                 chunk_blocks = args
@@ -737,6 +767,58 @@ pub(crate) fn run_wrapper(args: &[String]) {
         );
         std::process::exit(2);
     }
+    if attach && (retention != RetentionMode::Standard || max_ttl_secs.is_some() || allow_swap) {
+        eprintln!(
+            "shardiokv run: --retention / --max-ttl-secs / --allow-swap cannot be used with --attach; configure retention on the running daemon instead"
+        );
+        std::process::exit(2);
+    }
+    if allow_swap && retention != RetentionMode::MemoryOnly {
+        eprintln!("shardiokv run: --allow-swap is only valid with --retention memory-only");
+        std::process::exit(2);
+    }
+    if retention == RetentionMode::MemoryOnly {
+        if sparse.enabled {
+            eprintln!("shardiokv run: --retention memory-only cannot be combined with --sparse");
+            std::process::exit(2);
+        }
+        if matches!(engine, EngineKind::LlamaCpp | EngineKind::TensorFold) {
+            eprintln!(
+                "shardiokv run: --retention memory-only refuses file-backed KV engines (detected engine: {})",
+                engine.as_str()
+            );
+            std::process::exit(2);
+        }
+        if slot_save_path.is_some() {
+            eprintln!(
+                "shardiokv run: --retention memory-only forbids --slot-save-path (disk-backed slot cache)"
+            );
+            std::process::exit(2);
+        }
+        if child_cmd.iter().any(|arg| {
+            arg == "--slot-save-path"
+                || arg.starts_with("--slot-save-path=")
+                || arg == "--prompt-cache-disk"
+                || arg.starts_with("--prompt-cache-disk=")
+        }) {
+            eprintln!(
+                "shardiokv run: --retention memory-only forbids --slot-save-path / --prompt-cache-disk in child command"
+            );
+            std::process::exit(2);
+        }
+        if l2_dir.is_some() || l2_durable || l2_max_mib.is_some() {
+            eprintln!(
+                "shardiokv run: --retention memory-only forbids L2 disk storage (--l2-dir / --l2-durable / --l2-max-mib)"
+            );
+            std::process::exit(2);
+        }
+        if peer_listen.is_some() || !peers.is_empty() || !peer_tls.is_empty() {
+            eprintln!(
+                "shardiokv run: --retention memory-only forbids peer networking (--peer-listen / --peer / --peer-tls-*)"
+            );
+            std::process::exit(2);
+        }
+    }
     if sparse.allow_nope && !sparse.enabled {
         eprintln!("shardiokv run: --sparse-allow-nope requires --sparse");
         std::process::exit(2);
@@ -807,10 +889,22 @@ pub(crate) fn run_wrapper(args: &[String]) {
     );
 
     if dry_run {
+        let effective_max_ttl_secs = match (retention, max_ttl_secs) {
+            (RetentionMode::MemoryOnly, None) => Some(DEFAULT_MEMORY_ONLY_MAX_TTL_SECS),
+            (_, opt) => opt,
+        };
+        let retention_str = match retention {
+            RetentionMode::Standard => "standard",
+            RetentionMode::MemoryOnly => "memory-only",
+            RetentionMode::Zero => "zero",
+        };
         let out = json!({
             "mode": if attach { "attach" } else { "managed" },
             "engine": plan.engine.as_str(),
             "codec": codec_wire_name(codec),
+            "retention": retention_str,
+            "max_ttl_secs": effective_max_ttl_secs,
+            "allow_swap": allow_swap,
             "socket_path": socket_path.display().to_string(),
             "token_file": token_file.display().to_string(),
             "env": {
@@ -891,6 +985,14 @@ pub(crate) fn run_wrapper(args: &[String]) {
             })
         });
 
+        let effective_max_ttl = match (retention, max_ttl_secs) {
+            (RetentionMode::MemoryOnly, None) => {
+                Some(Duration::from_secs(DEFAULT_MEMORY_ONLY_MAX_TTL_SECS))
+            }
+            (_, Some(s)) => Some(Duration::from_secs(s)),
+            (_, None) => None,
+        };
+
         let cfg = DaemonConfig {
             socket_path: socket_path.clone(),
             launch_token_hex,
@@ -900,6 +1002,8 @@ pub(crate) fn run_wrapper(args: &[String]) {
             l2_max_bytes: l2_max_mib.map(|m| m * 1024 * 1024),
             l2_durable,
             retention,
+            max_ttl: effective_max_ttl,
+            allow_swap,
             codec,
             head_dim,
             n_kv_heads,

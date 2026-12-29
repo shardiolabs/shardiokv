@@ -21,6 +21,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use shardiokv_core::{CodecId, PROTOCOL_VERSION, RetentionMode};
+use shardiokv_daemon::arena::{
+    DEFAULT_MEMORY_ONLY_MAX_TTL_SECS, MAX_MAX_TTL_SECS, MIN_MAX_TTL_SECS,
+};
 use shardiokv_daemon::{DaemonConfig, PeerTlsConfig, ShardioKvServer};
 
 pub(crate) static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -84,7 +87,9 @@ fn serve_usage() -> &'static str {
        --head-dim <N>                Default KV head dimension (default: 128)\n\
        --n-kv-heads <N>              Default KV head count (default: 8)\n\
        --slot-bytes <N>              Default pool slot stride in bytes (default: 16384)\n\
-       --retention <mode>            standard | zero (default: standard)\n\
+       --retention <mode>            standard | memory-only | zero (default: standard)\n\
+       --max-ttl-secs <N>            Maximum chunk lifetime in seconds (60..=3600; default 1800 under memory-only)\n\
+       --allow-swap                  Allow memory-only mode when host swap is active and mlockall fails (dev/test only)\n\
        -h, --help                    Print this help message and exit"
 }
 
@@ -663,6 +668,8 @@ fn run_serve(args: &[String]) {
     let mut n_kv_heads: usize = 8;
     let mut slot_bytes: usize = 16 * 1024;
     let mut retention = RetentionMode::Standard;
+    let mut max_ttl_secs: Option<u64> = None;
+    let mut allow_swap = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -788,13 +795,36 @@ fn run_serve(args: &[String]) {
                 i += 1;
                 retention = match args.get(i).map(String::as_str) {
                     Some("standard") => RetentionMode::Standard,
+                    Some("memory-only" | "memory_only") => RetentionMode::MemoryOnly,
                     Some("zero") => RetentionMode::Zero,
                     other => {
-                        eprintln!("unsupported --retention: {other:?}");
+                        eprintln!(
+                            "unsupported --retention: {other:?} (expected standard|memory-only|zero)"
+                        );
                         std::process::exit(2);
                     }
                 };
             }
+            "--max-ttl-secs" => {
+                i += 1;
+                let parsed: u64 = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| {
+                        eprintln!(
+                            "--max-ttl-secs requires an integer in {MIN_MAX_TTL_SECS}..={MAX_MAX_TTL_SECS}"
+                        );
+                        std::process::exit(2);
+                    });
+                if !(MIN_MAX_TTL_SECS..=MAX_MAX_TTL_SECS).contains(&parsed) {
+                    eprintln!(
+                        "--max-ttl-secs {parsed} out of range (expected {MIN_MAX_TTL_SECS}..={MAX_MAX_TTL_SECS})"
+                    );
+                    std::process::exit(2);
+                }
+                max_ttl_secs = Some(parsed);
+            }
+            "--allow-swap" => allow_swap = true,
             "-V" | "--version" => {
                 println!("shardiokv {}", env!("CARGO_PKG_VERSION"));
                 return;
@@ -860,6 +890,18 @@ fn run_serve(args: &[String]) {
         })
     });
 
+    if allow_swap && retention != RetentionMode::MemoryOnly {
+        eprintln!("--allow-swap is only valid with --retention memory-only");
+        std::process::exit(2);
+    }
+    let effective_max_ttl = match (retention, max_ttl_secs) {
+        (RetentionMode::MemoryOnly, None) => {
+            Some(Duration::from_secs(DEFAULT_MEMORY_ONLY_MAX_TTL_SECS))
+        }
+        (_, Some(s)) => Some(Duration::from_secs(s)),
+        (_, None) => None,
+    };
+
     let cfg = DaemonConfig {
         socket_path: socket_path.clone(),
         launch_token_hex,
@@ -869,6 +911,8 @@ fn run_serve(args: &[String]) {
         l2_max_bytes: l2_max_mib.map(|m| m * 1024 * 1024),
         l2_durable,
         retention,
+        max_ttl: effective_max_ttl,
+        allow_swap,
         codec,
         head_dim,
         n_kv_heads,

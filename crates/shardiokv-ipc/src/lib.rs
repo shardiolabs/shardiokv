@@ -71,6 +71,11 @@ impl MappedPool {
         if raw == libc::MAP_FAILED {
             return Err(ShmError::Mmap(io::Error::last_os_error()));
         }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            // Exclude KV transfer slabs from core dumps even when core_pattern is a pipe.
+            let _ = libc::madvise(raw, byte_len, libc::MADV_DONTDUMP);
+        }
         let ptr = NonNull::new(raw.cast::<u8>())
             .ok_or_else(|| ShmError::Mmap(io::Error::other("null mmap")))?;
         Ok(Self {

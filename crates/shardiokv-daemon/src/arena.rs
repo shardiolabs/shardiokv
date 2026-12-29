@@ -43,6 +43,13 @@ const SHUTDOWN_CHECKPOINT_BATCH: usize = 256;
 const WAL_PUT_SYNC_INTERVAL: usize = 64;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Default bounded TTL (seconds) applied under `--retention memory-only` when `--max-ttl-secs` is omitted.
+pub const DEFAULT_MEMORY_ONLY_MAX_TTL_SECS: u64 = 1800;
+/// Minimum allowed CLI `--max-ttl-secs` value (60 seconds).
+pub const MIN_MAX_TTL_SECS: u64 = 60;
+/// Maximum allowed CLI `--max-ttl-secs` value (3600 seconds / 1 hour).
+pub const MAX_MAX_TTL_SECS: u64 = 3600;
+
 /// Configuration for [`KvArena`].
 #[derive(Debug, Clone)]
 pub struct ArenaConfig {
@@ -57,12 +64,22 @@ pub struct ArenaConfig {
     /// and hot L1 chunks are flushed to L2 on graceful shutdown. Requires `l2_dir.is_some()`.
     pub l2_durable: bool,
     pub retention: RetentionMode,
+    /// Optional maximum chunk lifetime. Always populated (default 1800s) under `RetentionMode::MemoryOnly`.
+    pub max_ttl: Option<Duration>,
 }
 
 #[derive(Debug, Error)]
 pub enum ArenaError {
     #[error("retention: zero prohibits starting an external KV arena")]
     ZeroRetentionForbidden,
+    #[error(
+        "retention: memory-only forbids L2 disk storage (--l2-dir / --l2-durable / --l2-max-mib)"
+    )]
+    MemoryOnlyForbidsL2,
+    #[error("retention: memory-only requires a non-empty cache_salt")]
+    EmptySaltForbidden,
+    #[error("max_ttl must be greater than zero")]
+    InvalidMaxTtl,
     #[error("--l2-durable requires --l2-dir to be configured")]
     DurableRequiresL2Dir,
     #[error("corrupt or unsupported durable L2 manifest: {0}")]
@@ -85,13 +102,64 @@ pub struct ChunkMeta {
     pub model_digest: Digest32,
 }
 
+/// Volatile-zeroes every byte of `buf` with a compiler fence so dead-store elimination
+/// cannot elide scrubbing of sensitive KV buffers.
+pub fn zeroize_slice(buf: &mut [u8]) {
+    for b in buf {
+        // SAFETY: `b` is a valid, aligned mutable reference to a byte inside `buf`.
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Heap payload buffer that optionally volatile-zeroes its contents on `Drop`
+/// (enabled for all L1 entries under `RetentionMode::MemoryOnly`).
+#[derive(Debug, Clone)]
+pub struct ZeroizingBytes {
+    buf: Vec<u8>,
+    zeroize_on_drop: bool,
+}
+
+impl ZeroizingBytes {
+    #[must_use]
+    pub fn new(buf: Vec<u8>, zeroize_on_drop: bool) -> Self {
+        Self {
+            buf,
+            zeroize_on_drop,
+        }
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl std::ops::Deref for ZeroizingBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.buf
+    }
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        if self.zeroize_on_drop {
+            zeroize_slice(&mut self.buf);
+        }
+    }
+}
+
 /// Zero-copy handle to an L1 resident chunk (atomic refcount clone under the state lock).
 #[derive(Debug, Clone)]
 pub struct SharedEncodedChunk {
     pub codec: CodecId,
     pub channel: ChannelKind,
     pub raw_bytes: usize,
-    pub payload: Arc<Vec<u8>>,
+    pub payload: Arc<ZeroizingBytes>,
 }
 
 impl SharedEncodedChunk {
@@ -100,7 +168,7 @@ impl SharedEncodedChunk {
             codec: self.codec,
             channel: self.channel,
             raw_bytes: self.raw_bytes,
-            payload: (*self.payload).clone(),
+            payload: self.payload.as_slice().to_vec(),
         }
     }
 }
@@ -137,8 +205,9 @@ struct StoredEntry {
     /// BLAKE3 hashing under the arena mutex for L1-only chunks.
     payload_blake3: Option<[u8; 32]>,
     /// `Some(Arc<Vec<u8>>)` when resident in L1 DRAM (O(1) zero-copy read sharing); `None` when spilled to L2 NVMe.
-    l1_payload: Option<Arc<Vec<u8>>>,
+    l1_payload: Option<Arc<ZeroizingBytes>>,
     l2_path: Option<PathBuf>,
+    stored_at: Instant,
 }
 
 /// O(1) intrusive doubly-linked LRU queue indexed by [`ChunkKey`] (front = oldest, back = newest).
@@ -360,11 +429,22 @@ impl KvArena {
 
     /// Creates a new arena with an explicit durable L2 entry cap (exposed for testing cap eviction).
     pub fn with_max_l2_entries(
-        cfg: ArenaConfig,
+        mut cfg: ArenaConfig,
         max_l2_entries: usize,
     ) -> Result<Self, ArenaError> {
         if cfg.retention == RetentionMode::Zero {
             return Err(ArenaError::ZeroRetentionForbidden);
+        }
+        if cfg.retention == RetentionMode::MemoryOnly {
+            if cfg.l2_dir.is_some() || cfg.l2_durable || cfg.l2_max_bytes.is_some() {
+                return Err(ArenaError::MemoryOnlyForbidsL2);
+            }
+            if cfg.max_ttl.is_none() {
+                cfg.max_ttl = Some(Duration::from_secs(DEFAULT_MEMORY_ONLY_MAX_TTL_SECS));
+            }
+        }
+        if cfg.max_ttl.is_some_and(|d| d.is_zero()) {
+            return Err(ArenaError::InvalidMaxTtl);
         }
         if cfg.l2_durable && cfg.l2_dir.is_none() {
             return Err(ArenaError::DurableRequiresL2Dir);
@@ -564,6 +644,7 @@ impl KvArena {
                     payload_blake3: Some(rec.payload_blake3),
                     l1_payload: None,
                     l2_path: Some(skv_path),
+                    stored_at: Instant::now(),
                 },
             );
             self.l2_lru.push_back(key);
@@ -793,22 +874,73 @@ impl KvArena {
         self.decode_samples_us.push(us);
     }
 
+    #[inline]
+    fn is_expired(&self, entry: &StoredEntry, now: Instant) -> bool {
+        self.cfg
+            .max_ttl
+            .is_some_and(|ttl| now.saturating_duration_since(entry.stored_at) >= ttl)
+    }
+
     #[must_use]
     pub fn contains(&self, key: &ChunkKey) -> bool {
-        self.entries.contains_key(key)
+        let now = Instant::now();
+        self.entries
+            .get(key)
+            .is_some_and(|e| !self.is_expired(e, now))
+    }
+
+    /// Sweeps and evicts all chunks whose age exceeds `cfg.max_ttl`.
+    /// Returns `(chunks_evicted, bytes_freed)`.
+    pub fn evict_expired(&mut self) -> (u64, u64) {
+        let Some(ttl) = self.cfg.max_ttl else {
+            return (0, 0);
+        };
+        let now = Instant::now();
+        let expired: Vec<ChunkKey> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| now.saturating_duration_since(e.stored_at) >= ttl)
+            .map(|(k, _)| *k)
+            .collect();
+        let mut removed = 0u64;
+        let mut freed = 0u64;
+        let mut freed_l1 = 0u64;
+        for key in expired {
+            if let Ok(Some(e)) = self.remove_entry_inner(&key, false) {
+                removed += 1;
+                freed += e.compressed_bytes;
+                if e.l1_payload.is_some() {
+                    freed_l1 += e.compressed_bytes;
+                }
+                self.evictions_total += 1;
+            }
+        }
+        if freed_l1 > 0 {
+            self.maybe_trim_allocator(0, Some(8 * 1024 * 1024));
+        }
+        (removed, freed)
     }
 
     /// Checks membership and, on hit, refreshes true LRU order + pins the chunk for
     /// [`EXISTS_PIN_LEASE`] so concurrent saves cannot evict it before `StartLoad`.
     pub fn contains_and_pin(&mut self, key: &ChunkKey) -> bool {
-        let Some(entry) = self.entries.get(key) else {
+        let now = Instant::now();
+        let Some((in_l1, expired)) = self
+            .entries
+            .get(key)
+            .map(|e| (e.l1_payload.is_some(), self.is_expired(e, now)))
+        else {
             return false;
         };
-        let in_l1 = entry.l1_payload.is_some();
+        if expired {
+            if self.remove_entry_inner(key, false).is_ok() {
+                self.evictions_total += 1;
+            }
+            return false;
+        }
         if in_l1 {
             self.touch_l1(key);
         }
-        let now = Instant::now();
         if self.pinned_until.len() > 1024 && self.last_pin_prune.elapsed() >= Duration::from_secs(1)
         {
             self.pinned_until.retain(|_, until| *until > now);
@@ -829,7 +961,12 @@ impl KvArena {
         model_digest: [u8; 32],
         chunk: EncodedChunk,
     ) -> Result<(), ArenaError> {
-        let comp_bytes = chunk.payload.len() as u64;
+        let zeroize_on_drop = self.cfg.retention == RetentionMode::MemoryOnly;
+        let payload_buf = ZeroizingBytes::new(chunk.payload, zeroize_on_drop);
+        if self.cfg.retention == RetentionMode::MemoryOnly && salt.is_empty() {
+            return Err(ArenaError::EmptySaltForbidden);
+        }
+        let comp_bytes = payload_buf.len() as u64;
         if comp_bytes > self.cfg.l1_capacity_bytes {
             return Err(ArenaError::ExceedsCapacity {
                 chunk_bytes: comp_bytes,
@@ -904,8 +1041,9 @@ impl KvArena {
                 raw_bytes: chunk.raw_bytes,
                 compressed_bytes: comp_bytes,
                 payload_blake3: None,
-                l1_payload: Some(Arc::new(chunk.payload)),
+                l1_payload: Some(Arc::new(payload_buf)),
                 l2_path: None,
+                stored_at: now,
             },
         );
         self.l1_lru.push_back(key);
@@ -915,12 +1053,27 @@ impl KvArena {
     /// Returns the stored compressed size in bytes without cloning any payload (used by budget checks).
     #[must_use]
     pub fn compressed_len(&self, key: &ChunkKey) -> Option<usize> {
-        self.entries.get(key).map(|e| e.compressed_bytes as usize)
+        let now = Instant::now();
+        self.entries
+            .get(key)
+            .filter(|e| !self.is_expired(e, now))
+            .map(|e| e.compressed_bytes as usize)
     }
 
     /// Prepares a lock-free read plan for `key` (returns cloned L1 bytes or an L2 path +
     /// BLAKE3 digest so disk I/O can run outside the daemon mutex).
     pub fn plan_read(&mut self, key: &ChunkKey) -> Option<ReadPlan> {
+        let now = Instant::now();
+        if self
+            .entries
+            .get(key)
+            .is_some_and(|e| self.is_expired(e, now))
+        {
+            if self.remove_entry_inner(key, false).is_ok() {
+                self.evictions_total += 1;
+            }
+            return None;
+        }
         let (
             codec,
             channel,
@@ -1818,6 +1971,7 @@ mod tests {
             l2_max_bytes: None,
             l2_durable: true,
             retention: RetentionMode::Standard,
+            max_ttl: None,
         })
         .err()
         .expect("must fail without l2_dir");
@@ -1831,6 +1985,7 @@ mod tests {
             l2_max_bytes: None,
             l2_durable: true,
             retention: RetentionMode::Zero,
+            max_ttl: None,
         })
         .err()
         .expect("must fail on zero retention");
@@ -1858,6 +2013,7 @@ mod tests {
             l2_max_bytes: None,
             l2_durable: true,
             retention: RetentionMode::Standard,
+            max_ttl: None,
         })
         .err()
         .expect("corrupt snapshot must fail closed");
@@ -1877,6 +2033,7 @@ mod tests {
             l2_max_bytes: None,
             l2_durable: true,
             retention: RetentionMode::Standard,
+            max_ttl: None,
         })
         .err()
         .expect("symlink l2_dir must fail");
@@ -1905,6 +2062,7 @@ mod tests {
                     l2_max_bytes: None,
                     l2_durable: true,
                     retention: RetentionMode::Standard,
+                    max_ttl: None,
                 },
                 2,
             )
@@ -1936,6 +2094,7 @@ mod tests {
                 l2_max_bytes: None,
                 l2_durable: true,
                 retention: RetentionMode::Standard,
+                max_ttl: None,
             },
             4,
         )
@@ -1977,6 +2136,7 @@ mod tests {
                 l2_max_bytes: Some(8192),
                 l2_durable: true,
                 retention: RetentionMode::Standard,
+                max_ttl: None,
             })
             .unwrap();
             arena
@@ -2004,6 +2164,7 @@ mod tests {
             l2_max_bytes: Some(8192),
             l2_durable: true,
             retention: RetentionMode::Standard,
+            max_ttl: None,
         })
         .unwrap();
         assert!(!orphan.exists());
@@ -2038,6 +2199,7 @@ mod tests {
             l2_max_bytes: Some(8192),
             l2_durable: true,
             retention: RetentionMode::Standard,
+            max_ttl: None,
         })
         .unwrap();
         assert_eq!(arena3.metrics().l2_durable_recovered_chunks, 1);
@@ -2054,6 +2216,7 @@ mod tests {
             l2_max_bytes: Some(8192),
             l2_durable: false,
             retention: RetentionMode::Standard,
+            max_ttl: None,
         })
         .unwrap();
         assert_eq!(arena4.metrics().l2_durable_recovered_chunks, 0);
@@ -2083,6 +2246,7 @@ mod tests {
             l2_max_bytes: None,
             l2_durable: false,
             retention: RetentionMode::Standard,
+            max_ttl: None,
         })
         .unwrap();
         // k1 spills to L2 when k2 enters L1 (salt_used = 2048 == quota).
@@ -2121,6 +2285,7 @@ mod tests {
                 l2_max_bytes: None,
                 l2_durable: true,
                 retention: RetentionMode::Standard,
+                max_ttl: None,
             })
             .unwrap();
             dur.insert(k1, b"s1", md, make_chunk(0x11, 1024)).unwrap();
@@ -2134,6 +2299,7 @@ mod tests {
             l2_max_bytes: None,
             l2_durable: false,
             retention: RetentionMode::Standard,
+            max_ttl: None,
         })
         .unwrap();
         rec_arena.cfg.l2_dir = Some(dir2.clone());
@@ -2158,6 +2324,7 @@ mod tests {
             l2_max_bytes: Some(8192),
             l2_durable: false,
             retention: RetentionMode::Standard,
+            max_ttl: None,
         })
         .unwrap();
 
@@ -2214,6 +2381,7 @@ mod tests {
                 l2_max_bytes: None,
                 l2_durable: true,
                 retention: RetentionMode::Standard,
+                max_ttl: None,
             })
             .unwrap();
             // 5 inserts with 1 KiB L1 -> 4 WAL Put records written on disk (keys[0..4]).
@@ -2243,6 +2411,7 @@ mod tests {
             l2_max_bytes: None,
             l2_durable: true,
             retention: RetentionMode::Standard,
+            max_ttl: None,
         })
         .unwrap();
         assert!(rec.contains(&keys[0]));
@@ -2297,6 +2466,7 @@ mod tests {
             l2_max_bytes: None,
             l2_durable: false,
             retention: RetentionMode::Standard,
+            max_ttl: None,
         })
         .unwrap();
         let c1 = make_chunk(0x41, 1024);
@@ -2313,5 +2483,111 @@ mod tests {
         );
         assert_eq!(arena.get(&k1).unwrap().unwrap().payload, vec![0x41; 1024]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_only_arena_forbids_l2_empty_salt_and_enforces_ttl() {
+        // L2 dir / durable / max_bytes all forbidden under MemoryOnly.
+        let dir = temp_l2_dir("memonly_refused");
+        assert!(matches!(
+            KvArena::new(ArenaConfig {
+                l1_capacity_bytes: 4096,
+                per_salt_quota_bytes: None,
+                l2_dir: Some(dir.clone()),
+                l2_max_bytes: None,
+                l2_durable: false,
+                retention: RetentionMode::MemoryOnly,
+                max_ttl: Some(Duration::from_secs(60)),
+            }),
+            Err(ArenaError::MemoryOnlyForbidsL2)
+        ));
+        assert!(matches!(
+            KvArena::new(ArenaConfig {
+                l1_capacity_bytes: 4096,
+                per_salt_quota_bytes: None,
+                l2_dir: None,
+                l2_max_bytes: Some(1024),
+                l2_durable: false,
+                retention: RetentionMode::MemoryOnly,
+                max_ttl: Some(Duration::from_secs(60)),
+            }),
+            Err(ArenaError::MemoryOnlyForbidsL2)
+        ));
+        assert!(matches!(
+            KvArena::new(ArenaConfig {
+                l1_capacity_bytes: 4096,
+                per_salt_quota_bytes: None,
+                l2_dir: None,
+                l2_max_bytes: None,
+                l2_durable: true,
+                retention: RetentionMode::MemoryOnly,
+                max_ttl: Some(Duration::from_secs(60)),
+            }),
+            Err(ArenaError::MemoryOnlyForbidsL2)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Zero TTL is invalid.
+        assert!(matches!(
+            KvArena::new(ArenaConfig {
+                l1_capacity_bytes: 4096,
+                per_salt_quota_bytes: None,
+                l2_dir: None,
+                l2_max_bytes: None,
+                l2_durable: false,
+                retention: RetentionMode::MemoryOnly,
+                max_ttl: Some(Duration::ZERO),
+            }),
+            Err(ArenaError::InvalidMaxTtl)
+        ));
+
+        // Short TTL enforces non-empty salt and expires automatically.
+        let mut arena = KvArena::new(ArenaConfig {
+            l1_capacity_bytes: 4096,
+            per_salt_quota_bytes: None,
+            l2_dir: None,
+            l2_max_bytes: None,
+            l2_durable: false,
+            retention: RetentionMode::MemoryOnly,
+            max_ttl: Some(Duration::from_millis(40)),
+        })
+        .unwrap();
+
+        let k_empty = ChunkKey([1u8; 32]);
+        assert!(matches!(
+            arena.insert(k_empty, b"", [0u8; 32], make_chunk(0x11, 256)),
+            Err(ArenaError::EmptySaltForbidden)
+        ));
+
+        let k_a = ChunkKey([2u8; 32]);
+        arena
+            .insert(k_a, b"tenant-a", [0u8; 32], make_chunk(0x22, 256))
+            .unwrap();
+        assert!(arena.contains_and_pin(&k_a));
+        assert_eq!(arena.get(&k_a).unwrap().unwrap().payload, vec![0x22; 256]);
+
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!arena.contains(&k_a));
+        assert!(!arena.contains_and_pin(&k_a));
+        assert!(arena.get(&k_a).unwrap().is_none());
+        assert_eq!(arena.metrics().l1_used_bytes, 0);
+
+        // Explicit sweep also evicts expired entries.
+        let k_b = ChunkKey([3u8; 32]);
+        arena
+            .insert(k_b, b"tenant-b", [0u8; 32], make_chunk(0x33, 256))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        let (removed, freed) = arena.evict_expired();
+        assert_eq!(removed, 1);
+        assert_eq!(freed, 256);
+        assert_eq!(arena.metrics().l1_used_bytes, 0);
+    }
+
+    #[test]
+    fn zeroize_slice_scrubs_every_byte() {
+        let mut buf = vec![0xABu8; 4096];
+        zeroize_slice(&mut buf);
+        assert!(buf.iter().all(|&b| b == 0));
     }
 }

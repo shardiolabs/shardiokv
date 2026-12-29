@@ -370,6 +370,8 @@ class ShardioKvClient:
         self.sock.connect(self.socket_path)
         self._op_counter = 0
         self.supports_hex_keys = False
+        self.retention_mode = "standard"
+        self.max_ttl_secs: Optional[int] = None
 
     def _next_op_id(self) -> int:
         self._op_counter += 1
@@ -431,6 +433,9 @@ class ShardioKvClient:
             }
         )
         self.supports_hex_keys = bool(resp.get("hex_keys", False))
+        self.retention_mode = str(resp.get("retention") or "standard")
+        ttl = resp.get("max_ttl_secs")
+        self.max_ttl_secs = int(ttl) if ttl is not None else None
         return resp
 
     def register_memfd_pool(self, pool_id: int, pool: MemfdPool) -> None:

@@ -1,6 +1,6 @@
 //! Control-plane wire protocol v1 messages for `shardiokv` over UDS.
 
-use crate::key::{ChannelKind, ChunkKey, CodecId, Digest32, KvLayoutFingerprint};
+use crate::key::{ChannelKind, ChunkKey, CodecId, Digest32, KvLayoutFingerprint, RetentionMode};
 use serde::{Deserialize, Serialize};
 
 /// Wire protocol version negotiated on `HELLO`.
@@ -221,6 +221,12 @@ pub enum WireResponse {
         /// True when this daemon accepts 64-char hex strings for `ChunkKey` and `model_digest`.
         #[serde(default)]
         hex_keys: bool,
+        /// Active retention mode when non-default (e.g. `memory_only`). Omitted under `standard`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retention: Option<RetentionMode>,
+        /// Optional bounded TTL in seconds for cached chunks (always set under `memory_only`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_ttl_secs: Option<u64>,
     },
     Ok,
     ExistsResult {
