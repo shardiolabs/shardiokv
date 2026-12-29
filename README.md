@@ -8,12 +8,12 @@ The Python connector wheel has zero required dependencies and ships no compiled 
 
 ```bash
 # 1. Install native binary, C-ABI library, and llama.cpp slot CLI (~/.local)
-curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.6.0/install.sh \
-  | sh -s -- --version v0.6.0
+curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.7.0/install.sh \
+  | sh -s -- --version v0.7.0
 
 # 2. vLLM / SGLang only: install the pure-Python connector wheel in your engine venv
 python -m pip install --no-deps \
-  https://github.com/shardiolabs/shardiokv/releases/download/v0.6.0/shardiokv-0.6.0-py3-none-any.whl
+  https://github.com/shardiolabs/shardiokv/releases/download/v0.7.0/shardiokv-0.7.0-py3-none-any.whl
 
 # 3. Verify and launch (or use `shardiokv serve --l2-dir ... --l2-durable` + `shardiokv run --attach`)
 shardiokv doctor
@@ -24,18 +24,18 @@ shardiokv run -- vllm serve Qwen/Qwen3-0.6B --host 127.0.0.1
 
 ## Architecture
 
-![Shardio KV v0.6.0 architecture](docs/assets/shardiokv-architecture.svg)
+![Shardio KV v0.7.0 architecture](docs/assets/shardiokv-architecture.svg)
 
 - **Control plane:** Authenticated Unix domain socket (`AF_UNIX`) with peer UID verification, `0600` launch token, and connection-scoped pools. Zero network listeners open by default; optional multi-node peer serving (`--peer-listen` / `--peer`) supports constant-time shared-token auth with built-in pure-Rust TLS / mutual TLS (`--peer-tls-cert`, `--peer-tls-key`, `--peer-tls-ca`).
 - **Data plane:** Multi-bank (`4 × 32 MiB`) Linux `memfd` pools transferred via `SCM_RIGHTS` and page-locked via stdlib `ctypes` `cudaHostRegister` (`10.8 GB/s` H2D on a 16 GiB discrete GPU, matching `torch.empty(..., pin_memory=True)`), GPU-side pack/unpack, async CUDA copy stream overlapping saves with forward layers, O(1) LRU `Arc<Vec<u8>>` L1 arena with lazy L2 BLAKE3 hashing, negotiated 64-char hex wire keys, parallel direct-into-`memfd` Rayon decode, plus opt-in `CUDA IPC`. Optional L2 spills to `0600` files (`POSIX_FADV_DONTNEED`, parallel lock-free NVMe reads); `--l2-durable` adds a BLAKE3-checksummed binary snapshot (`manifest.v2.bin`) + WAL (`manifest.v2.wal`) surviving graceful daemon restarts.
 - **Channel-enforced codecs:** Lossy codecs (`fp8e4m3`, `turboquant35`, `turboquant25`, calibrated `kvtc`) apply only to attention KV. On `RecurrentState` (Mamba/GDN/PLE) and `SinkTailVerbatim`, the daemon automatically forces `passthrough` storage and Rust key derivation rejects lossy codecs with `LossyCodecOnLosslessChannel`.
-- **Two distinct vLLM paths:** Standard `shardiokv run` wires the V1 KV connector for cross-request prefix reuse (supporting `TP >= 2`, `PP >= 2`, chunked prefill, and `SupportsHMA`). `shardiokv run --sparse` installs a separate vLLM `CUSTOM` attention backend (`vllm.general_plugins`), disables prefix caching (`--no-enable-prefix-caching`), and bounds active GPU KV per sequence with approximate retrieval (no cross-request prefix reuse).
+- **Two distinct vLLM paths:** Standard `shardiokv run` wires the V1 KV connector for cross-request prefix reuse (supporting `TP >= 2`, `PP >= 2`, chunked prefill, and `SupportsHMA`). `shardiokv run --sparse` installs a separate vLLM `CUSTOM` attention backend (`vllm.general_plugins`), disables prefix caching (`--no-enable-prefix-caching`), fails closed on NoPE full-attention architectures unless `--sparse-allow-nope` is passed, and bounds active GPU KV per sequence with approximate retrieval (no cross-request prefix reuse).
 
 ---
 
 ## Measured Results
 
-### Standard External Prefix Caching (`v0.6.0`)
+### Standard External Prefix Caching (`v0.6.0`–`v0.7.0`)
 
 | Workload | Measurement | Outcome & Caveats |
 |---|---|---|
@@ -88,7 +88,7 @@ Full hardware configs, standalone Hugging Face full-KV vs. sparse comparisons, a
 
 ---
 
-## `v0.6.0` Support Matrix
+## `v0.7.0` Support Matrix
 
 CPU and synthetic daemon tests do not establish live GPU engine qualification.
 
@@ -96,8 +96,8 @@ CPU and synthetic daemon tests do not establish live GPU engine qualification.
 
 | Engine | Integration | Tested Versions & Hardware | Scope & Limits |
 |---|---|---|---|
-| **vLLM** | V1 `KVConnector` (`shardiokv_vllm.connector`) | `0.35.0`, `0.36.0` (1× & 2× GB10, 16 GiB discrete GPU / RTX 4090 Mobile) | Per-request `cache_salt`, `SupportsHMA`, `fp8`, `cumem` sleep/wake, `PURGE(Salt)`, chunked prefill, durable L2, 2-host peer pool, `TP=2`, `PP=2`. |
-| **vLLM (`--sparse`)** | `vllm.general_plugins` (`CUSTOM` backend) | `0.35.0`, `0.36.0` (GB10, 16 GiB discrete GPU / RTX 4090 Mobile) | Dense & hybrid models; no cross-request prefix reuse; approximate recall (not for NoPE models). |
+| **vLLM** | V1 `KVConnector` (`shardiokv_vllm.connector`) | `0.35.0`, `0.36.0` (1× & 2× GB10, 16 GiB discrete GPU / RTX 4090 Mobile) | Per-request `cache_salt`, `SupportsHMA`, `fp8`, `cumem` sleep/wake, `PURGE(Salt)`, chunked prefill, durable L2, 2-host peer pool, `TP=2`, `PP=2`. *(Built-in peer TLS/mTLS is CPU/synthetic-tested only.)* |
+| **vLLM (`--sparse`)** | `vllm.general_plugins` (`CUSTOM` backend) | `0.35.0`, `0.36.0` (GB10, 16 GiB discrete GPU / RTX 4090 Mobile) | Dense & hybrid models; no cross-request prefix reuse; approximate recall. *(Default NoPE refusal guard and `--sparse-allow-nope` override are CPU/synthetic-tested only.)* |
 | **SGLang** | Dynamic `HiCacheStorage` L3 (`shardiokv_sglang.hicache`) | `1.0.1` (16 GiB discrete GPU / RTX 4090 Mobile, `TP=1`) | Deployment-scoped salt; BF16 & `fp8_e4m3`. Multi-rank `batch_exists_all_ranks()` / `locate()` CPU-tested only. |
 | **`llama.cpp`** | Native `shardiokv proxy` + C++17 `shardiokv-llamacpp-slot` | `v1.2.0` (16 GiB discrete GPU / RTX 4090 Mobile) | Opaque passthrough slot snapshots; requires shared `--slot-save-path`. |
 

@@ -2,6 +2,32 @@
 
 All notable changes to `shardiokv` are documented in this file.
 
+## [0.7.0] - 2026-12-28
+
+### Added
+- **Built-in TLS and mutual TLS (mTLS) for multi-node peer pools (`rustls`, `ring` provider):**
+  - Added `--peer-tls-cert`, `--peer-tls-key`, `--peer-tls-ca`, and `--peer-tls-server-name` to both `shardiokv serve` and `shardiokv run` (rejected with exit 2 when combined with `shardiokv run --attach`).
+  - Enforces fail-closed startup invariants before binding the local Unix socket: single-descriptor `O_NOFOLLOW | O_NONBLOCK` bounded PEM reads, exact `0600`/`0400` private key mode checks (masked with `0o7777` to reject special bits), matched cert/key validation, mandatory CA verification for outbound peer TLS, zero plaintext downgrade on TLS/mTLS listeners, per-operation absolute wall-clock deadlines (`DeadlineTcpStream`) across handshakes/reads/writes, and constant-time `peer_token_hex` authentication inside the TLS tunnel. Omitting `--peer-tls-*` preserves existing private-LAN plaintext behavior.
+- **Fail-closed `--sparse` NoPE architecture guard & HiSparse UDS timeout hardening:**
+  - Added pure-Python `detect_nope_reason()` / `enforce_sparse_nope_guard()` (`shardiokv_vllm.sparse_guard`) invoked before GPU/memfd allocation in `ShardioSparseMetadataBuilder`, refusing models with NoPE full-attention layers (`layer_rope_theta == 0`, Transformers v5 `rope_parameters` with `rope_type: "none"` / `rope_theta: 0` / `partial_rotary_factor: 0`, explicit `no_rope_layers` masks/lists evaluated ahead of `no_rope_layer_interval`, `use_rope=False`, `positional_embedding_type="none"`) and directing operators to standard `shardiokv run` (`SupportsHMA`).
+  - Added explicit research override `--sparse-allow-nope` (requires `--sparse`, exports `SHARDIOKV_SPARSE_ALLOW_NOPE=1`; only explicit affirmative values `1`/`true`/`yes`/`on` are accepted).
+  - Raised `ShardioSparseOffloadClient` UDS timeout from `10 s` to `60.0 s` (above `sparse_prefetch_wait`'s `30 s` budget).
+
+### Performance & Reliability
+- **Lower cold-save and warm-load latency with negotiated hex wire keys:**
+  - Deferred `payload_blake3` hashing in `KvArena` until L2 NVMe spillover (`Option<[u8; 32]>`), removing serial BLAKE3 hashing under the global daemon mutex on L1 hits while preserving full L2 read integrity and snapshot compaction invariant checks.
+  - Replaced `VecDeque<ChunkKey>` linear scans with an O(1) intrusive `LruQueue` for `l1_lru` and `l2_lru`, tuned Linux glibc `M_MMAP_THRESHOLD` to `4 MiB` on server startup, and switched `Fp8E4m3RustCodec::encode` to pre-allocated slice writes.
+  - Added backwards-compatible hex-or-array deserialization for `ChunkKey` and `TransferSpec.model_digest` negotiated via `HelloAck.hex_keys` (default `false` for older daemons), plus batched SHA-256 base-state reuse (`derive_chunk_keys_hex_batch`) gated on both primary and I/O clients.
+  - Upgraded vLLM staging to `4 × 32 MiB` banks, hoisted per-step save block index tensors (`_save_plans`), skipped redundant `start_load_kv` drains on pure-save steps, replaced the full-device end-of-load `torch.cuda.synchronize()` with per-bank `bank_load_events`, kept full `wait_for_save()` submission draining to preserve synchronous `Purge` semantics, closed UDS sockets on framing/timeout errors to prevent RPC desync, and wired `ShardioKVConnector.shutdown()`.
+
+### Verification
+- **Live GPU verification (`16 GiB discrete GPU (RTX 4090 Mobile)`, `vLLM 0.36.0`, `Qwen/Qwen3-0.6B`, `7,962` tokens over `/v1/chat/completions`, `enable_thinking=false`) vs. `LMCache 0.6.0rc2 MP`:**
+  - Exact needle containment on all recorded turns (`3/3` Stock without restart; `4/4` including post-engine-restart for LMCache MP and all three Shardio KV codecs; `TurboQuant35` embedded the exact needle in a short sentence on Turn 2 and post-engine-restart).
+  - `Fp8E4m3`: **`3.89 MiB`** boot RSS (`639×` less than LMCache's `2,484.2 MiB`), **`2,473.2 MiB`** 4×8K RSS (`2.02×` less than LMCache's `4,986.1 MiB`), `0.339 s` cold (`0.291 s` cross-tenant cold), **`0.160 s`** Turn 2 / `0.168 s` Turn 1 (`1.58×` vs stock `0.252 s`; LMCache `0.152–0.156 s`), and **`0.182 s`** post-engine-restart (**`1.64×`** faster than LMCache's `0.297 s`).
+  - `Passthrough`: `3.83 MiB` boot / `3,604.2 MiB` 4×8K RSS, `0.364 s` cold / `0.224 s` Turn 2 / **`0.161 s`** Turn 1 / **`0.191 s`** post-engine-restart.
+  - `TurboQuant35`: `3.83 MiB` boot / **`1,288.0 MiB`** 4×8K RSS (`3.87×` less than LMCache, `3.86×` stored compression), `0.404 s` cold / `0.423 s` Turn 2 / `0.370 s` Turn 1 / `0.438 s` post-engine-restart.
+- **CPU / synthetic verification (not live GPU qualification):** Built-in peer TLS/mTLS (`#16`) and the `--sparse` NoPE guard / `60 s` HiSparse timeout (`#15`) are verified by Rust and zero-dependency Python unit/E2E suites (`multinode_peer_mtls_and_negative_security_guards`, `tls_pem_and_host_extraction_validation`, `tls_absolute_deadlines_bound_fragmented_handshake_records_and_blocked_writes`, `test_multi_engine_sparse_guard.py`).
+
 ## [0.6.0] - 2026-12-28
 
 ### Added
