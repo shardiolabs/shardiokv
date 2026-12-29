@@ -168,6 +168,27 @@ class SparseNoPeGuardTests(unittest.TestCase):
         self.assertEqual(bad.returncode, 2)
         self.assertIn("--sparse-allow-nope requires --sparse", bad.stderr)
 
+        # --attach combined with --peer-tls-* must fail closed with exit 2.
+        bad_attach_tls = subprocess.run(
+            [
+                cli,
+                "run",
+                "--attach",
+                "--peer-tls-ca",
+                "/tmp/ca.pem",
+                "--dry-run",
+                "--",
+                "vllm",
+                "serve",
+                "Qwen/Qwen3-8B",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(bad_attach_tls.returncode, 2)
+        self.assertIn("--peer-tls-* cannot be used with --attach", bad_attach_tls.stderr)
+
         # --sparse --sparse-allow-nope exports SHARDIOKV_SPARSE_ALLOW_NOPE=1.
         good = subprocess.run(
             [

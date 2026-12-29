@@ -505,6 +505,35 @@ impl ShardioKvServer {
             libc::mallopt(libc::M_MMAP_THRESHOLD, 4 * 1024 * 1024);
         }
 
+        if let Some(ref tls) = cfg.peer_tls
+            && !tls.is_empty()
+        {
+            if cfg.peer_listen.is_none() && cfg.peers.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--peer-tls-* requires --peer-listen or --peer",
+                ));
+            }
+            if cfg.peer_listen.is_some() {
+                // Validate server PEMs/permissions before binding the Unix socket so a bad TLS
+                // config never leaves a stale socket behind.
+                let _ = tls.build_server_config()?;
+            }
+        }
+
+        let peer_tls_cfg = cfg.peer_tls.clone();
+        let peer_pool = PeerPool::with_tls(
+            cfg.peers.clone(),
+            effective_peer_token.clone(),
+            if cfg.peer_timeout_ms == 0 {
+                2000
+            } else {
+                cfg.peer_timeout_ms
+            },
+            cfg.peer_promote,
+            peer_tls_cfg.as_ref(),
+        )?;
+
         if let Some(parent) = cfg.socket_path.parent() {
             fs::create_dir_all(parent)?;
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
@@ -528,29 +557,6 @@ impl ShardioKvServer {
             cfg.l2_max_bytes,
             cfg.per_salt_quota_bytes,
         );
-        if let Some(ref tls) = cfg.peer_tls
-            && !tls.is_empty()
-            && cfg.peer_listen.is_none()
-            && cfg.peers.is_empty()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "--peer-tls-* requires --peer-listen or --peer",
-            ));
-        }
-
-        let peer_tls_cfg = cfg.peer_tls.clone();
-        let peer_pool = PeerPool::with_tls(
-            cfg.peers.clone(),
-            effective_peer_token.clone(),
-            if cfg.peer_timeout_ms == 0 {
-                2000
-            } else {
-                cfg.peer_timeout_ms
-            },
-            cfg.peer_promote,
-            peer_tls_cfg.as_ref(),
-        )?;
         let peer_listen_opt = cfg.peer_listen.clone();
         let shared = Arc::new(SharedDaemon {
             cfg,
@@ -3621,11 +3627,17 @@ mod tests {
             n_kv_heads: 8,
         };
 
-        // 1. Fail-closed startup validation checks.
+        // 1. Fail-closed startup validation checks (and verify no stale Unix socket is left behind!).
         let check_startup_rejected = |label: &str, cfg: DaemonConfig| {
+            let sock = cfg.socket_path.clone();
             assert!(
                 ShardioKvServer::start(cfg).is_err(),
                 "expected startup failure for {label}"
+            );
+            assert!(
+                !sock.exists(),
+                "failed startup for {label} must not leave stale socket {}",
+                sock.display()
             );
         };
         {

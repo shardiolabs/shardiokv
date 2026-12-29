@@ -731,6 +731,12 @@ pub(crate) fn run_wrapper(args: &[String]) {
     }
 
     let engine = engine_override.unwrap_or_else(|| detect_engine(child_cmd));
+    if attach && !peer_tls.is_empty() {
+        eprintln!(
+            "shardiokv run: --peer-tls-* cannot be used with --attach; configure peer TLS on the running daemon instead"
+        );
+        std::process::exit(2);
+    }
     if sparse.allow_nope && !sparse.enabled {
         eprintln!("shardiokv run: --sparse-allow-nope requires --sparse");
         std::process::exit(2);
