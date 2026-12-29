@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use shardiokv_core::{
-    ChannelKind, ChunkKey, CodecId, KvLayoutFingerprint, PROTOCOL_VERSION, PoolKind, TransferSpec,
-    WireRequest, WireResponse,
+    ChannelKind, ChunkKey, CodecId, KvLayoutFingerprint, PROTOCOL_VERSION, PoolKind, RetentionMode,
+    TransferSpec, WireRequest, WireResponse,
 };
 use shardiokv_ipc::{MappedPool, recv_frame_with_fd, send_frame_with_fd};
 
@@ -279,7 +279,19 @@ impl DaemonBlobClient {
             preferred_codec: CodecId::Passthrough,
             calib_digest: [0u8; 32],
         };
-        Self::rpc(&stream, &hello, None)?;
+        let hello_ack = Self::rpc(&stream, &hello, None)?;
+        if matches!(
+            hello_ack,
+            WireResponse::HelloAck {
+                retention: Some(RetentionMode::MemoryOnly),
+                ..
+            }
+        ) {
+            return Err(
+                "shardiokv proxy --engine llamacpp writes slot blobs to disk and is refused when daemon runs with --retention memory-only"
+                    .to_owned(),
+            );
+        }
 
         let total_bytes = BLOB_SLOT_BYTES * BLOB_POOL_SLOTS;
         let name = b"shardiokv_proxy_slab\0";

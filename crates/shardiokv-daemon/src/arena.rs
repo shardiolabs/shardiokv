@@ -102,6 +102,18 @@ pub struct ChunkMeta {
     pub model_digest: Digest32,
 }
 
+/// Volatile-zeroes every byte of `buf` with a compiler fence so dead-store elimination
+/// cannot elide scrubbing of sensitive KV buffers.
+pub fn zeroize_slice(buf: &mut [u8]) {
+    for b in buf {
+        // SAFETY: `b` is a valid, aligned mutable reference to a byte inside `buf`.
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Heap payload buffer that optionally volatile-zeroes its contents on `Drop`
 /// (enabled for all L1 entries under `RetentionMode::MemoryOnly`).
 #[derive(Debug, Clone)]
@@ -136,13 +148,7 @@ impl std::ops::Deref for ZeroizingBytes {
 impl Drop for ZeroizingBytes {
     fn drop(&mut self) {
         if self.zeroize_on_drop {
-            for b in &mut self.buf {
-                // SAFETY: `b` is a valid, aligned mutable reference to a byte inside `self.buf`.
-                unsafe {
-                    std::ptr::write_volatile(b, 0);
-                }
-            }
-            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            zeroize_slice(&mut self.buf);
         }
     }
 }
@@ -910,7 +916,7 @@ impl KvArena {
             }
         }
         if freed_l1 > 0 {
-            self.maybe_trim_allocator(freed_l1, Some(8 * 1024 * 1024));
+            self.maybe_trim_allocator(0, Some(8 * 1024 * 1024));
         }
         (removed, freed)
     }
@@ -955,10 +961,12 @@ impl KvArena {
         model_digest: [u8; 32],
         chunk: EncodedChunk,
     ) -> Result<(), ArenaError> {
+        let zeroize_on_drop = self.cfg.retention == RetentionMode::MemoryOnly;
+        let payload_buf = ZeroizingBytes::new(chunk.payload, zeroize_on_drop);
         if self.cfg.retention == RetentionMode::MemoryOnly && salt.is_empty() {
             return Err(ArenaError::EmptySaltForbidden);
         }
-        let comp_bytes = chunk.payload.len() as u64;
+        let comp_bytes = payload_buf.len() as u64;
         if comp_bytes > self.cfg.l1_capacity_bytes {
             return Err(ArenaError::ExceedsCapacity {
                 chunk_bytes: comp_bytes,
@@ -1023,7 +1031,6 @@ impl KvArena {
         self.compressed_bytes_stored += comp_bytes;
         *self.salt_used_bytes.entry(salt_hash).or_insert(0) += comp_bytes;
 
-        let zeroize_on_drop = self.cfg.retention == RetentionMode::MemoryOnly;
         self.entries.insert(
             key,
             StoredEntry {
@@ -1034,10 +1041,7 @@ impl KvArena {
                 raw_bytes: chunk.raw_bytes,
                 compressed_bytes: comp_bytes,
                 payload_blake3: None,
-                l1_payload: Some(Arc::new(ZeroizingBytes::new(
-                    chunk.payload,
-                    zeroize_on_drop,
-                ))),
+                l1_payload: Some(Arc::new(payload_buf)),
                 l2_path: None,
                 stored_at: now,
             },
@@ -2578,5 +2582,12 @@ mod tests {
         assert_eq!(removed, 1);
         assert_eq!(freed, 256);
         assert_eq!(arena.metrics().l1_used_bytes, 0);
+    }
+
+    #[test]
+    fn zeroize_slice_scrubs_every_byte() {
+        let mut buf = vec![0xABu8; 4096];
+        zeroize_slice(&mut buf);
+        assert!(buf.iter().all(|&b| b == 0));
     }
 }

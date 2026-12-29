@@ -777,9 +777,47 @@ pub(crate) fn run_wrapper(args: &[String]) {
         eprintln!("shardiokv run: --allow-swap is only valid with --retention memory-only");
         std::process::exit(2);
     }
-    if retention == RetentionMode::MemoryOnly && sparse.enabled {
-        eprintln!("shardiokv run: --retention memory-only cannot be combined with --sparse");
-        std::process::exit(2);
+    if retention == RetentionMode::MemoryOnly {
+        if sparse.enabled {
+            eprintln!("shardiokv run: --retention memory-only cannot be combined with --sparse");
+            std::process::exit(2);
+        }
+        if matches!(engine, EngineKind::LlamaCpp | EngineKind::TensorFold) {
+            eprintln!(
+                "shardiokv run: --retention memory-only refuses file-backed KV engines (detected engine: {})",
+                engine.as_str()
+            );
+            std::process::exit(2);
+        }
+        if slot_save_path.is_some() {
+            eprintln!(
+                "shardiokv run: --retention memory-only forbids --slot-save-path (disk-backed slot cache)"
+            );
+            std::process::exit(2);
+        }
+        if child_cmd.iter().any(|arg| {
+            arg == "--slot-save-path"
+                || arg.starts_with("--slot-save-path=")
+                || arg == "--prompt-cache-disk"
+                || arg.starts_with("--prompt-cache-disk=")
+        }) {
+            eprintln!(
+                "shardiokv run: --retention memory-only forbids --slot-save-path / --prompt-cache-disk in child command"
+            );
+            std::process::exit(2);
+        }
+        if l2_dir.is_some() || l2_durable || l2_max_mib.is_some() {
+            eprintln!(
+                "shardiokv run: --retention memory-only forbids L2 disk storage (--l2-dir / --l2-durable / --l2-max-mib)"
+            );
+            std::process::exit(2);
+        }
+        if peer_listen.is_some() || !peers.is_empty() || !peer_tls.is_empty() {
+            eprintln!(
+                "shardiokv run: --retention memory-only forbids peer networking (--peer-listen / --peer / --peer-tls-*)"
+            );
+            std::process::exit(2);
+        }
     }
     if sparse.allow_nope && !sparse.enabled {
         eprintln!("shardiokv run: --sparse-allow-nope requires --sparse");
@@ -851,10 +889,22 @@ pub(crate) fn run_wrapper(args: &[String]) {
     );
 
     if dry_run {
+        let effective_max_ttl_secs = match (retention, max_ttl_secs) {
+            (RetentionMode::MemoryOnly, None) => Some(DEFAULT_MEMORY_ONLY_MAX_TTL_SECS),
+            (_, opt) => opt,
+        };
+        let retention_str = match retention {
+            RetentionMode::Standard => "standard",
+            RetentionMode::MemoryOnly => "memory-only",
+            RetentionMode::Zero => "zero",
+        };
         let out = json!({
             "mode": if attach { "attach" } else { "managed" },
             "engine": plan.engine.as_str(),
             "codec": codec_wire_name(codec),
+            "retention": retention_str,
+            "max_ttl_secs": effective_max_ttl_secs,
+            "allow_swap": allow_swap,
             "socket_path": socket_path.display().to_string(),
             "token_file": token_file.display().to_string(),
             "env": {

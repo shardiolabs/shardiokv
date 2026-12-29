@@ -206,6 +206,63 @@ class MemoryOnlyZdrTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 2, res.stderr)
 
+            # `shardiokv run --retention memory-only` refuses file-backed llama.cpp / TensorFold,
+            # explicit --slot-save-path, child --prompt-cache-disk, --l2-dir, and --peer (even on --dry-run).
+            for bad_args in [
+                ["--retention", "memory-only", "--dry-run", "--", "llama-server", "-m", "m.gguf"],
+                ["--retention", "memory-only", "--dry-run", "--", "tensorfold", "serve", "m"],
+                [
+                    "--retention",
+                    "memory-only",
+                    "--slot-save-path",
+                    str(Path(tmp) / "slots"),
+                    "--dry-run",
+                    "--",
+                    "vllm",
+                    "serve",
+                    "org/model",
+                ],
+                [
+                    "--retention",
+                    "memory-only",
+                    "--dry-run",
+                    "--",
+                    "vllm",
+                    "serve",
+                    "org/model",
+                    "--prompt-cache-disk",
+                    "/tmp/cache",
+                ],
+                [
+                    "--retention",
+                    "memory-only",
+                    "--l2-dir",
+                    str(Path(tmp) / "l2"),
+                    "--dry-run",
+                    "--",
+                    "vllm",
+                    "serve",
+                    "org/model",
+                ],
+                [
+                    "--retention",
+                    "memory-only",
+                    "--peer",
+                    "127.0.0.1:19850",
+                    "--dry-run",
+                    "--",
+                    "vllm",
+                    "serve",
+                    "org/model",
+                ],
+            ]:
+                res = subprocess.run(
+                    [str(daemon_bin), "run", *bad_args],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 2, f"expected exit 2 for {bad_args}, got {res.stderr}")
+
     def test_live_daemon_memory_only_hello_and_empty_salt_refusal(self) -> None:
         daemon_bin = _find_daemon_bin()
         with tempfile.TemporaryDirectory(prefix="skv_memonly_live_") as tmp:

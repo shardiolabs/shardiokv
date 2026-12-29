@@ -22,9 +22,11 @@ use shardiokv_core::{
 
 use crate::arena::{
     ArenaConfig, ArenaError, DEFAULT_MEMORY_ONLY_MAX_TTL_SECS, KvArena, ReadPlan,
-    SharedEncodedChunk, execute_l2_read,
+    SharedEncodedChunk, execute_l2_read, zeroize_slice,
 };
-use crate::codecs::{decode_slice_into, decode_with_codec, encode_with_codec_owned};
+use crate::codecs::{
+    decode_slice_into, decode_with_codec, encode_with_codec, encode_with_codec_owned,
+};
 use crate::cuda_ipc::CudaIpcPool;
 use crate::kvtc::{KvtcCalibration, KvtcPerLayerRustCodec};
 use crate::peer::{
@@ -452,6 +454,7 @@ pub struct ShardioKvServer {
     socket_path: PathBuf,
     stop_flag: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
+    sweeper_handle: Option<thread::JoinHandle<()>>,
     peer_server: Option<PeerServer>,
     shared: Arc<SharedDaemon>,
 }
@@ -462,7 +465,7 @@ pub fn proc_swaps_has_active_swap(contents: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_memory_only_hardening(allow_swap: bool) -> io::Result<()> {
+fn apply_memory_only_hardening(l1_capacity_bytes: u64, allow_swap: bool) -> io::Result<()> {
     // Suppress core dumps even when kernel core_pattern pipes to an external handler.
     let zero_limit = libc::rlimit {
         rlim_cur: 0,
@@ -500,9 +503,23 @@ fn apply_memory_only_hardening(allow_swap: bool) -> io::Result<()> {
         }
     };
 
-    if swap_active && !allow_swap {
+    // Only call mlockall(MCL_CURRENT | MCL_FUTURE) when RLIMIT_MEMLOCK covers L1 + 64 MiB
+    // daemon headroom (or is unlimited); otherwise MCL_FUTURE can succeed while small and then
+    // fail later allocations or thread spawns.
+    let required_memlock = l1_capacity_bytes.saturating_add(64 * 1024 * 1024);
+    let mut memlock_lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let lim_ok = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &raw mut memlock_lim) } == 0;
+    let memlock_sufficient = lim_ok
+        && (memlock_lim.rlim_cur == libc::RLIM_INFINITY
+            || memlock_lim.rlim_cur >= required_memlock);
+
+    if memlock_sufficient {
+        // Attempt mlockall regardless of current /proc/swaps state to also defend against later swapon.
         let rc = unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) };
-        if rc != 0 {
+        if rc != 0 && swap_active && !allow_swap {
             let err = io::Error::last_os_error();
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -512,12 +529,22 @@ fn apply_memory_only_hardening(allow_swap: bool) -> io::Result<()> {
                 ),
             ));
         }
+    } else if swap_active && !allow_swap {
+        let cur = if lim_ok { memlock_lim.rlim_cur } else { 0 };
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "retention: memory-only refused because host swap is active and RLIMIT_MEMLOCK ({cur} B) \
+                 is below required L1 + headroom ({required_memlock} B); disable swap, raise RLIMIT_MEMLOCK \
+                 (e.g. --ulimit memlock=-1), or pass --allow-swap for non-production testing"
+            ),
+        ));
     }
     Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn apply_memory_only_hardening(_allow_swap: bool) -> io::Result<()> {
+fn apply_memory_only_hardening(_l1_capacity_bytes: u64, _allow_swap: bool) -> io::Result<()> {
     #[cfg(unix)]
     unsafe {
         let zero_limit = libc::rlimit {
@@ -551,7 +578,7 @@ impl ShardioKvServer {
             if cfg.max_ttl.is_none() {
                 cfg.max_ttl = Some(Duration::from_secs(DEFAULT_MEMORY_ONLY_MAX_TTL_SECS));
             }
-            apply_memory_only_hardening(cfg.allow_swap)?;
+            apply_memory_only_hardening(cfg.l1_capacity_bytes, cfg.allow_swap)?;
         }
 
         let arena = KvArena::new(ArenaConfig {
@@ -699,18 +726,38 @@ impl ShardioKvServer {
             None
         };
 
+        let sweeper_handle = if let Some(ttl) = shared.cfg.max_ttl {
+            let stop_sweep = Arc::clone(&stop_flag);
+            let shared_sweep = Arc::clone(&shared);
+            let sweep_interval = ttl
+                .min(Duration::from_secs(1))
+                .max(Duration::from_millis(25));
+            Some(thread::spawn(move || {
+                let mut last_sweep = Instant::now();
+                while !stop_sweep.load(Ordering::Acquire) {
+                    if last_sweep.elapsed() >= sweep_interval {
+                        match shared_sweep.state.lock() {
+                            Ok(mut st) => {
+                                let _ = st.arena.evict_expired();
+                            }
+                            Err(_) => {
+                                // Fail closed: stop accepting new work if daemon state mutex poisoned.
+                                stop_sweep.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                        last_sweep = Instant::now();
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }))
+        } else {
+            None
+        };
+
         let shared_bg = Arc::clone(&shared);
         let handle = thread::spawn(move || {
-            let mut last_ttl_sweep = Instant::now();
             while !stop_bg.load(Ordering::Acquire) {
-                if shared_bg.cfg.max_ttl.is_some()
-                    && last_ttl_sweep.elapsed() >= Duration::from_secs(1)
-                {
-                    if let Ok(mut st) = shared_bg.state.lock() {
-                        let _ = st.arena.evict_expired();
-                    }
-                    last_ttl_sweep = Instant::now();
-                }
                 match listener.accept() {
                     Ok((stream, _addr)) => {
                         let prev = shared_bg.active_conns.fetch_add(1, Ordering::AcqRel);
@@ -729,16 +776,31 @@ impl ShardioKvServer {
                         }
                         let conn_id = shared_bg.next_conn_id.fetch_add(1, Ordering::Relaxed);
                         let sh = Arc::clone(&shared_bg);
-                        thread::spawn(move || {
-                            let _guard = ConnGuard {
-                                conn_id,
-                                shared: Arc::clone(&sh),
-                            };
-                            let _ = handle_connection(stream, sh, conn_id);
-                        });
+                        if thread::Builder::new()
+                            .name(format!("skv-conn-{conn_id}"))
+                            .spawn(move || {
+                                let _guard = ConnGuard {
+                                    conn_id,
+                                    shared: Arc::clone(&sh),
+                                };
+                                let _ = handle_connection(stream, sh, conn_id);
+                            })
+                            .is_err()
+                        {
+                            shared_bg.active_conns.fetch_sub(1, Ordering::AcqRel);
+                            thread::sleep(Duration::from_millis(10));
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                        ) || matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
                     }
                     Err(_) => break,
                 }
@@ -749,6 +811,7 @@ impl ShardioKvServer {
             socket_path,
             stop_flag,
             handle: Some(handle),
+            sweeper_handle,
             peer_server,
             shared,
         })
@@ -771,6 +834,9 @@ impl ShardioKvServer {
         // Close admission for all new UDS & peer dispatches and wait for in-flight dispatches to exit.
         self.shared.close_admission_and_drain();
         if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.sweeper_handle.take() {
             let _ = h.join();
         }
         if let Some(mut ps) = self.peer_server.take() {
@@ -1189,16 +1255,17 @@ fn dispatch(
 
             let sh = Arc::clone(shared);
             let save_key = (conn_id, op_id);
+            let zeroize_temps = sh.cfg.retention == RetentionMode::MemoryOnly;
             rayon::spawn(move || {
                 let kvtc_ref = sh.kvtc.as_ref();
                 let encoded_res: Result<Vec<_>, String> = gathered
                     .into_par_iter()
-                    .map(|(tr, raw)| {
+                    .map(|(tr, mut raw)| {
                         let t0 = Instant::now();
                         let encoded = if codec_id == CodecId::KvtcPerLayer
                             && tr.channel == shardiokv_core::ChannelKind::AttentionKv
                         {
-                            kvtc_ref
+                            let res = kvtc_ref
                                 .expect("checked before spawn")
                                 .encode_layer(
                                     tr.channel,
@@ -1206,7 +1273,25 @@ fn dispatch(
                                     tr.rope_offset,
                                     &raw,
                                 )
-                                .map_err(|e| e.to_string())?
+                                .map_err(|e| e.to_string());
+                            if zeroize_temps {
+                                zeroize_slice(&mut raw);
+                            }
+                            res?
+                        } else if zeroize_temps
+                            && codec_id != CodecId::Passthrough
+                            && tr.channel == shardiokv_core::ChannelKind::AttentionKv
+                        {
+                            let res = encode_with_codec(
+                                codec_id,
+                                tr.channel,
+                                &raw,
+                                conn_head_dim,
+                                conn_n_kv_heads,
+                            )
+                            .map_err(|e| e.to_string());
+                            zeroize_slice(&mut raw);
+                            res?
                         } else {
                             encode_with_codec_owned(
                                 codec_id,
@@ -1306,6 +1391,13 @@ fn dispatch(
             }
         }
         WireRequest::StartLoad { transfers, .. } => {
+            let is_memory_only = shared.cfg.retention == RetentionMode::MemoryOnly;
+            if is_memory_only && transfers.iter().any(|tr| tr.cache_salt.is_empty()) {
+                return WireResponse::Error {
+                    code: "empty_salt_forbidden".into(),
+                    message: "retention: memory-only requires a non-empty cache_salt".into(),
+                };
+            }
             shared.wait_all_saves();
             let head_dim = conn_head_dim;
             let n_kv_heads = conn_n_kv_heads;
@@ -1382,7 +1474,18 @@ fn dispatch(
                         }
                     }
                     match st.arena.plan_read(&tr.key) {
-                        Some(crate::arena::ReadPlan::L1 { chunk, .. }) => {
+                        Some(crate::arena::ReadPlan::L1 { chunk, meta }) => {
+                            if is_memory_only
+                                && *blake3::hash(&tr.cache_salt).as_bytes() != meta.salt_hash
+                            {
+                                return WireResponse::Error {
+                                    code: "salt_mismatch".into(),
+                                    message: format!(
+                                        "cache_salt does not match stored chunk {}",
+                                        tr.key.to_hex()
+                                    ),
+                                };
+                            }
                             slots[idx] = Some((tr, LoadedChunk::Shared(chunk)));
                         }
                         Some(plan @ crate::arena::ReadPlan::L2 { .. }) => {
@@ -1616,20 +1719,26 @@ fn dispatch(
                 .into_par_iter()
                 .map(|(tr, encoded, exp_len, _)| {
                     let t0 = Instant::now();
-                    let owned = encoded.to_owned_chunk();
-                    let decoded = if owned.codec == CodecId::KvtcPerLayer {
+                    let mut owned = encoded.to_owned_chunk();
+                    let decoded_res = if owned.codec == CodecId::KvtcPerLayer {
                         kvtc_ref
                             .expect("checked above")
                             .decode_layer(&owned, Some(tr.rope_offset))
-                            .map_err(|e| e.to_string())?
+                            .map_err(|e| e.to_string())
                     } else {
-                        decode_with_codec(&owned, head_dim, n_kv_heads)
-                            .map_err(|e| e.to_string())?
+                        decode_with_codec(&owned, head_dim, n_kv_heads).map_err(|e| e.to_string())
                     };
+                    if is_memory_only {
+                        zeroize_slice(&mut owned.payload);
+                    }
+                    let mut decoded = decoded_res?;
                     if decoded.len() != exp_len {
+                        let actual_len = decoded.len();
+                        if is_memory_only {
+                            zeroize_slice(&mut decoded);
+                        }
                         return Err(format!(
-                            "decoded byte length {} != expected slot size {exp_len}",
-                            decoded.len()
+                            "decoded byte length {actual_len} != expected slot size {exp_len}"
                         ));
                     }
                     let elapsed_us = t0.elapsed().as_micros() as u64;
@@ -1637,7 +1746,7 @@ fn dispatch(
                 })
                 .collect();
 
-            let decoded_items = match decoded_res {
+            let mut decoded_items = match decoded_res {
                 Ok(v) => v,
                 Err(msg) => {
                     return WireResponse::Error {
@@ -1662,21 +1771,31 @@ fn dispatch(
                     let _ = st.arena.insert(key, &salt, md, chunk);
                 }
             }
-            for (tr, decoded, elapsed_us) in decoded_items {
+            let mut scatter_err: Option<WireResponse> = None;
+            for (tr, mut decoded, elapsed_us) in decoded_items.drain(..) {
                 st.arena.record_decode_us(elapsed_us);
-                let Some(reg) = st.pools.get_mut(&(conn_id, tr.pool_id)) else {
-                    return WireResponse::Error {
-                        code: "unknown_pool".into(),
-                        message: format!("pool {} not registered", tr.pool_id),
-                    };
-                };
-                let slot_bytes = reg.slot_bytes.unwrap_or(default_slot_bytes);
-                if let Err(e) = reg.pool.scatter_slots(&tr.slot_ids, slot_bytes, &decoded) {
-                    return WireResponse::Error {
-                        code: "scatter_failed".into(),
-                        message: e.to_string(),
-                    };
+                if scatter_err.is_none() {
+                    if let Some(reg) = st.pools.get_mut(&(conn_id, tr.pool_id)) {
+                        let slot_bytes = reg.slot_bytes.unwrap_or(default_slot_bytes);
+                        if let Err(e) = reg.pool.scatter_slots(&tr.slot_ids, slot_bytes, &decoded) {
+                            scatter_err = Some(WireResponse::Error {
+                                code: "scatter_failed".into(),
+                                message: e.to_string(),
+                            });
+                        }
+                    } else {
+                        scatter_err = Some(WireResponse::Error {
+                            code: "unknown_pool".into(),
+                            message: format!("pool {} not registered", tr.pool_id),
+                        });
+                    }
                 }
+                if is_memory_only {
+                    zeroize_slice(&mut decoded);
+                }
+            }
+            if let Some(err) = scatter_err {
+                return err;
             }
             WireResponse::Ok
         }
@@ -1762,10 +1881,10 @@ fn dispatch(
             cache_salt,
             model_digest,
         } => {
-            if shared.cfg.retention == RetentionMode::MemoryOnly && cache_salt.is_empty() {
+            if shared.cfg.retention == RetentionMode::MemoryOnly {
                 return WireResponse::Error {
-                    code: "empty_salt_forbidden".into(),
-                    message: "retention: memory-only requires a non-empty cache_salt".into(),
+                    code: "sparse_forbidden".into(),
+                    message: "retention: memory-only forbids sparse KV RPCs".into(),
                 };
             }
             let mut st = shared.state.lock().unwrap();
@@ -1833,10 +1952,10 @@ fn dispatch(
             dst_slot_ids,
             cache_salt,
         } => {
-            if shared.cfg.retention == RetentionMode::MemoryOnly && cache_salt.is_empty() {
+            if shared.cfg.retention == RetentionMode::MemoryOnly {
                 return WireResponse::Error {
-                    code: "empty_salt_forbidden".into(),
-                    message: "retention: memory-only requires a non-empty cache_salt".into(),
+                    code: "sparse_forbidden".into(),
+                    message: "retention: memory-only forbids sparse KV RPCs".into(),
                 };
             }
             run_sparse_query_and_scatter(
@@ -1867,10 +1986,10 @@ fn dispatch(
             dst_slot_ids,
             cache_salt,
         } => {
-            if shared.cfg.retention == RetentionMode::MemoryOnly && cache_salt.is_empty() {
+            if shared.cfg.retention == RetentionMode::MemoryOnly {
                 return WireResponse::Error {
-                    code: "empty_salt_forbidden".into(),
-                    message: "retention: memory-only requires a non-empty cache_salt".into(),
+                    code: "sparse_forbidden".into(),
+                    message: "retention: memory-only forbids sparse KV RPCs".into(),
                 };
             }
             {
@@ -1907,6 +2026,12 @@ fn dispatch(
             prefetch_id,
             timeout_ms,
         } => {
+            if shared.cfg.retention == RetentionMode::MemoryOnly {
+                return WireResponse::Error {
+                    code: "sparse_forbidden".into(),
+                    message: "retention: memory-only forbids sparse KV RPCs".into(),
+                };
+            }
             let pf_key = (conn_id, prefetch_id);
             let (lock, cvar) = &shared.prefetches;
             let mut tr = lock.lock().unwrap();
@@ -4164,10 +4289,10 @@ mod tests {
         bad_peer.peers = vec!["127.0.0.1:19850".into()];
         assert!(ShardioKvServer::start(bad_peer).is_err());
 
-        // 2. Start MemoryOnly server with short TTL for deterministic expiry verification.
+        // 2. Start MemoryOnly server with 400ms TTL for non-flaky expiry verification.
         let mut cfg = base_cfg(sock.clone(), token.clone(), None, slot_bytes);
         cfg.retention = RetentionMode::MemoryOnly;
-        cfg.max_ttl = Some(Duration::from_millis(80));
+        cfg.max_ttl = Some(Duration::from_millis(400));
         cfg.allow_swap = true;
         let mut srv = ShardioKvServer::start(cfg).unwrap();
 
@@ -4279,8 +4404,107 @@ mod tests {
         };
         assert_eq!(before, vec![true]);
 
-        // Wait past TTL -> chunk expires automatically.
-        std::thread::sleep(Duration::from_millis(120));
+        // Sparse RPCs are unconditionally forbidden under MemoryOnly (even with non-empty salt).
+        let sparse_append = rpc(
+            &stream,
+            &WireRequest::SparseAppendBlocks {
+                session_id: "sess-1".into(),
+                layer_id: 0,
+                pool_id: 1,
+                slot_ids: vec![0],
+                token_offset: 0,
+                tokens_per_block: 16,
+                cache_salt: b"tenant-zdr".to_vec(),
+                model_digest: [0x11; 32],
+            },
+            None,
+        );
+        assert!(matches!(
+            sparse_append,
+            WireResponse::Error { ref code, .. } if code == "sparse_forbidden"
+        ));
+        let sparse_wait = rpc(
+            &stream,
+            &WireRequest::SparsePrefetchWait {
+                prefetch_id: 1,
+                timeout_ms: 10,
+            },
+            None,
+        );
+        assert!(matches!(
+            sparse_wait,
+            WireResponse::Error { ref code, .. } if code == "sparse_forbidden"
+        ));
+
+        // StartLoad enforces non-empty salt AND stored salt_hash parity.
+        let load_empty = rpc(
+            &stream,
+            &WireRequest::StartLoad {
+                op_id: 3,
+                request_id: "load-empty".into(),
+                transfers: vec![TransferSpec {
+                    key: key_ok,
+                    channel: ChannelKind::AttentionKv,
+                    layer_group_id: 0,
+                    rope_offset: 0,
+                    pool_id: 1,
+                    slot_ids: vec![1],
+                    cache_salt: Vec::new(),
+                    model_digest: [0x11; 32],
+                }],
+            },
+            None,
+        );
+        assert!(matches!(
+            load_empty,
+            WireResponse::Error { ref code, .. } if code == "empty_salt_forbidden"
+        ));
+
+        let load_wrong_salt = rpc(
+            &stream,
+            &WireRequest::StartLoad {
+                op_id: 4,
+                request_id: "load-wrong-salt".into(),
+                transfers: vec![TransferSpec {
+                    key: key_ok,
+                    channel: ChannelKind::AttentionKv,
+                    layer_group_id: 0,
+                    rope_offset: 0,
+                    pool_id: 1,
+                    slot_ids: vec![1],
+                    cache_salt: b"tenant-other".to_vec(),
+                    model_digest: [0x11; 32],
+                }],
+            },
+            None,
+        );
+        assert!(matches!(
+            load_wrong_salt,
+            WireResponse::Error { ref code, .. } if code == "salt_mismatch"
+        ));
+
+        let load_ok = rpc(
+            &stream,
+            &WireRequest::StartLoad {
+                op_id: 5,
+                request_id: "load-ok".into(),
+                transfers: vec![TransferSpec {
+                    key: key_ok,
+                    channel: ChannelKind::AttentionKv,
+                    layer_group_id: 0,
+                    rope_offset: 0,
+                    pool_id: 1,
+                    slot_ids: vec![1],
+                    cache_salt: b"tenant-zdr".to_vec(),
+                    model_digest: [0x11; 32],
+                }],
+            },
+            None,
+        );
+        assert!(matches!(load_ok, WireResponse::Ok));
+
+        // Wait past TTL -> dedicated sweeper / lookup expires chunk automatically.
+        std::thread::sleep(Duration::from_millis(550));
         let WireResponse::ExistsResult { present: after } = rpc(
             &stream,
             &WireRequest::BatchExists { keys: vec![key_ok] },
