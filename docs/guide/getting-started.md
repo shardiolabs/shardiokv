@@ -11,8 +11,8 @@ Serve one long prefix twice, confirm an external hit in `shardiokv status`, and 
 Installs `shardiokv`, `shardiokv-daemon` (compatibility alias), `libshardiokv_client.so`, `shardiokv.h`, and `shardiokv-llamacpp-slot` under `~/.local`. Leaves existing engines, weights, and drivers untouched.
 
 ```bash
-curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.7.0/install.sh \
-  | sh -s -- --version v0.7.0
+curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.8.0/install.sh \
+  | sh -s -- --version v0.8.0
 ```
 
 ### Python connector wheel (vLLM & SGLang only; skip for `llama.cpp`)
@@ -21,7 +21,7 @@ Activate your engine's Python `>= 3.10` environment. The wheel has zero required
 
 ```bash
 python -m pip install --no-deps \
-  https://github.com/shardiolabs/shardiokv/releases/download/v0.7.0/shardiokv-0.7.0-py3-none-any.whl
+  https://github.com/shardiolabs/shardiokv/releases/download/v0.8.0/shardiokv-0.8.0-py3-none-any.whl
 ```
 
 Run `shardiokv doctor` to verify the binary, CUDA runtime discovery, and Python connector imports. *(If `shardiokv serve` is not running yet, `doctor` reporting no active daemon is expected.)*

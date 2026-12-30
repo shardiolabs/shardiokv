@@ -24,6 +24,84 @@ use crate::arena::{
     ArenaConfig, ArenaError, DEFAULT_MEMORY_ONLY_MAX_TTL_SECS, KvArena, ReadPlan,
     SharedEncodedChunk, execute_l2_read, zeroize_slice,
 };
+
+/// RAII buffer wrapper that volatile-zeros its backing bytes on drop when
+/// `MemoryOnly` retention is active, covering both normal completion and every
+/// batch/early-return error path.
+struct ZeroizeBuf {
+    buf: Vec<u8>,
+    zeroize: bool,
+}
+
+impl ZeroizeBuf {
+    fn new(buf: Vec<u8>, zeroize: bool) -> Self {
+        Self { buf, zeroize }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Transfers ownership of the backing bytes without zeroing (for moving
+    /// raw bytes into an `EncodedChunk` whose own drop guard or `KvArena`
+    /// handles zeroing).
+    fn into_inner(mut self) -> Vec<u8> {
+        self.zeroize = false;
+        std::mem::take(&mut self.buf)
+    }
+}
+
+impl Drop for ZeroizeBuf {
+    fn drop(&mut self) {
+        if self.zeroize {
+            zeroize_slice(&mut self.buf);
+        }
+    }
+}
+
+/// RAII guard for an `EncodedChunk` before it is handed to `KvArena::insert`,
+/// ensuring partial-batch encode or insert failures volatile-zero payloads
+/// under `MemoryOnly` retention.
+struct ZeroizeEncoded {
+    chunk: Option<EncodedChunk>,
+    zeroize: bool,
+}
+
+impl ZeroizeEncoded {
+    fn new(chunk: EncodedChunk, zeroize: bool) -> Self {
+        Self {
+            chunk: Some(chunk),
+            zeroize,
+        }
+    }
+
+    fn raw_bytes(&self) -> usize {
+        self.chunk.as_ref().map_or(0, |c| c.raw_bytes)
+    }
+
+    fn payload_len(&self) -> usize {
+        self.chunk.as_ref().map_or(0, |c| c.payload.len())
+    }
+
+    fn into_inner(mut self) -> EncodedChunk {
+        self.zeroize = false;
+        self.chunk.take().expect("ZeroizeEncoded already consumed")
+    }
+}
+
+impl Drop for ZeroizeEncoded {
+    fn drop(&mut self) {
+        if self.zeroize
+            && let Some(chunk) = self.chunk.as_mut()
+        {
+            zeroize_slice(&mut chunk.payload);
+        }
+    }
+}
 use crate::codecs::{
     decode_slice_into, decode_with_codec, encode_with_codec, encode_with_codec_owned,
 };
@@ -1163,9 +1241,10 @@ fn dispatch(
                 },
                 Ready {
                     tr: shardiokv_core::TransferSpec,
-                    raw: Vec<u8>,
+                    raw: ZeroizeBuf,
                 },
             }
+            let zeroize_temps = shared.cfg.retention == RetentionMode::MemoryOnly;
             let mut plans = Vec::with_capacity(transfers.len());
             {
                 let st = shared.state.lock().unwrap();
@@ -1183,7 +1262,10 @@ fn dispatch(
                                 }
                                 PoolBackend::CudaIpc(p) => {
                                     match p.gather_slots(&tr.slot_ids, slot_bytes) {
-                                        Ok(raw) => plans.push(GatherPlan::Ready { tr, raw }),
+                                        Ok(raw) => plans.push(GatherPlan::Ready {
+                                            tr,
+                                            raw: ZeroizeBuf::new(raw, zeroize_temps),
+                                        }),
                                         Err(e) => {
                                             return WireResponse::Error {
                                                 code: "gather_failed".into(),
@@ -1204,22 +1286,23 @@ fn dispatch(
                 }
             }
 
-            let gathered_res: Result<Vec<(shardiokv_core::TransferSpec, Vec<u8>)>, String> = plans
-                .into_par_iter()
-                .map(|plan| match plan {
-                    GatherPlan::Memfd {
-                        tr,
-                        pool,
-                        slot_bytes,
-                    } => {
-                        let raw = pool
-                            .gather_slots(&tr.slot_ids, slot_bytes)
-                            .map_err(|e| e.to_string())?;
-                        Ok((tr, raw))
-                    }
-                    GatherPlan::Ready { tr, raw } => Ok((tr, raw)),
-                })
-                .collect();
+            let gathered_res: Result<Vec<(shardiokv_core::TransferSpec, ZeroizeBuf)>, String> =
+                plans
+                    .into_par_iter()
+                    .map(|plan| match plan {
+                        GatherPlan::Memfd {
+                            tr,
+                            pool,
+                            slot_bytes,
+                        } => {
+                            let raw = pool
+                                .gather_slots(&tr.slot_ids, slot_bytes)
+                                .map_err(|e| e.to_string())?;
+                            Ok((tr, ZeroizeBuf::new(raw, zeroize_temps)))
+                        }
+                        GatherPlan::Ready { tr, raw } => Ok((tr, raw)),
+                    })
+                    .collect();
             let gathered = match gathered_res {
                 Ok(g) => g,
                 Err(msg) => {
@@ -1255,55 +1338,48 @@ fn dispatch(
 
             let sh = Arc::clone(shared);
             let save_key = (conn_id, op_id);
-            let zeroize_temps = sh.cfg.retention == RetentionMode::MemoryOnly;
             rayon::spawn(move || {
                 let kvtc_ref = sh.kvtc.as_ref();
                 let encoded_res: Result<Vec<_>, String> = gathered
                     .into_par_iter()
-                    .map(|(tr, mut raw)| {
+                    .map(|(tr, raw)| {
                         let t0 = Instant::now();
                         let encoded = if codec_id == CodecId::KvtcPerLayer
                             && tr.channel == shardiokv_core::ChannelKind::AttentionKv
                         {
-                            let res = kvtc_ref
+                            kvtc_ref
                                 .expect("checked before spawn")
                                 .encode_layer(
                                     tr.channel,
                                     usize::from(tr.layer_group_id),
                                     tr.rope_offset,
-                                    &raw,
+                                    raw.as_slice(),
                                 )
-                                .map_err(|e| e.to_string());
-                            if zeroize_temps {
-                                zeroize_slice(&mut raw);
-                            }
-                            res?
+                                .map_err(|e| e.to_string())?
                         } else if zeroize_temps
                             && codec_id != CodecId::Passthrough
                             && tr.channel == shardiokv_core::ChannelKind::AttentionKv
                         {
-                            let res = encode_with_codec(
+                            encode_with_codec(
                                 codec_id,
                                 tr.channel,
-                                &raw,
+                                raw.as_slice(),
                                 conn_head_dim,
                                 conn_n_kv_heads,
                             )
-                            .map_err(|e| e.to_string());
-                            zeroize_slice(&mut raw);
-                            res?
+                            .map_err(|e| e.to_string())?
                         } else {
                             encode_with_codec_owned(
                                 codec_id,
                                 tr.channel,
-                                raw,
+                                raw.into_inner(),
                                 conn_head_dim,
                                 conn_n_kv_heads,
                             )
                             .map_err(|e| e.to_string())?
                         };
                         let elapsed_us = t0.elapsed().as_micros() as u64;
-                        Ok((tr, encoded, elapsed_us))
+                        Ok((tr, ZeroizeEncoded::new(encoded, zeroize_temps), elapsed_us))
                     })
                     .collect();
 
@@ -1315,12 +1391,14 @@ fn dispatch(
                         let mut err_msg = None;
                         for (tr, encoded, elapsed_us) in items {
                             st.arena.record_encode_us(elapsed_us);
-                            total_raw += encoded.raw_bytes as u64;
-                            total_comp += encoded.payload.len() as u64;
-                            if let Err(e) =
-                                st.arena
-                                    .insert(tr.key, &tr.cache_salt, tr.model_digest, encoded)
-                            {
+                            total_raw += encoded.raw_bytes() as u64;
+                            total_comp += encoded.payload_len() as u64;
+                            if let Err(e) = st.arena.insert(
+                                tr.key,
+                                &tr.cache_salt,
+                                tr.model_digest,
+                                encoded.into_inner(),
+                            ) {
                                 err_msg = Some(e.to_string());
                                 break;
                             }
@@ -1731,12 +1809,9 @@ fn dispatch(
                     if is_memory_only {
                         zeroize_slice(&mut owned.payload);
                     }
-                    let mut decoded = decoded_res?;
+                    let decoded = ZeroizeBuf::new(decoded_res?, is_memory_only);
                     if decoded.len() != exp_len {
                         let actual_len = decoded.len();
-                        if is_memory_only {
-                            zeroize_slice(&mut decoded);
-                        }
                         return Err(format!(
                             "decoded byte length {actual_len} != expected slot size {exp_len}"
                         ));
@@ -1772,12 +1847,15 @@ fn dispatch(
                 }
             }
             let mut scatter_err: Option<WireResponse> = None;
-            for (tr, mut decoded, elapsed_us) in decoded_items.drain(..) {
+            for (tr, decoded, elapsed_us) in decoded_items.drain(..) {
                 st.arena.record_decode_us(elapsed_us);
                 if scatter_err.is_none() {
                     if let Some(reg) = st.pools.get_mut(&(conn_id, tr.pool_id)) {
                         let slot_bytes = reg.slot_bytes.unwrap_or(default_slot_bytes);
-                        if let Err(e) = reg.pool.scatter_slots(&tr.slot_ids, slot_bytes, &decoded) {
+                        if let Err(e) =
+                            reg.pool
+                                .scatter_slots(&tr.slot_ids, slot_bytes, decoded.as_slice())
+                        {
                             scatter_err = Some(WireResponse::Error {
                                 code: "scatter_failed".into(),
                                 message: e.to_string(),
@@ -1789,9 +1867,6 @@ fn dispatch(
                             message: format!("pool {} not registered", tr.pool_id),
                         });
                     }
-                }
-                if is_memory_only {
-                    zeroize_slice(&mut decoded);
                 }
             }
             if let Some(err) = scatter_err {

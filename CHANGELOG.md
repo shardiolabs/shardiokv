@@ -2,6 +2,19 @@
 
 All notable changes to `shardiokv` are documented in this file.
 
+## [0.8.0] - 2026-12-29
+
+### Added
+- **Bounded-TTL memory-only ZDR mode (`--retention memory-only`):**
+  - Added `RetentionMode::MemoryOnly` (`--retention memory-only`) across `shardiokv-core`, `shardiokv-ipc`, `shardiokv-daemon`, and `shardiokv_vllm` while keeping `--retention zero` strictly forbidden.
+  - **No disk, no peers, no sparse, no file-backed engines:** Unconditionally refuses `--l2-dir`, `--l2-durable`, `--l2-max-mib`, `--peer-listen`, `--peer`, `--peer-tls-*`, all sparse RPCs (`sparse_forbidden`), `shardiokv run --sparse`, file-backed engines (`llama.cpp`, `TensorFold`, `--slot-save-path`, `--prompt-cache-disk`, enforced before `--dry-run`), `--attach` with retention flags, and `shardiokv proxy --engine llamacpp` against a `memory-only` daemon.
+  - **Non-empty `cache_salt` enforced in depth:** `ChunkKey::derive` (`KeyError::EmptySaltForbidden`) and `KvArena::insert` (`ArenaError::EmptySaltForbidden`) reject empty salts in Rust, while `StartSave` and `StartLoad` wire handlers return `"empty_salt_forbidden"` (with `StartLoad` also verifying stored `salt_hash` parity and returning `"salt_mismatch"`); `HelloAck` advertises `"retention": "memory_only"` and `"max_ttl_secs"`, and `ShardioKVConnector` bypasses external lookup and save when `cache_salt` is absent or empty.
+  - **Bounded TTL & memory zeroing:** Added `--max-ttl-secs <60..=3600>` (default `1800` s under `memory-only`), enforced on lookup and by a dedicated sweeper thread (`KvArena::evict_expired`); L1 payload buffers and RAII-guarded temporary `StartSave`/`StartLoad` gather/encode/decode buffers volatile-zero on drop under `MemoryOnly` (including batch and early-return error paths), and the arena is purged on graceful shutdown.
+  - **Core-dump & swap hardening:** Applies `RLIMIT_CORE = 0`, `PR_SET_DUMPABLE = 0`, and `MADV_DONTDUMP` on daemon-mapped `memfd` transfer pools (`shardiokv-ipc`), and inspects `RLIMIT_MEMLOCK` + `/proc/swaps` on Linux (attempting `mlockall(MCL_CURRENT | MCL_FUTURE)` when `RLIMIT_MEMLOCK` covers L1 + 64 MiB headroom, and refusing startup when host swap is active and memory cannot be locked unless `--allow-swap` is passed for non-production testing).
+
+### Verification
+- **CPU / synthetic verification (not live GPU qualification):** Verified by Rust and zero-dependency Python unit/E2E suites (`cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, `python/tests/test_multi_engine_memory_only_zdr.py`, `scripts/check-release-docs.sh`, `scripts/verify-packaging.sh`). Live GPU ZDR qualification remains queued separately.
+
 ## [0.7.0] - 2026-12-28
 
 ### Added

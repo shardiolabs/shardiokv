@@ -151,8 +151,9 @@ impl CudaIpcPool {
                 slot_bytes,
                 pool_len: self.len,
             })?;
-        let mut out = vec![0u8; total];
-        for (i, &slot_id) in slot_ids.iter().enumerate() {
+        // Validate every slot before allocating or copying so an out-of-bounds
+        // slot never leaves partially gathered KV bytes in a dropped buffer.
+        for &slot_id in slot_ids {
             let start =
                 (slot_id as usize)
                     .checked_mul(slot_bytes)
@@ -175,6 +176,10 @@ impl CudaIpcPool {
                     pool_len: self.len,
                 });
             }
+        }
+        let mut out = vec![0u8; total];
+        for (i, &slot_id) in slot_ids.iter().enumerate() {
+            let start = (slot_id as usize) * slot_bytes;
             let dev_src = unsafe { self.base_ptr.cast::<u8>().add(self.offset + start) };
             let rc = unsafe {
                 (self.cuda_memcpy)(
@@ -187,6 +192,7 @@ impl CudaIpcPool {
                 )
             };
             if rc != 0 {
+                crate::arena::zeroize_slice(&mut out);
                 return Err(ShmError::Io(io::Error::other(format!(
                     "cudaMemcpy D2H failed with CUDA error {rc}"
                 ))));

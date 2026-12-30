@@ -6,6 +6,16 @@ live under [docs/changes/](../changes/README.md).
 **CPU and synthetic unit tests are not live GPU qualification.** Every item
 below states explicitly what was proved live on GPU vs. unit-tested.
 
+## 0.8.0 Bounded-TTL Memory-Only ZDR Mode (`--retention memory-only`) — 2026-12-29
+
+### CPU / Synthetic Tested (Not Yet Live-GPU Qualified)
+- **Bounded-TTL memory-only ZDR mode (`#18`):** Added `RetentionMode::MemoryOnly` (`--retention memory-only`) across `shardiokv-core`, `shardiokv-ipc`, `shardiokv-daemon`, and `shardiokv_vllm` while keeping `RetentionMode::Zero` strictly forbidden:
+  - Unconditionally refuses `--l2-dir`, `--l2-durable`, `--l2-max-mib`, `--peer-listen`, `--peer`, `--peer-tls-*`, all sparse RPCs (`sparse_forbidden`), `shardiokv run --sparse`, file-backed engines (`llama.cpp`, `TensorFold`, `--slot-save-path`, `--prompt-cache-disk`, enforced before `--dry-run`), `--attach` with retention flags, and `shardiokv proxy --engine llamacpp` against a `memory-only` daemon.
+  - Enforces non-empty `cache_salt` in Rust (`ChunkKey::derive` -> `KeyError::EmptySaltForbidden`, `KvArena::insert` -> `ArenaError::EmptySaltForbidden`) and wire handlers (`StartSave`/`StartLoad` -> `"empty_salt_forbidden"`, plus `"salt_mismatch"` on `StartLoad`), advertises `"retention": "memory_only"` and `"max_ttl_secs"` in `HelloAck`, and bypasses external lookup/save in `ShardioKVConnector` when `cache_salt` is absent or empty.
+  - Enforces `--max-ttl-secs <60..=3600>` (default `1800` s) on lookup and via a dedicated sweeper thread, volatile-zeros L1 payloads and RAII-guarded temporary `StartSave`/`StartLoad` gather/encode/decode buffers on drop under `MemoryOnly` (including batch and early-return error paths), purges the arena on graceful shutdown, applies `RLIMIT_CORE=0` / `PR_SET_DUMPABLE=0` / `MADV_DONTDUMP`, and checks `RLIMIT_MEMLOCK` + `/proc/swaps` (`mlockall` or startup refusal unless `--allow-swap`).
+  - Verified in Rust/Python unit and E2E suites (`cargo test --workspace --locked`, `test_multi_engine_memory_only_zdr.py`, `scripts/ci-local.sh`).
+- **Still pending live GPU qualification:** Live GPU `--retention memory-only` ZDR run, two-host GB10 mTLS peer pool live GPU run, SGLang multi-rank `TP >= 2` (`batch_exists_all_ranks()` / `locate()`), live TensorFold/TensorRT-LLM/MLX GPU runs, and live two-host `PP >= 2` re-check under multi-step chunked prefill microbatches.
+
 ## 0.7.0 Built-In Peer TLS/mTLS, Data-Plane Latency Optimization & `--sparse` NoPE Guard — 2026-12-28
 
 ### Live-GPU Verified (`16 GiB discrete GPU (RTX 4090 Mobile)`, `vLLM 0.36.0`)

@@ -180,7 +180,16 @@ impl MappedPool {
                 unsafe { slice::from_raw_parts(self.ptr.as_ptr().add(start), end - start) };
             return Ok(region.to_vec());
         }
-        let mut out = Vec::with_capacity(slot_ids.len().saturating_mul(slot_bytes));
+        let total = slot_ids
+            .len()
+            .checked_mul(slot_bytes)
+            .ok_or(ShmError::SlotOutOfBounds {
+                slot_id: 0,
+                slot_bytes,
+                pool_len: self.len,
+            })?;
+        // Validate every slot before allocating or copying so an out-of-bounds
+        // slot never leaves partially gathered KV bytes in a dropped buffer.
         for &slot_id in slot_ids {
             let start =
                 (slot_id as usize)
@@ -204,7 +213,11 @@ impl MappedPool {
                     pool_len: self.len,
                 });
             }
-            // SAFETY: `[start, end)` is within `self.len` and only the requested slot is read.
+        }
+        let mut out = Vec::with_capacity(total);
+        for &slot_id in slot_ids {
+            let start = (slot_id as usize) * slot_bytes;
+            // SAFETY: `[start, start + slot_bytes)` was validated against `self.len` above.
             let slot_slice =
                 unsafe { slice::from_raw_parts(self.ptr.as_ptr().add(start), slot_bytes) };
             out.extend_from_slice(slot_slice);
