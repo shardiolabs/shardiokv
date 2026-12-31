@@ -7,10 +7,10 @@ All codecs are implemented natively in Rust inside `shardiokv-daemon` (with opti
 | Codec (`--codec` / wire name) | Calibration Required? | Measured Compression (BF16) | Fidelity | Best For |
 |---|---|---|---|---|
 | `passthrough` (`Passthrough`) | No | `1.00×` | Bit-exact | Debugging, already-quantized FP8/NVFP4 KV caches, opaque slot blobs (`llama.cpp`, `TensorFold`) |
-| `fp8e4m3` (`Fp8E4m3`) | No | `1.91×–1.97×` | `cos = 0.99966`; exact recall on GB10 Glimmer 1.5 | Lowest-latency ~2× compression (`37 µs` decode p50 on GB10, `0.95 ms` on RTX 4090 via 256-entry LUT); faster warm loads than raw `passthrough` on fast GPUs |
+| `fp8e4m3` (`Fp8E4m3`) | No | `1.91×–1.97×` | `cos = 0.99966`; exact recall on GB10 Glimmer 1.5 and RTX 4090 Qwen3-0.6B | Lowest-latency ~2× compression (`37 µs` decode p50 on GB10, `444 µs` on RTX 4090 with compact `FP8M` GPU dequantization); matches or beats raw `passthrough` warm TTFT while halving host RAM |
 | `turboquant35` (`TurboQuant35`, default) | No | `3.29×–4.33×` | Exact passkey recall on tested RoPE vLLM/SGLang workloads (`Qwen3-1.7B`, `Qwen3-4B`, `Qwen3.8-27B`, `Qwen4-35B-A3B`; see NoPE and raw-completion caveats in benchmarks) | High-density zero-calibration 3–4× compression across host RAM and durable NVMe L2 |
 | `turboquant25` (`TurboQuant25`) | No | `~5.44×` | `cos = 0.98253` | High-density multi-tenant host RAM when calibration is impractical |
-| `kvtc` (`KvtcPerLayer`) | Yes (`.skvcalib`) | `7.63×` overall / `17×–19×` non-sink | Exact passkey recall (`0.85 ms` cuBLAS p50) | Maximum compression for long-lived production models |
+| `kvtc` (`KvtcPerLayer`) | Yes (`.skvcalib` v1 or grouped v2) | `7.63×` (`Qwen3-1.7B` v1) / `11.14×` (`Qwen3-0.6B` grouped v2) / `17×–19×` non-sink | Exact passkey recall (`0.85 ms` cuBLAS p50 on 1.7B; `15.35 MiB` compact v2 artifact on 0.6B) | Maximum compression for long-lived production models where storage density dominates |
 
 ---
 
@@ -22,8 +22,16 @@ Generate a per-model PCA + bit-allocation calibration artifact once using `shard
 pip install "shardiokv[calibrate]"
 shardiokv calibrate \
   --model Qwen/Qwen3-1.7B \
-  --output /var/lib/shardiokv/qwen3-1.7b.skvcalib \
+  --out /var/lib/shardiokv/qwen3-1.7b.skvcalib \
   --target-ratio 16.0
+
+# Optional compact .skvcalib v2: joint cross-layer greedy rate-distortion allocation + shared group PCA basis (~2.7x smaller artifact)
+shardiokv calibrate \
+  --model Qwen/Qwen3-0.6B \
+  --out /var/lib/shardiokv/qwen3-0.6b-v2.skvcalib \
+  --target-ratio 16.0 \
+  --group-size 4 \
+  --shared-basis
 ```
 
 Then start the daemon with `--codec kvtc --kvtc-calib /var/lib/shardiokv/qwen3-1.7b.skvcalib`:
@@ -39,7 +47,7 @@ The daemon computes the SHA-256 digest of the `.skvcalib` file and returns it in
 
 | Transport | How It Works | When to Use |
 |---|---|---|
-| **`memfd` (`SCM_RIGHTS` + `cudaHostRegister`)** | Engine writes contiguous GPU-packed slabs into double-buffered `memfd` banks registered with CUDA via stdlib `ctypes` (`cudaHostRegister`, matching `torch.empty(..., pin_memory=True)` PCIe DMA bandwidth with zero compiled extensions); daemon decodes directly into `memfd` in parallel with zero output heap allocations. | Default on all Linux hosts (discrete GPUs and unified memory), CPU-only daemon (`--kvtc-device cpu`), and multi-container mounts. |
+| **`memfd` (`SCM_RIGHTS` + `cudaHostRegister`)** | Engine writes contiguous GPU-packed slabs into double-buffered `memfd` banks registered with CUDA via stdlib `ctypes` (`cudaHostRegister`, matching `torch.empty(..., pin_memory=True)` PCIe DMA bandwidth with zero compiled extensions); daemon decodes directly into `memfd` in parallel with zero output heap allocations (and for `Fp8E4m3`, copies compact `FP8M` payloads directly via `raw_fp8_dst_offset` for ~2× less PCIe H2D traffic and GPU-side pure-PyTorch dequantization). | Default on all Linux hosts (discrete GPUs and unified memory), CPU-only daemon (`--kvtc-device cpu`), and multi-container mounts. |
 | **`CUDA IPC` (`PoolKind::CudaIpc`, `v0.2`)** | Engine exports a 64-byte `cudaIpcMemHandle_t` + allocation offset via stdlib `ctypes` (`libcudart.so` + `libcuda.so.1`); daemon opens GPU memory directly via runtime `dlopen` (zero CUDA SDK required at compile time). | Discrete GPUs where you want direct GPU-to-daemon DMA without an intermediate host `memfd` copy. Automatically falls back to `memfd` if CUDA IPC is unavailable. |
 
 ---

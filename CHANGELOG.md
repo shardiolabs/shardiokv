@@ -2,6 +2,33 @@
 
 All notable changes to `shardiokv` are documented in this file.
 
+## [0.9.0] - 2026-12-31
+
+### Added
+- **Inline in-HBM TurboQuant paged attention (`shardiokv run --inline-kv turboquant35|turboquant25`, `#21`):**
+  - Added pure-Triton `ShardioTurboQuantAttentionBackend` (`python/shardiokv_vllm/turboquant_backend.py`) and fused kernels (`python/shardiokv_vllm/turboquant_kernels.py`), registered via `vllm.general_plugins` on `AttentionBackendEnum.CUSTOM` with zero vLLM source patches.
+  - Stateless immutable per-token rotated quantization (`turboquant35`: `K6+V3`, `152 B/tok/head` at `D=128`, `3.37×` smaller HBM KV, `UNIFORM_SINGLE_TOKEN_DECODE` CUDA Graphs ON; `turboquant25`: `K3+V2`, `88 B/tok/head`, `5.83×`), single-launch fused Triton store, block-tiled GQA-shared Split-K decode, and memory-bounded tiled chunked prefill.
+  - Compatible with `ShardioKVConnector` external caching (`packed_u8` lossless storage, format-distinct layout fingerprints, heterogeneous BF16/packed group partitioning, canonical `K_THEN_V_NHD` dense BF16 wire serialization across 4D/5D layouts with `kv_axis` resolution before block gather) and `--retention memory-only`.
+- **High-concurrency `--sparse` upgrades (`#21`):**
+  - Added exact 2-way/3-way online-softmax LSE merge + single-launch batched 3-zone (`[sink | cold | recent]`) Triton GQA decode (`python/shardiokv_vllm/lse_merge.py`) and zero-cat rolling `recent` buffers (`ShardioSparseCache`).
+  - Added opt-in L1-RAM-first cold tier (`--sparse-ram-mib <N>` on `shardiokv run` / `shardiokv serve`) with exact `Vec`-capacity RAM accounting, read-only eviction planning, atomic `.sseg` spillover with rollback, single-model ownership per `(session, salt, layer)`, per-layer FIFO chronological commit serialization, and scope-aware purge fencing (`Salt`/`Model`/`All`).
+  - Added batched `WireRequest::SparseQueryBlocksBatch` RPCs with destination prevalidation, exclusive staging-bank leasing, timeout quarantine, and optional `--sparse-cross-layer-hints`.
+- **Compact grouped KVTC calibration (`.skvcalib` v2, `#21`) & `sink_len`-aware SWA probing:**
+  - Added `--group-size <G>` (joint cross-layer greedy marginal-gain rate-distortion bit allocation) and `--shared-basis` (`.skvcalib` v2 sharing one pooled PCA basis per group) in `shardiokv-calibrate` with strict v1/v2 validation in `KvtcCalibration::from_bytes`.
+  - Added `sink_len` discovery on SWA groups, leading sink chunk protection (`SinkTailVerbatim`), local prefix hit accounting, and fail-closed unaligned sink/window boundary checks in `ShardioKVConnector`.
+
+### Performance
+- **Lower warm-hit TTFT on vLLM V1 (`#20`):**
+  - Added compact `FP8M` load path (`HelloAck.raw_fp8_load` / `TransferSpec.raw_fp8_dst_offset`, ~50% less PCIe H2D traffic) with bit-exact pure-PyTorch GPU dequantization (`_dequant_fp8m_gpu`) and 8-wide unrolled CPU decode fallback.
+  - Added multi-layer bank batching per `StartLoad` RPC, layer-wise `_copy_stream` overlap via `wait_for_layer_load()`, single-RPC batched CUDA-pinned Mamba/GDN & Indexer transfers, and hex-key combined hybrid `batch_exists` probing.
+
+### Live GPU Verification (`16 GiB discrete GPU (RTX 4090 Laptop)`, `vLLM 0.36.0`, `Qwen/Qwen3-0.6B`)
+- **Warm-hit TTFT (`7,966` chat tokens, `rtx4090-v090-qual.json`):** Stock `0.301 s` cold / `0.242 s` warm (`4/4` exact); `Fp8E4m3` (`4.14 MiB` boot / `2,473.0 MiB` 4×8K RSS, `1.91×`) `0.312 s` cold / **`0.176 s` Turn 2 / `0.148 s` Turn 1 (`1.63×` vs stock)** / **`0.186 s`** post-restart, daemon `decode_p50 = 444 µs` (down from `1,106 µs` in `v0.7.0`), `2,604/2,604` hits, `5/5` exact; `Passthrough` `0.310 s` cold / **`0.153 s` / `0.153 s`** warm / **`0.182 s`** post-restart, `5/5` exact.
+- **Inline TurboQuant & batched `--sparse` (`2 GiB` KV pool):** `--inline-kv turboquant35` (CUDA Graphs ON) **`63,040` GPU KV tokens (`3.37×` vs stock `18,688`)**, 4K needle `True`, `B=8` **`8/8` exact recall** at **`179.3` agg tok/s** (`0.451 ms` vs `1.181 ms` BF16 SDPA raw kernel microbenchmark); `--inline-kv turboquant25` **`108,928` GPU KV tokens (`5.83×`)**, 4K needle `True`, `B=4` `1/4` recall; `--sparse --sparse-ram-mib 512 --sparse-cross-layer-hints` `B=4` `4/4` recall with **`0` NVMe spills**, `B=8` **`8/8` exact recall** (`23.0` agg tok/s).
+- **Grouped KVTC v2 live vLLM serving (`rtx4090-v090-qual.json`):** `15.35 MiB` artifact (`2.68×` smaller than v1), **`11.14×`** effective stored KV compression (`3.50 GiB → 321.7 MiB` across 4×8K), `2,604/2,604` hits including post-restart, `5/5` exact bare-code recall.
+- **Live `--retention memory-only` ZDR (`#18` + `#21`, `rtx4090-v090-qual.json`):** Verified both `Fp8E4m3` + `shardiokv proxy --salt-from-bearer` (unsalted bypassed `0` bytes, salted warm `0.169 s` / `868` hits, cross-tenant `0` hits, `purge --all` `0` bytes remaining) and `--retention memory-only --inline-kv turboquant35` (`63,040` KV tokens, CUDA Graphs ON, unsalted bypassed `0` bytes, salted warm `0.724 s` / `924` hits, `3/3` exact recall).
+- **CPU / synthetic verification (not live GPU qualified):** `sink_len`-aware SWA probing (`test_swa_sink_len_connector.py`) is verified on mocked and genuine vLLM `KVCacheGroup` layouts; live serving on a `sink_len`-pinned SWA checkpoint remains pending.
+
 ## [0.8.0] - 2026-12-29
 
 ### Added
