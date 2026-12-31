@@ -497,6 +497,105 @@ class TestSwaSinkLenConnector(unittest.TestCase):
         self.assertIsNone(swa_conn._attn_groups[0].sliding_window)
         self.assertEqual(swa_conn._attn_groups[1].sliding_window, 128)
 
+        # 4. Cross-block-size isolation: producer (block_size=16, chunk_blocks=4 -> 64 tok) vs
+        #    consumer (block_size=32, chunk_blocks=2 -> 64 tok) MUST NOT share chunk keys!
+        def _make_bs_conn(bs: int, cb: int):
+            old_env = os.environ.get("SHARDIOKV_INLINE_KV")
+            orig_cls = cmod.ShardioKvClient
+            tmp_tok = tempfile.NamedTemporaryFile("w", delete=False)
+            tmp_tok.write("00" * 32)
+            tmp_tok.close()
+            try:
+                os.environ["SHARDIOKV_INLINE_KV"] = "turboquant35"
+                base_spec = AttentionSpec(block_size=bs, num_kv_heads=8, head_size=128, dtype=torch.bfloat16)
+                packed_spec = ShardioTurboQuantAttentionBackend.customize_spec(base_spec)
+                grp = KVCacheGroup.from_layers(
+                    {"model.layers.0.self_attn": FullAttentionManager.layer_config(packed_spec)}
+                )
+                kv_cfg = SimpleNamespace(kv_cache_groups=[grp], prefix_cacheable_group_ids=(0,))
+                kv_tcfg = SimpleNamespace(
+                    kv_connector_extra_config={
+                        "socket_path": "/tmp/fake-vllm-bs.sock",
+                        "token_file": tmp_tok.name,
+                        "codec": "Passthrough",
+                        "chunk_blocks": cb,
+                    }
+                )
+                hf = SimpleNamespace(
+                    num_hidden_layers=1,
+                    num_attention_heads=16,
+                    num_key_value_heads=8,
+                    head_dim=128,
+                    hidden_size=2048,
+                )
+                vcfg = SimpleNamespace(
+                    model_config=SimpleNamespace(
+                        model="test/real-vllm-bs", hf_config=hf, hf_text_config=hf, dtype=torch.bfloat16
+                    ),
+                    cache_config=SimpleNamespace(block_size=bs, cache_dtype="auto"),
+                    parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+                    kv_transfer_config=kv_tcfg,
+                )
+                cmod.ShardioKvClient = lambda *a, **kw: _FakeClient()  # type: ignore[assignment]
+                conn = ShardioKVConnector.__new__(ShardioKVConnector)
+                conn._kv_transfer_config = kv_tcfg
+                conn.__init__(vllm_config=vcfg, role=0, kv_cache_config=kv_cfg)
+                return conn
+            finally:
+                cmod.ShardioKvClient = orig_cls
+                if old_env is None:
+                    os.environ.pop("SHARDIOKV_INLINE_KV", None)
+                else:
+                    os.environ["SHARDIOKV_INLINE_KV"] = old_env
+                Path(tmp_tok.name).unlink(missing_ok=True)
+
+        prod_16x4 = _make_bs_conn(16, 4)
+        cons_32x2 = _make_bs_conn(32, 2)
+        self.assertEqual(prod_16x4.chunk_tokens, 64)
+        self.assertEqual(cons_32x2.chunk_tokens, 64)
+        self.assertNotEqual(prod_16x4.layout_digest, cons_32x2.layout_digest)
+        k_16x4 = prod_16x4._chunk_keys_hex_for_request(
+            toks, cache_salt=b"s", layer_group_id=0, max_chunks=2, grp=prod_16x4._attn_groups[0]
+        )
+        k_32x2 = cons_32x2._chunk_keys_hex_for_request(
+            toks, cache_salt=b"s", layer_group_id=0, max_chunks=2, grp=cons_32x2._attn_groups[0]
+        )
+        self.assertNotEqual(k_16x4, k_32x2)
+
+    def test_local_prefix_hit_does_not_require_external_donor_chunk_zero(self) -> None:
+        # Reproduce Astra P2: 64-token local prefix (chunk 0 local) with donor chunks [1..7] and
+        # SWA trailing chunks [6, 7] present externally (chunk 0 absent externally on both!).
+        conn = _build_lastkv_style_connector(sink_len=64, sliding_window=128)
+        donor, consumer = conn._attn_groups
+        fake: _FakeClient = conn.client  # type: ignore[assignment]
+        token_ids = list(range(1, 514))  # 8 chunks * 64 + 1
+        salt = b"tenant-local-donor"
+
+        donor_lid = conn._attn_layer_id(donor.layer_names[0], donor)
+        donor_ks = conn._chunk_keys_hex_for_request(
+            token_ids, cache_salt=salt, layer_group_id=donor_lid, max_chunks=8, grp=donor
+        )
+        # Only chunks 1..7 exist externally on donor (chunk 0 was evicted externally!).
+        for ci in range(1, 8):
+            fake.stored[donor_ks[ci]] = "AttentionKv"
+
+        for ln in consumer.layer_names:
+            lid = conn._attn_layer_id(ln, consumer)
+            ks = conn._chunk_keys_hex_for_request(
+                token_ids, cache_salt=salt, layer_group_id=lid, max_chunks=8, grp=consumer
+            )
+            for ci in (6, 7):
+                fake.stored[ks[ci]] = "AttentionKv"
+
+        req = SimpleNamespace(
+            request_id="req-local-donor",
+            prompt_token_ids=token_ids,
+            all_token_ids=token_ids,
+            cache_salt=salt,
+        )
+        matched, _ = conn.get_num_new_matched_tokens(req, num_computed_tokens=64)
+        self.assertEqual(matched, 7 * 64)
+
 
 if __name__ == "__main__":
     unittest.main()

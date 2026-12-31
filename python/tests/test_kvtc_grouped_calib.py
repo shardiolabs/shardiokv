@@ -417,6 +417,15 @@ class TestKvtcGroupedCalib(unittest.TestCase):
                     f"shared={shared}: total bits {per_layer} exceeded budget {n_layers * d_cat}",
                 )
 
+        # Extreme target_ratio=4096 (0-bit budget) must raise ValueError instead of emitting
+        # an invalid zero-active-bit calibration artifact rejected by the Rust parser.
+        for shared in (False, True):
+            cal_zero = KvtcPerLayerCalibrator(
+                target_ratio=4096.0, use_unrope=False, group_size=2, shared_basis=shared
+            )
+            with self.assertRaises(ValueError):
+                cal_zero.calibrate(kv)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -236,9 +236,11 @@ impl DcBoxIndex {
     /// `SuperBoxEntry` (`smin`/`smax` `f32` buffers + struct/allocator overhead).
     #[must_use]
     pub fn block_ram_delta(dim: usize, current_blocks: usize, add_blocks: usize) -> Option<u64> {
+        // Charge 2x struct size to conservatively cover Vec doubling spare capacity alongside
+        // exact heap buffers (`bmin`/`bmax` i8 and `smin`/`smax` f32) + allocator headers.
         let leaf_bytes = dim
             .checked_mul(2)?
-            .checked_add(std::mem::size_of::<DcBoxEntry>())?
+            .checked_add(std::mem::size_of::<DcBoxEntry>().checked_mul(2)?)?
             .checked_add(32)?;
         let leaves_total = leaf_bytes.checked_mul(add_blocks)?;
 
@@ -248,7 +250,7 @@ impl DcBoxIndex {
         let added_sb = new_sb.saturating_sub(cur_sb);
         let sb_bytes = dim
             .checked_mul(8)?
-            .checked_add(std::mem::size_of::<SuperBoxEntry>())?
+            .checked_add(std::mem::size_of::<SuperBoxEntry>().checked_mul(2)?)?
             .checked_add(32)?;
         let sb_total = sb_bytes.checked_mul(added_sb)?;
 

@@ -36,6 +36,7 @@ class TestSparseBatchRamTierAndHints(unittest.TestCase):
         sparse_ram_mib: int,
         codec: str = "fp8",
         l2_dir: Path | None = None,
+        extra_env: dict[str, str] | None = None,
     ) -> tuple[subprocess.Popen, Path, str]:
         bin_path = _find_daemon_bin()
         if bin_path is None:
@@ -68,7 +69,10 @@ class TestSparseBatchRamTierAndHints(unittest.TestCase):
         ]
         if l2_dir is not None:
             cmd.extend(["--l2-dir", str(l2_dir)])
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         deadline = time.time() + 10.0
         while time.time() < deadline:
             if sock.exists():
@@ -245,6 +249,75 @@ class TestSparseBatchRamTierAndHints(unittest.TestCase):
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+    def test_overlapping_append_and_async_prefetch_never_deadlock_under_single_rayon_thread(
+        self,
+    ) -> None:
+        from shardiokv_vllm.hisparse_adapter import ShardioSparseOffloadClient
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proc, sock, tok_hex = self._start_daemon(
+                root,
+                sparse_ram_mib=16,
+                codec="fp8",
+                extra_env={"RAYON_NUM_THREADS": "1"},
+            )
+            try:
+                client = ShardioSparseOffloadClient(
+                    socket_path=sock,
+                    launch_token_hex=tok_hex,
+                    model_id="test-no-deadlock",
+                    n_kv_heads=2,
+                    head_dim=64,
+                    tokens_per_block=16,
+                    max_staging_blocks=16,
+                    num_prefetch_banks=4,
+                    preferred_codec="Fp8E4m3",
+                )
+                try:
+                    torch.manual_seed(19)
+                    kv = torch.randn((16, 2, 2, 16, 64), dtype=torch.bfloat16) * 0.2
+                    q = torch.randn((2, 64), dtype=torch.float32)
+                    client.append_cold_blocks(
+                        session_id="dl-a",
+                        layer_id=0,
+                        kv_blocks=kv,
+                        base_token_offset=0,
+                        cache_salt=b"dl",
+                    )
+                    # Overlap async prefetch with synchronous append repeatedly under RAYON_NUM_THREADS=1.
+                    for step in range(4):
+                        pid = client.start_prefetch(
+                            session_id="dl-a",
+                            layer_id=0,
+                            query=q,
+                            max_blocks=8,
+                            cache_salt=b"dl",
+                        )
+                        client.append_cold_blocks(
+                            session_id=f"dl-b-{step}",
+                            layer_id=0,
+                            kv_blocks=kv,
+                            base_token_offset=0,
+                            cache_salt=b"dl",
+                        )
+                        resp, loaded = client.wait_prefetch_blocks(pid, timeout_ms=2000)
+                        self.assertGreater(len(resp["selected_blocks"]), 0)
+                        self.assertEqual(loaded.shape[0], len(resp["selected_blocks"]))
+                finally:
+                    client.close()
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
 
 
 if __name__ == "__main__":

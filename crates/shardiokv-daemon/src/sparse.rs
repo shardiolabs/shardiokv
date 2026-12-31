@@ -32,18 +32,92 @@ fn sparse_batch_index_ram_bytes(
     let heads_total = per_head
         .checked_mul(n_kv_heads as u64)
         .ok_or_else(|| CodecError::Backend("sparse index head RAM overflow".into()))?;
+    // 2x struct size conservatively covers Vec<StoredSparseBlock> doubling spare capacity.
     let block_meta = (std::mem::size_of::<StoredSparseBlock>() as u64)
-        .checked_mul(add_blocks as u64)
+        .checked_mul(2)
+        .and_then(|s| s.checked_mul(add_blocks as u64))
         .ok_or_else(|| CodecError::Backend("sparse block metadata RAM overflow".into()))?;
     heads_total
         .checked_add(block_meta)
         .ok_or_else(|| CodecError::Backend("sparse index RAM total overflow".into()))
 }
 
-struct PreparedSparseBlock {
+fn sparse_new_layer_ram_bytes(session_id_len: usize, n_kv_heads: usize) -> Result<u64, CodecError> {
+    // Charge persistent per-layer allocations: HashMap/VecDeque key copies (2x SparseLayerKey +
+    // 2x session_id heap bytes), SparseLayerState struct, per-head DcBoxIndex structs, and
+    // conservative PathBuf/allocator overhead.
+    let key_bytes = std::mem::size_of::<SparseLayerKey>()
+        .checked_add(session_id_len)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| CodecError::Backend("sparse layer key RAM overflow".into()))?;
+    let heads_bytes = std::mem::size_of::<DcBoxIndex>()
+        .checked_add(32)
+        .and_then(|v| v.checked_mul(n_kv_heads))
+        .ok_or_else(|| CodecError::Backend("sparse layer heads RAM overflow".into()))?;
+    let total = key_bytes
+        .checked_add(std::mem::size_of::<SparseLayerState>())
+        .and_then(|v| v.checked_add(heads_bytes))
+        .and_then(|v| v.checked_add(256))
+        .ok_or_else(|| CodecError::Backend("sparse layer base RAM overflow".into()))?;
+    u64::try_from(total).map_err(|_| CodecError::Backend("sparse layer RAM overflow".into()))
+}
+
+/// Pre-compressed sparse block batch produced lock-free on Rayon before daemon state commit.
+pub struct PreparedSparseBlock {
     tok_off: u32,
     per_head_keys: Vec<Vec<f32>>,
     encoded: EncodedChunk,
+}
+
+/// Runs per-head Key extraction and codec compression in parallel on Rayon WITHOUT holding
+/// any daemon state mutex (preventing Rayon/mutex lock-inversion deadlocks with async prefetch).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_sparse_blocks(
+    blocks_raw: &[Vec<u8>],
+    layer_id: u16,
+    head_dim: usize,
+    n_kv_heads: usize,
+    base_token_offset: u32,
+    tokens_per_block: u16,
+    codec_id: CodecId,
+    kvtc: Option<&KvtcPerLayerRustCodec>,
+) -> Result<Vec<PreparedSparseBlock>, CodecError> {
+    if blocks_raw.is_empty() {
+        return Err(CodecError::Backend(
+            "sparse append requires at least one block".into(),
+        ));
+    }
+    let t_blk = usize::from(tokens_per_block.max(1));
+    blocks_raw
+        .par_iter()
+        .enumerate()
+        .map(|(bi, raw)| {
+            let tok_off = base_token_offset + (bi as u32) * u32::from(tokens_per_block);
+            let per_head_keys = extract_per_head_keys_f32(raw, n_kv_heads, t_blk, head_dim)?;
+            let encoded = if codec_id == CodecId::KvtcPerLayer {
+                let k = kvtc.ok_or_else(|| CodecError::Backend("missing KVTC calib".into()))?;
+                k.encode_layer(
+                    ChannelKind::AttentionKv,
+                    usize::from(layer_id),
+                    tok_off,
+                    raw,
+                )?
+            } else {
+                encode_with_codec(
+                    codec_id,
+                    ChannelKind::AttentionKv,
+                    raw,
+                    head_dim,
+                    n_kv_heads,
+                )?
+            };
+            Ok(PreparedSparseBlock {
+                tok_off,
+                per_head_keys,
+                encoded,
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -223,13 +297,15 @@ impl SparseSessionStore {
         }
     }
 
-    /// Enable an L1-RAM-first compressed cold tier of `ram_tier_bytes` before spilling to NVMe `.sseg`.
+    /// Enable an L1-RAM-first compressed cold tier of up to `ram_tier_bytes` before spilling to
+    /// NVMe `.sseg`. Always clamped to the configured hard `max_ram_bytes` ceiling.
     pub fn with_ram_tier_bytes(mut self, ram_tier_bytes: u64) -> Self {
-        self.ram_tier_bytes = ram_tier_bytes;
-        if ram_tier_bytes > self.max_ram_bytes {
-            self.max_ram_bytes = ram_tier_bytes;
-        }
+        self.ram_tier_bytes = ram_tier_bytes.min(self.max_ram_bytes);
         self
+    }
+
+    pub fn default_dims(&self) -> (usize, usize) {
+        (self.default_head_dim, self.default_n_kv_heads)
     }
 
     /// Appends one or more cold KV blocks (`[2, H, T_blk, D]` BF16 each), indexes Keys per KV head
@@ -251,6 +327,57 @@ impl SparseSessionStore {
         codec_id: CodecId,
         kvtc: Option<&KvtcPerLayerRustCodec>,
     ) -> Result<(u32, u64, u64), CodecError> {
+        let eff_head_dim = if head_dim > 0 {
+            head_dim
+        } else {
+            self.default_head_dim
+        };
+        let eff_n_kv_heads = if n_kv_heads > 0 {
+            n_kv_heads
+        } else {
+            self.default_n_kv_heads
+        };
+        let prepared = prepare_sparse_blocks(
+            blocks_raw,
+            layer_id,
+            eff_head_dim,
+            eff_n_kv_heads,
+            base_token_offset,
+            tokens_per_block,
+            codec_id,
+            kvtc,
+        )?;
+        self.commit_prepared_blocks(
+            session_id,
+            cache_salt,
+            model_digest,
+            layer_id,
+            eff_head_dim,
+            eff_n_kv_heads,
+            tokens_per_block,
+            prepared,
+        )
+    }
+
+    /// Commits a pre-compressed batch produced by [`prepare_sparse_blocks`] under `&mut self`
+    /// with zero Rayon invocations, enforcing per-salt, RAM, and disk hard limits atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_prepared_blocks(
+        &mut self,
+        session_id: &str,
+        cache_salt: &[u8],
+        model_digest: Digest32,
+        layer_id: u16,
+        head_dim: usize,
+        n_kv_heads: usize,
+        tokens_per_block: u16,
+        prepared: Vec<PreparedSparseBlock>,
+    ) -> Result<(u32, u64, u64), CodecError> {
+        if prepared.is_empty() {
+            return Err(CodecError::Backend(
+                "sparse append requires at least one block".into(),
+            ));
+        }
         let salt_hash = *blake3::hash(cache_salt).as_bytes();
         let skey = SparseLayerKey {
             session_id: session_id.to_string(),
@@ -269,53 +396,27 @@ impl SparseSessionStore {
             self.default_n_kv_heads
         };
 
-        // Parallelize per-head Key extraction + codec compression across all blocks in the batch.
-        let prepared: Result<Vec<PreparedSparseBlock>, CodecError> = blocks_raw
-            .par_iter()
-            .enumerate()
-            .map(|(bi, raw)| {
-                let tok_off = base_token_offset + (bi as u32) * u32::from(tokens_per_block);
-                let per_head_keys =
-                    extract_per_head_keys_f32(raw, eff_n_kv_heads, t_blk, eff_head_dim)?;
-                let encoded = if codec_id == CodecId::KvtcPerLayer {
-                    let k = kvtc.ok_or_else(|| CodecError::Backend("missing KVTC calib".into()))?;
-                    k.encode_layer(
-                        ChannelKind::AttentionKv,
-                        usize::from(layer_id),
-                        tok_off,
-                        raw,
-                    )?
-                } else {
-                    encode_with_codec(
-                        codec_id,
-                        ChannelKind::AttentionKv,
-                        raw,
-                        eff_head_dim,
-                        eff_n_kv_heads,
-                    )?
-                };
-                Ok(PreparedSparseBlock {
-                    tok_off,
-                    per_head_keys,
-                    encoded,
-                })
-            })
-            .collect();
-        let prepared = prepared?;
-
         let batch_comp_bytes: u64 = prepared
             .iter()
             .try_fold(0u64, |acc, p| {
                 acc.checked_add(p.encoded.payload.len() as u64)
             })
             .ok_or_else(|| CodecError::Backend("sparse batch size overflow".into()))?;
-        let existing_blocks = self.layers.get(&skey).map_or(0, |st| st.blocks.len());
+        let existing_layer = self.layers.get(&skey);
+        let existing_blocks = existing_layer.map_or(0, |st| st.blocks.len());
+        let layer_base_overhead = if existing_layer.is_none() {
+            sparse_new_layer_ram_bytes(session_id.len(), eff_n_kv_heads)?
+        } else {
+            0
+        };
         let index_overhead_bytes = sparse_batch_index_ram_bytes(
             eff_head_dim,
             eff_n_kv_heads,
             existing_blocks,
             prepared.len(),
-        )?;
+        )?
+        .checked_add(layer_base_overhead)
+        .ok_or_else(|| CodecError::Backend("sparse total index RAM overflow".into()))?;
 
         // Plan tier placement + any required victim evictions READ-ONLY before mutating any
         // store state so rejected admissions and failed disk writes never destroy unrelated sessions.
@@ -1307,11 +1408,37 @@ mod tests {
         let blk = make_block(2, 4, 16, 1.0); // 512 bytes raw
         let blk_len = blk.len() as u64;
 
-        // Hard disk cap fits exactly 1 block (512B), RAM tier fits 1 block + full index/superbox RAM.
-        let one_blk_idx_ram = sparse_batch_index_ram_bytes(16, 2, 0, 1).unwrap();
+        // Hard disk cap fits exactly 1 block (512B), RAM tier fits 1 block + layer & index/superbox RAM.
+        let one_blk_idx_ram = sparse_batch_index_ram_bytes(16, 2, 0, 1).unwrap()
+            + sparse_new_layer_ram_bytes("s-ram".len(), 2).unwrap();
         let mut store =
             SparseSessionStore::new(16, 2, Some(dir.clone()), 1024 * 1024, Some(blk_len), None)
                 .with_ram_tier_bytes(blk_len + one_blk_idx_ram + 64);
+
+        // `with_ram_tier_bytes` must NEVER raise the configured hard `max_ram_bytes` ceiling.
+        let clamped =
+            SparseSessionStore::new(16, 2, Some(dir.clone()), 2 * 1024 * 1024, None, None)
+                .with_ram_tier_bytes(64 * 1024 * 1024);
+        assert_eq!(clamped.max_ram_bytes, 2 * 1024 * 1024);
+        assert_eq!(clamped.ram_tier_bytes, 2 * 1024 * 1024);
+
+        // Empty append must be rejected without creating persistent layer state.
+        let empty_res = store.append_blocks(
+            "empty-sess",
+            b"t",
+            [1; 32],
+            0,
+            16,
+            2,
+            &[],
+            0,
+            4,
+            CodecId::Passthrough,
+            None,
+        );
+        assert!(empty_res.is_err());
+        assert!(store.layers.is_empty());
+        assert_eq!(store.used_ram_bytes, 0);
 
         // Layer 0 lands in RAM tier and accounts for both leaf DC-Box and FP32 Super-Box buffers.
         store

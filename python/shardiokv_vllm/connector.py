@@ -266,13 +266,21 @@ def _resolve_packed_format_tag(
     cache_kv_dtype_cfg: str,
     state_cb: Optional[int],
     head_dim: int,
+    block_size: int = 16,
 ) -> Optional[str]:
-    """Build an unambiguous packed-KV format identity for scheduler/worker layout fingerprints."""
+    """Build an unambiguous packed-KV format identity for scheduler/worker layout fingerprints.
+
+    Includes the block size and head-major flag because raw packed serialization is block-major,
+    so two configurations with the same `chunk_tokens` but different `(block_size, chunk_blocks)`
+    have incompatible byte orderings and must never share chunk keys.
+    """
     if state_cb is None:
         return None
+    bs = int(block_size)
+    hm = 1 if bool(getattr(spec, "kv_head_major_slots", False)) else 0
     explicit = getattr(spec, "packed_format", None)
     if explicit:
-        return f"{explicit}:sb{state_cb}"
+        return f"{explicit}:sb{state_cb}:bs{bs}:hm{hm}"
     inline_env = os.environ.get("SHARDIOKV_INLINE_KV", "").strip()
     if inline_env:
         try:
@@ -280,12 +288,12 @@ def _resolve_packed_format_tag(
 
             tq_mode = normalize_tq_mode(inline_env)
             if tq_slot_bytes(head_dim, tq_mode) == state_cb:
-                return f"inline_tq:{tq_mode}:v2:sb{state_cb}:center=none"
+                return f"inline_tq:{tq_mode}:v2:sb{state_cb}:bs{bs}:hm{hm}:center=none"
         except Exception:
             pass
     spec_cls = type(spec).__name__ if spec is not None else "unknown"
     quant_mode = getattr(spec, "kv_quant_mode", None) or cache_kv_dtype_cfg or "auto"
-    return f"packed_u8:{str(quant_mode).lower()}:{spec_cls}:sb{state_cb}"
+    return f"packed_u8:{str(quant_mode).lower()}:{spec_cls}:sb{state_cb}:bs{bs}:hm{hm}"
 
 
 def _is_draft_layer_name(layer_name: str) -> bool:
@@ -557,7 +565,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     or "ultraquant" in cache_kv_dtype_cfg.lower()
                 ):
                     g_dtype = "packed_u8"
-                    g_packed_format = _resolve_packed_format_tag(spec, cache_kv_dtype_cfg, state_cb, g_hd)
+                    g_packed_format = _resolve_packed_format_tag(
+                        spec, cache_kv_dtype_cfg, state_cb, g_hd, block_size=bs
+                    )
                     est_slot_bytes = bs * max(1, g_kvh) * state_cb
                 else:
                     g_packed_format = None
@@ -1819,8 +1829,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             self._warn_fail_open("get_num_new_matched_tokens", exc)
             return 0, False
 
-        attn_matched = 0
-        for hit in present:
+        # Only chunks at or after `local_chunks` need to be present externally; leading
+        # chunks already covered by an aligned local GPU prefix cache are locally satisfied.
+        attn_matched = local_chunks
+        for hit in present[local_chunks:]:
             if hit:
                 attn_matched += 1
             else:

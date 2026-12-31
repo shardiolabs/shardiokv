@@ -112,7 +112,7 @@ use crate::peer::{
     PeerHandler, PeerPool, PeerServer, PeerTlsConfig, VerifiedPeerChunk, validate_peer_token,
 };
 use crate::shm::{MappedPool, ShmError, recv_frame_with_fd, send_frame_with_fd, verify_peer_uid};
-use crate::sparse::{SparseSessionStore, execute_sparse_decode_plan};
+use crate::sparse::{SparseSessionStore, execute_sparse_decode_plan, prepare_sparse_blocks};
 
 /// Maximum control frame size (16 MiB).
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -2075,45 +2075,81 @@ fn dispatch(
                     message: "retention: memory-only forbids sparse KV RPCs".into(),
                 };
             }
-            let mut st = shared.state.lock().unwrap();
-            let default_slot_bytes = shared.cfg.slot_bytes;
-            let codec_id = conn_codec;
-            let mut blocks_raw = Vec::with_capacity(slot_ids.len());
-            for &sid in &slot_ids {
-                let raw = match st.pools.get(&(conn_id, pool_id)) {
-                    Some(reg) => {
-                        let slot_bytes = reg.slot_bytes.unwrap_or(default_slot_bytes);
-                        match reg.pool.gather_slots(&[sid], slot_bytes) {
-                            Ok(b) => b,
-                            Err(e) => {
-                                return WireResponse::Error {
-                                    code: "gather_failed".into(),
-                                    message: e.to_string(),
-                                };
-                            }
+            if slot_ids.is_empty() {
+                return WireResponse::Error {
+                    code: "sparse_append_failed".into(),
+                    message: "sparse append requires at least one block".into(),
+                };
+            }
+            // 1. Hold state mutex ONLY to gather raw block bytes from the registered pool.
+            let (blocks_raw, eff_head_dim, eff_n_kv_heads) = {
+                let st = shared.state.lock().unwrap();
+                let default_slot_bytes = shared.cfg.slot_bytes;
+                let Some(reg) = st.pools.get(&(conn_id, pool_id)) else {
+                    return WireResponse::Error {
+                        code: "unknown_pool".into(),
+                        message: format!("pool {pool_id} not registered"),
+                    };
+                };
+                let slot_bytes = reg.slot_bytes.unwrap_or(default_slot_bytes);
+                let mut gathered = Vec::with_capacity(slot_ids.len());
+                for &sid in &slot_ids {
+                    match reg.pool.gather_slots(&[sid], slot_bytes) {
+                        Ok(b) => gathered.push(b),
+                        Err(e) => {
+                            return WireResponse::Error {
+                                code: "gather_failed".into(),
+                                message: e.to_string(),
+                            };
                         }
                     }
-                    None => {
-                        return WireResponse::Error {
-                            code: "unknown_pool".into(),
-                            message: format!("pool {pool_id} not registered"),
-                        };
-                    }
+                }
+                let (def_hd, def_kvh) = st.sparse.default_dims();
+                let hd = if conn_head_dim > 0 {
+                    conn_head_dim
+                } else {
+                    def_hd
                 };
-                blocks_raw.push(raw);
-            }
-            match st.sparse.append_blocks(
+                let kvh = if conn_n_kv_heads > 0 {
+                    conn_n_kv_heads
+                } else {
+                    def_kvh
+                };
+                (gathered, hd, kvh)
+            };
+
+            // 2. Run Rayon-parallel key extraction + codec compression OUTSIDE the state mutex
+            //    so concurrent async prefetch workers can never deadlock waiting for the mutex.
+            let prepared = match prepare_sparse_blocks(
+                &blocks_raw,
+                layer_id,
+                eff_head_dim,
+                eff_n_kv_heads,
+                token_offset,
+                tokens_per_block,
+                conn_codec,
+                shared.kvtc.as_ref(),
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    return WireResponse::Error {
+                        code: "sparse_append_failed".into(),
+                        message: e.to_string(),
+                    };
+                }
+            };
+
+            // 3. Re-acquire state mutex briefly for validated admission and atomic commit.
+            let mut st = shared.state.lock().unwrap();
+            match st.sparse.commit_prepared_blocks(
                 &session_id,
                 &cache_salt,
                 model_digest,
                 layer_id,
-                conn_head_dim,
-                conn_n_kv_heads,
-                &blocks_raw,
-                token_offset,
+                eff_head_dim,
+                eff_n_kv_heads,
                 tokens_per_block,
-                codec_id,
-                shared.kvtc.as_ref(),
+                prepared,
             ) {
                 Ok((blocks_indexed, raw_bytes, compressed_bytes)) => {
                     WireResponse::SparseAppendAck {
@@ -5800,6 +5836,61 @@ mod tests {
         assert!(matches!(
             pf_dup,
             WireResponse::Error { ref code, .. } if code == "overlapping_dst_slot"
+        ));
+
+        // 5. Overlapping SparsePrefetchStart + SparseAppendBlocks must complete without deadlock.
+        let q_ok = vec![1.0f32; n_kv_heads * head_dim];
+        assert!(matches!(
+            rpc(
+                &stream,
+                &WireRequest::SparsePrefetchStart {
+                    prefetch_id: 78,
+                    session_id: "s0".into(),
+                    layer_id: 0,
+                    query: q_ok,
+                    top_ub: 2,
+                    top_mid: 1,
+                    expand_lo: 0,
+                    expand_hi: 0,
+                    pool_id: 1,
+                    dst_slot_ids: vec![4, 5],
+                    cache_salt: b"salt".to_vec(),
+                    hint_blocks: vec![],
+                },
+                None,
+            ),
+            WireResponse::Ok
+        ));
+        assert!(matches!(
+            rpc(
+                &stream,
+                &WireRequest::SparseAppendBlocks {
+                    session_id: "s1".into(),
+                    layer_id: 0,
+                    pool_id: 1,
+                    slot_ids: vec![0, 1],
+                    token_offset: 0,
+                    tokens_per_block: t_blk as u16,
+                    cache_salt: b"salt".to_vec(),
+                    model_digest: [0x11; 32],
+                },
+                None,
+            ),
+            WireResponse::SparseAppendAck {
+                blocks_indexed: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rpc(
+                &stream,
+                &WireRequest::SparsePrefetchWait {
+                    prefetch_id: 78,
+                    timeout_ms: 2000,
+                },
+                None,
+            ),
+            WireResponse::SparseQueryResult { .. }
         ));
 
         srv.stop();

@@ -837,6 +837,33 @@ class TestInlineTurboQuantKernels(unittest.TestCase):
                 f"chunked prefill temp CUDA memory {peak_delta_mib:.1f} MiB too large (expected bounded tiled < 128 MiB)",
             )
 
+            # Bounded temporary CUDA memory on first-chunk SWA prefill (past_len=0, Q=4096, sw=512).
+            q_swa = torch.randn((4096, 2, 64), dtype=torch.bfloat16, device="cuda")
+            k_swa = torch.randn((4096, 2, 64), dtype=torch.bfloat16, device="cuda")
+            v_swa = torch.randn((4096, 2, 64), dtype=torch.bfloat16, device="cuda")
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            before_swa = torch.cuda.memory_allocated()
+            out_swa = tq_paged_prefill_with_history(
+                q_swa,
+                k_swa,
+                v_swa,
+                kv,
+                bt,
+                seq_len=4096,
+                scale=1.0 / math.sqrt(64),
+                mode="turboquant35",
+                sliding_window=512,
+            )
+            torch.cuda.synchronize()
+            swa_peak_mib = (torch.cuda.max_memory_allocated() - before_swa) / (1024 * 1024)
+            self.assertEqual(out_swa.shape, (4096, 2, 64))
+            self.assertLess(
+                swa_peak_mib,
+                32.0,
+                f"first-chunk SWA prefill temp CUDA memory {swa_peak_mib:.1f} MiB too large (expected bounded < 32 MiB)",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

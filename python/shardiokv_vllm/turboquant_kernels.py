@@ -1039,20 +1039,18 @@ def tq_paged_prefill_with_history(
     v_bh = value_cur.transpose(0, 1).unsqueeze(0)
 
     if past_len == 0:
+        if sw > 0 and q_len > sw:
+            # Use bounded-memory tiled online softmax instead of materializing a [Q, Q] mask.
+            out, _ = sdpa_with_lse(
+                q_bh, k_bh, v_bh, scale=scale, is_causal=True, sliding_window=sw
+            )
+            return out[0].transpose(0, 1).contiguous()
         n_rep = h_q // key_cur.shape[1]
         k_exp = k_bh.repeat_interleave(n_rep, dim=1)
         v_exp = v_bh.repeat_interleave(n_rep, dim=1)
-        if sw > 0 and q_len > sw:
-            qi = torch.arange(q_len, device=query.device)[:, None]
-            ki = torch.arange(q_len, device=query.device)[None, :]
-            mask = (ki <= qi) & (ki > qi - sw)
-            out = torch.nn.functional.scaled_dot_product_attention(
-                q_bh, k_exp, v_exp, attn_mask=mask.unsqueeze(0).unsqueeze(0), scale=scale
-            )
-        else:
-            out = torch.nn.functional.scaled_dot_product_attention(
-                q_bh, k_exp, v_exp, is_causal=(q_len > 1), scale=scale
-            )
+        out = torch.nn.functional.scaled_dot_product_attention(
+            q_bh, k_exp, v_exp, is_causal=(q_len > 1), scale=scale
+        )
         return out[0].transpose(0, 1).contiguous()
 
     m = normalize_tq_mode(mode)

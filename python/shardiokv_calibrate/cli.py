@@ -109,9 +109,6 @@ def allocate_bits_dp(
 
     d = len(eigenvalues)
     total_budget = int(round(target_avg_bits * d))
-    if total_budget <= 0:
-        return np.zeros(d, dtype=np.int32)
-
     bits = np.zeros(d, dtype=np.int32)
     next_map = {allowed_bits[i]: allowed_bits[i + 1] for i in range(len(allowed_bits) - 1)}
     first_nb = next_map[0]
@@ -122,13 +119,16 @@ def allocate_bits_dp(
         for idx in min_active_indices:
             if 0 <= idx < d and idx not in reserved:
                 reserved.add(idx)
-        if spent + len(reserved) * first_nb > total_budget:
+        if total_budget < len(reserved) * first_nb:
             raise ValueError(
                 f"bit budget {total_budget} too small to reserve {first_nb}b for {len(reserved)} layers"
             )
         for idx in reserved:
             bits[idx] = first_nb
             spent += first_nb
+
+    if total_budget <= 0:
+        return bits
 
     heap: List[Tuple[float, int, int, int]] = []
     for j in range(d):
