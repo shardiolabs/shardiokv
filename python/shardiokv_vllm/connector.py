@@ -2738,15 +2738,39 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     fp8m_bytes = (10 + fp8_n_vecs * (2 + fp8_d)) if use_gpu_fp8 else 0
 
                     # Each batch_spec: (batch_cis, raw_cis, fp8_cis, blk_idx_t, raw_blk_idx_t, fp8_blk_idx_t)
+                    # When GPU FP8M dequant is active, compact chunks occupy ~51% of raw slot bytes,
+                    # so pack greedily against `bank_slot_stride` to halve per-layer launch count.
+                    chunk_groups: List[Tuple[List[int], List[int], List[int]]] = []
+                    if use_gpu_fp8 and grp.slot_bytes > 0:
+                        cur_all: List[int] = []
+                        cur_raw: List[int] = []
+                        cur_fp8: List[int] = []
+                        for ci in valid_cis:
+                            is_fp8 = self._chunk_channel_for_group(ci, grp) == "AttentionKv"
+                            next_raw_n = len(cur_raw) + (0 if is_fp8 else 1)
+                            next_fp8_n = len(cur_fp8) + (1 if is_fp8 else 0)
+                            next_slots = next_raw_n * cb + (
+                                math.ceil((next_fp8_n * fp8m_bytes) / grp.slot_bytes) if next_fp8_n else 0
+                            )
+                            if cur_all and next_slots > bank_slot_stride:
+                                chunk_groups.append((cur_all, cur_raw, cur_fp8))
+                                cur_all = []
+                                cur_raw = []
+                                cur_fp8 = []
+                            cur_all.append(ci)
+                            if is_fp8:
+                                cur_fp8.append(ci)
+                            else:
+                                cur_raw.append(ci)
+                        if cur_all:
+                            chunk_groups.append((cur_all, cur_raw, cur_fp8))
+                    else:
+                        for start_i in range(0, len(valid_cis), bank_chunks):
+                            batch_cis = valid_cis[start_i : start_i + bank_chunks]
+                            chunk_groups.append((batch_cis, batch_cis, []))
+
                     batch_specs: List[Tuple[List[int], List[int], List[int], Any, Any, Any]] = []
-                    for start_i in range(0, len(valid_cis), bank_chunks):
-                        batch_cis = valid_cis[start_i : start_i + bank_chunks]
-                        if use_gpu_fp8:
-                            raw_cis = [ci for ci in batch_cis if self._chunk_channel_for_group(ci, grp) != "AttentionKv"]
-                            fp8_cis = [ci for ci in batch_cis if self._chunk_channel_for_group(ci, grp) == "AttentionKv"]
-                        else:
-                            raw_cis = batch_cis
-                            fp8_cis = []
+                    for batch_cis, raw_cis, fp8_cis in chunk_groups:
                         dst_blocks = [b for ci in batch_cis for b in grp_blocks[ci * cb : (ci + 1) * cb]]
                         raw_blocks = [b for ci in raw_cis for b in grp_blocks[ci * cb : (ci + 1) * cb]]
                         fp8_blocks = [b for ci in fp8_cis for b in grp_blocks[ci * cb : (ci + 1) * cb]]
