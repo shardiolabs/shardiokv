@@ -755,10 +755,9 @@ class WarmHitTtftOptimizationTests(unittest.TestCase):
         finally:
             conn.close()
 
+    @unittest.skipIf(torch is None or not torch.cuda.is_available(), "CUDA unavailable")
     def test_greedy_fp8m_bank_packing_fits_more_chunks_per_bank_and_stays_in_bounds(self) -> None:
         """Compact FP8M bank packing packs >`bank_chunks` chunks into one bank RPC without overflow."""
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA GPU required")
         token = secrets.token_hex(32)
         dev = torch.device("cuda:0")
         n_layers = 2
