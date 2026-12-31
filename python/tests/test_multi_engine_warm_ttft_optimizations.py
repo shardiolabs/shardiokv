@@ -755,6 +755,181 @@ class WarmHitTtftOptimizationTests(unittest.TestCase):
         finally:
             conn.close()
 
+    @unittest.skipIf(torch is None or not torch.cuda.is_available(), "CUDA unavailable")
+    def test_greedy_fp8m_bank_packing_fits_more_chunks_per_bank_and_stays_in_bounds(self) -> None:
+        """Compact FP8M bank packing packs >`bank_chunks` chunks into one bank RPC without overflow."""
+        token = secrets.token_hex(32)
+        dev = torch.device("cuda:0")
+        n_layers = 2
+        block_size = 16
+        chunk_blocks = 2
+        n_kv_heads = 2
+        head_dim = 64
+        num_chunks = 6  # 12 blocks total
+        slot_bytes = 2 * block_size * n_kv_heads * head_dim * 2
+        sock, _ = self._spawn_daemon(
+            "cuda-fp8-bank-pack",
+            token_hex=token,
+            codec="fp8",
+            head_dim=head_dim,
+            n_kv_heads=n_kv_heads,
+            slot_bytes=slot_bytes,
+        )
+        # Pool has 2 banks × 8 slots/bank -> uncompressed `bank_chunks = 4` (8 slots),
+        # so 6 chunks (12 blocks) would split into 2 batches/layer without FP8M packing.
+        # With FP8M packing: chunk 0 verbatim (2 slots) + 5 FP8M chunks (ceil(5 * 1.035) = 6 slots)
+        # = 8 slots <= bank_slot_stride (8) -> fits in 1 single batch per layer!
+        conn = ShardioKVConnector(
+            socket_path=sock,
+            launch_token_hex=token,
+            model_id="test/fp8-bank-pack",
+            n_layers=n_layers,
+            n_kv_heads=n_kv_heads,
+            head_dim=head_dim,
+            chunk_tokens=chunk_blocks * block_size,
+            slot_bytes=slot_bytes,
+            preferred_codec="Fp8E4m3",
+        )
+        try:
+            conn._standalone = False
+            conn._extra_pool_slots_override = 16
+            conn._use_gpu_fp8_dequant = True
+            conn._layer_overlap_enabled = False
+            num_blocks = num_chunks * chunk_blocks + 4
+            lnames = [f"model.layers.{i}.self_attn.attn" for i in range(n_layers)]
+            kv_caches: Dict[str, torch.Tensor] = {}
+            g = torch.Generator(device="cpu").manual_seed(99)
+            for ln in lnames:
+                kv_caches[ln] = torch.randn(
+                    (2, num_blocks, block_size, n_kv_heads, head_dim),
+                    generator=g,
+                    dtype=torch.bfloat16,
+                ).to(dev)
+            grp = AttnGroupSpec(
+                group_id=0,
+                block_size=block_size,
+                layer_names=lnames,
+                kv_dtype="bf16",
+                n_kv_heads=n_kv_heads,
+                head_dim=head_dim,
+                slot_bytes=slot_bytes,
+                pool_id=1,
+                chunk_blocks=chunk_blocks,
+                use_compressed=True,
+            )
+            conn._attn_groups = [grp]
+            conn._layer_to_group = {ln: grp for ln in lnames}
+            conn._primary_attn_group = grp
+            conn._probe_group = grp
+            conn._attn_layer_names = list(lnames)
+            conn._is_multi_group = False
+            conn.register_kv_caches(kv_caches)
+            self.assertEqual(grp.bank_slot_stride, 8)
+            self.assertEqual(grp.bank_chunks, 4)
+
+            tokens = [200 + i for i in range(num_chunks * chunk_blocks * block_size)]
+            blocks = list(range(1, 1 + num_chunks * chunk_blocks))
+            salt = b"tenant-pack-test"
+
+            # Save all 6 chunks.
+            meta_save = ShardioKVConnectorMetadata(
+                requests=[
+                    VllmReqTransfer(
+                        req_id="req-pack-save",
+                        token_ids=tokens,
+                        group_block_ids=[blocks],
+                        cache_salt=salt,
+                        load_start_chunk=0,
+                        load_chunks=0,
+                        store_start_chunk=0,
+                        total_chunks=num_chunks,
+                    )
+                ]
+            )
+            conn.bind_connector_metadata(meta_save)
+            conn.wait_for_save()
+
+            # Baseline CPU FP8 reference.
+            for ln in lnames:
+                kv_caches[ln].zero_()
+            conn._use_gpu_fp8_dequant = False
+            meta_load = ShardioKVConnectorMetadata(
+                requests=[
+                    VllmReqTransfer(
+                        req_id="req-pack-load",
+                        token_ids=tokens,
+                        group_block_ids=[blocks],
+                        cache_salt=salt,
+                        load_start_chunk=0,
+                        load_chunks=num_chunks,
+                        store_start_chunk=num_chunks,
+                        total_chunks=num_chunks,
+                        is_async_load=False,
+                    )
+                ]
+            )
+            conn.bind_connector_metadata(meta_load)
+            conn.start_load_kv(forward_context=SimpleNamespace())
+            torch.cuda.synchronize(dev)
+            ref_layers = {ln: kv_caches[ln][:, blocks].clone() for ln in lnames}
+
+            # Greedy FP8M bank packing load: must issue 1 RPC per layer (2 total, not 4)
+            # and keep every `raw_fp8_dst_offset + fp8m_bytes` strictly within bank bounds.
+            for ln in lnames:
+                kv_caches[ln].zero_()
+            conn._use_gpu_fp8_dequant = True
+            rpc_records: List[List[dict[str, Any]]] = []
+            assert conn._io_client is not None
+            orig_io_load = conn._io_client.start_load
+
+            def _spy_io_load(request_id: str, transfers: List[dict[str, Any]]) -> int:
+                rpc_records.append(list(transfers))
+                return orig_io_load(request_id, transfers)
+
+            conn._io_client.start_load = _spy_io_load  # type: ignore[method-assign]
+            try:
+                conn.bind_connector_metadata(meta_load)
+                conn.start_load_kv(forward_context=SimpleNamespace())
+                torch.cuda.synchronize(dev)
+            finally:
+                conn._io_client.start_load = orig_io_load  # type: ignore[method-assign]
+
+            self.assertEqual(len(rpc_records), n_layers)
+            fp8_n_vecs = (chunk_blocks * grp.slot_bytes) // (2 * head_dim)
+            fp8m_bytes = 10 + fp8_n_vecs * (2 + head_dim)
+            for batch_idx, trs in enumerate(rpc_records):
+                self.assertEqual(len(trs), num_chunks)
+                bank_slot_start = (batch_idx % grp.num_banks) * grp.bank_slot_stride
+                bank_slot_end = bank_slot_start + grp.bank_slot_stride
+                bank_start = bank_slot_start * grp.slot_bytes
+                bank_end = bank_slot_end * grp.slot_bytes
+                compact_count = 0
+                verbatim_count = 0
+                for tr in trs:
+                    if "raw_fp8_dst_offset" in tr:
+                        compact_count += 1
+                        off = tr["raw_fp8_dst_offset"]
+                        self.assertGreaterEqual(off, bank_start)
+                        self.assertLessEqual(off + fp8m_bytes, bank_end)
+                    else:
+                        verbatim_count += 1
+                        slot_ids = tr["slot_ids"]
+                        self.assertEqual(len(slot_ids), chunk_blocks)
+                        for sid in slot_ids:
+                            self.assertGreaterEqual(sid, bank_slot_start)
+                            self.assertLess(sid, bank_slot_end)
+                self.assertEqual(compact_count, num_chunks - 1)
+                self.assertEqual(verbatim_count, 1)
+
+            for ln in lnames:
+                self.assertTrue(
+                    torch.equal(kv_caches[ln][:, blocks], ref_layers[ln]),
+                    f"Greedy FP8M bank packing mismatch on {ln}",
+                )
+            self.assertEqual(conn.get_block_ids_with_load_errors(), set())
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
