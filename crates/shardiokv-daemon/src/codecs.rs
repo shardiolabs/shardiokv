@@ -657,42 +657,77 @@ impl KvCodec for Fp8E4m3RustCodec {
 }
 
 impl Fp8E4m3RustCodec {
+    /// Validates a compact `FP8M` payload header and exact length against `raw_bytes`
+    /// without allocating or decoding. Used by the zero-decode GPU-dequant `StartLoad` path.
+    pub fn validate_payload(p: &[u8], raw_bytes: usize) -> Result<(), CodecError> {
+        if p.len() < 10 || &p[0..4] != b"FP8M" {
+            return Err(CodecError::Backend("corrupt FP8M header".into()));
+        }
+        let n_vecs = u32::from_le_bytes(p[4..8].try_into().unwrap()) as usize;
+        let d = u16::from_le_bytes(p[8..10].try_into().unwrap()) as usize;
+        if d == 0 || n_vecs == 0 {
+            return Err(CodecError::Backend("empty FP8M payload".into()));
+        }
+        let expected_p = n_vecs
+            .checked_mul(2usize.saturating_add(d))
+            .and_then(|n| n.checked_add(10))
+            .ok_or_else(|| CodecError::Backend("FP8M payload length overflow".into()))?;
+        if p.len() != expected_p {
+            return Err(CodecError::Backend("truncated FP8M payload".into()));
+        }
+        let expected_raw = n_vecs
+            .checked_mul(d)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| CodecError::Backend("FP8M raw length overflow".into()))?;
+        if expected_raw != raw_bytes {
+            return Err(CodecError::LengthMismatch {
+                expected: raw_bytes,
+                actual: expected_raw,
+            });
+        }
+        Ok(())
+    }
+
     /// Decodes an `FP8M` payload directly into `out` (`len == raw_bytes`) using the 256-entry LUT.
+    /// Processes 8 elements per inner iteration so LLVM auto-vectorizes multiply + BF16 rounding.
     pub fn decode_slice_into(
         &self,
         p: &[u8],
         raw_bytes: usize,
         out: &mut [u8],
     ) -> Result<(), CodecError> {
-        if p.len() < 10 || &p[0..4] != b"FP8M" {
-            return Err(CodecError::Backend("corrupt FP8M header".into()));
-        }
-        let n_vecs = u32::from_le_bytes(p[4..8].try_into().unwrap()) as usize;
-        let d = u16::from_le_bytes(p[8..10].try_into().unwrap()) as usize;
-        let expected_p = 10 + n_vecs * (2 + d);
-        if p.len() != expected_p {
-            return Err(CodecError::Backend("truncated FP8M payload".into()));
-        }
-        let vec_bytes = d * 2;
-        if n_vecs.saturating_mul(vec_bytes) != raw_bytes || out.len() != raw_bytes {
+        Self::validate_payload(p, raw_bytes)?;
+        if out.len() != raw_bytes {
             return Err(CodecError::LengthMismatch {
                 expected: raw_bytes,
                 actual: out.len(),
             });
         }
+        let n_vecs = u32::from_le_bytes(p[4..8].try_into().unwrap()) as usize;
+        let d = u16::from_le_bytes(p[8..10].try_into().unwrap()) as usize;
+        let vec_bytes = d * 2;
         let lut = &*FP8_E4M3_LUT;
         let mut pos = 10usize;
         for v in 0..n_vecs {
             let scale = bf16_to_f32(u16::from_le_bytes([p[pos], p[pos + 1]]));
             pos += 2;
+            let src_row = &p[pos..pos + d];
             let row_out = &mut out[v * vec_bytes..(v + 1) * vec_bytes];
-            for (dst, &q) in row_out
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(&p[pos..pos + d])
-            {
-                *dst = f32_to_bf16(lut[usize::from(q)] * scale).to_le_bytes();
+            let (dst_octs, dst_rem) = row_out.as_chunks_mut::<16>();
+            let (src_octs, src_rem) = src_row.as_chunks::<8>();
+            for (dst16, src8) in dst_octs.iter_mut().zip(src_octs.iter()) {
+                let mut vals = [0.0f32; 8];
+                for i in 0..8 {
+                    vals[i] = lut[usize::from(src8[i])] * scale;
+                }
+                for i in 0..8 {
+                    let b = f32_to_bf16(vals[i]).to_le_bytes();
+                    dst16[2 * i] = b[0];
+                    dst16[2 * i + 1] = b[1];
+                }
+            }
+            for (dst2, &q) in dst_rem.as_chunks_mut::<2>().0.iter_mut().zip(src_rem) {
+                *dst2 = f32_to_bf16(lut[usize::from(q)] * scale).to_le_bytes();
             }
             pos += d;
         }
@@ -1248,6 +1283,51 @@ mod tests {
                 "direct decode mismatch for {:?}",
                 enc.codec
             );
+        }
+    }
+
+    #[test]
+    fn fp8_e4m3_decode_slice_into_bit_exact_all_256_codes_and_validate_payload() {
+        let lut = &*FP8_E4M3_LUT;
+        // Exercise both exact multiple of 8 (128) and non-multiple tail (13) with all 256 codes.
+        for d in [13usize, 128usize] {
+            let n_vecs = (256usize).div_ceil(d);
+            let raw_bytes = n_vecs * d * 2;
+            let mut payload = Vec::with_capacity(10 + n_vecs * (2 + d));
+            payload.extend_from_slice(b"FP8M");
+            payload.extend_from_slice(&(n_vecs as u32).to_le_bytes());
+            payload.extend_from_slice(&(d as u16).to_le_bytes());
+            let mut expected = Vec::with_capacity(raw_bytes);
+            for v in 0..n_vecs {
+                let scale_bf = f32_to_bf16(0.375 * ((v + 1) as f32));
+                let scale = bf16_to_f32(scale_bf);
+                payload.extend_from_slice(&scale_bf.to_le_bytes());
+                for j in 0..d {
+                    let q = ((v * d + j) & 0xFF) as u8;
+                    payload.push(q);
+                    expected
+                        .extend_from_slice(&f32_to_bf16(lut[usize::from(q)] * scale).to_le_bytes());
+                }
+            }
+
+            Fp8E4m3RustCodec::validate_payload(&payload, raw_bytes).unwrap();
+            let mut actual = vec![0x55u8; raw_bytes];
+            Fp8E4m3RustCodec::new(d)
+                .unwrap()
+                .decode_slice_into(&payload, raw_bytes, &mut actual)
+                .unwrap();
+            assert_eq!(actual, expected, "bit-exact mismatch for d={d}");
+
+            // Negative validation checks.
+            assert!(Fp8E4m3RustCodec::validate_payload(&payload[..9], raw_bytes).is_err());
+            assert!(
+                Fp8E4m3RustCodec::validate_payload(&payload[..payload.len() - 1], raw_bytes)
+                    .is_err()
+            );
+            assert!(Fp8E4m3RustCodec::validate_payload(&payload, raw_bytes + 2).is_err());
+            let mut bad_magic = payload.clone();
+            bad_magic[0] = b'X';
+            assert!(Fp8E4m3RustCodec::validate_payload(&bad_magic, raw_bytes).is_err());
         }
     }
 }

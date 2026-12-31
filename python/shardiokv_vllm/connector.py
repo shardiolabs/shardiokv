@@ -38,6 +38,7 @@ import contextlib
 import hashlib
 import math
 import os
+import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -280,6 +281,16 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             "true",
             "yes",
         )
+        self._use_gpu_fp8_dequant: bool = os.environ.get("SHARDIOKV_GPU_FP8_DEQUANT", "1").lower() not in (
+            "0",
+            "false",
+            "no",
+        )
+        self._layer_overlap_enabled: bool = os.environ.get("SHARDIOKV_LAYER_OVERLAP", "1").lower() not in (
+            "0",
+            "false",
+            "no",
+        )
         self._layer_name_to_id: Dict[str, int] = {}
 
         resolved_tp_size = int(tp_size or 1)
@@ -306,6 +317,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 self._extra_pool_slots_override = int(extra["pool_slots"])
             if "use_cuda_ipc" in extra:
                 self._use_cuda_ipc = bool(extra["use_cuda_ipc"])
+            if "gpu_fp8_dequant" in extra:
+                self._use_gpu_fp8_dequant = bool(extra["gpu_fp8_dequant"])
+            if "layer_overlap" in extra:
+                self._layer_overlap_enabled = bool(extra["layer_overlap"])
 
             # Resolve real multi-GPU tensor & pipeline parallel world size and rank.
             pc = getattr(vllm_config, "parallel_config", None)
@@ -592,6 +607,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._io_executor: Optional[ThreadPoolExecutor] = None
         self._copy_stream: Optional[Any] = None
         self._gpu_load_staging: Optional[Any] = None
+        self._gpu_load_staging_banks: Dict[int, Any] = {}
+        self._active_layer_load_fut: Optional[Future] = None
+        self._layer_ready_events: Dict[str, threading.Event] = {}
+        self._layer_load_cuda_events: Dict[str, Any] = {}
+        self._layer_load_devices: Dict[str, Any] = {}
         raw_calib = self.hello_ack.get("calib_digest")
         self.calib_digest: bytes = (
             bytes(raw_calib) if isinstance(raw_calib, list) and len(raw_calib) == 32 else b"\x00" * 32
@@ -706,6 +726,54 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             return False
         return True
 
+    def _can_use_gpu_fp8_dequant(self, grp: AttnGroupSpec, is_cuda_layer: bool) -> bool:
+        if not getattr(self, "_use_gpu_fp8_dequant", False):
+            return False
+        if not is_cuda_layer or torch is None or not hasattr(torch, "float8_e4m3fn"):
+            return False
+        if not isinstance(grp.pool, MemfdPool):
+            return False
+        if not grp.use_compressed or self.preferred_codec != "Fp8E4m3":
+            return False
+        if not bool(getattr(self.client, "supports_raw_fp8_load", False)):
+            return False
+        io_cli = getattr(self, "_io_client", None)
+        if io_cli is not None and not bool(getattr(io_cli, "supports_raw_fp8_load", False)):
+            return False
+        d = grp.head_dim if grp.head_dim > 0 else self.head_dim
+        chunk_bytes = grp.chunk_blocks * grp.slot_bytes
+        if d <= 0 or chunk_bytes <= 0 or (chunk_bytes % (2 * d) != 0):
+            return False
+        n_vecs = chunk_bytes // (2 * d)
+        fp8m_bytes = 10 + n_vecs * (2 + d)
+        return fp8m_bytes <= chunk_bytes
+
+    def _drain_active_layer_load(self) -> None:
+        """Wait for any background layer-wise load thread and synchronize unconsumed layer events."""
+        fut = getattr(self, "_active_layer_load_fut", None)
+        if fut is not None:
+            self._active_layer_load_fut = None
+            try:
+                fut.result()
+            except Exception as exc:
+                self._warn_fail_open("background_layer_load", exc)
+        # Ensure any layer whose wait_for_layer_load() was skipped is still ordered before current_stream.
+        cuda_events = getattr(self, "_layer_load_cuda_events", None)
+        devices = getattr(self, "_layer_load_devices", None)
+        if cuda_events and torch is not None and torch.cuda.is_available():
+            with gpu_sync_allowed():
+                for lname, ev in list(cuda_events.items()):
+                    if ev is not None:
+                        dev = devices.get(lname) if devices is not None else None
+                        torch.cuda.current_stream(dev).wait_event(ev)
+        if cuda_events is not None:
+            cuda_events.clear()
+        if devices is not None:
+            devices.clear()
+        ready_events = getattr(self, "_layer_ready_events", None)
+        if ready_events is not None:
+            ready_events.clear()
+
     def _drain_bank_load_events(self, target_grp: Optional[AttnGroupSpec] = None) -> None:
         """Wait for pinned-memfd/CUDA-IPC -> GPU H2D DMA completion before reusing/closing banks."""
         groups = (target_grp,) if target_grp is not None else getattr(self, "_attn_groups", ())
@@ -808,7 +876,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             # Detect Mamba/GDN/PLE recurrent state tensor size for lossless ChannelKind::RecurrentState pool.
             if self._mamba_groups:
                 max_mamba_bytes = 0
+                total_mamba_layers = 0
                 for _, _, lnames in self._mamba_groups:
+                    total_mamba_layers += len(lnames)
                     for lname in lnames:
                         sample = kv_caches.get(lname)
                         if sample is not None:
@@ -816,11 +886,14 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             break
                 if max_mamba_bytes > 0:
                     self._mamba_slot_bytes = max_mamba_bytes
+                    mamba_slots = max(self._mamba_pool_slots, total_mamba_layers)
                     self._mamba_pool = MemfdPool(
-                        self._mamba_pool_slots,
+                        mamba_slots,
                         self._mamba_slot_bytes,
                         name=f"shardiokv_mamba_tp{self.kv_rank}_slab",
                     )
+                    if has_cuda_kv:
+                        self._mamba_pool.pin_cuda()
                     self.client.register_memfd_pool(self._mamba_pool_id, self._mamba_pool)
 
             # Register dedicated lossless pool for Qwen4 QSA indexer compressed_key_cache layers.
@@ -834,6 +907,8 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             self._aux_slot_bytes,
                             name=f"shardiokv_aux_tp{self.kv_rank}_slab",
                         )
+                        if has_cuda_kv:
+                            self._aux_pool.pin_cuda()
                         self.client.register_memfd_pool(self._aux_pool_id, self._aux_pool)
 
         # Standalone mode or pre-registration fallback before kv_caches dict is passed.
@@ -889,9 +964,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 pass
 
     def unregister_kv_caches(self) -> None:
+        self._drain_active_layer_load()
         self._drain_async_saves()
         self._drain_bank_load_events()
         self._gpu_load_staging = None
+        if hasattr(self, "_gpu_load_staging_banks"):
+            self._gpu_load_staging_banks.clear()
         if hasattr(self, "_failed_load_req_ids"):
             self._failed_load_req_ids.clear()
         closed_pool_ids: set[int] = set()
@@ -987,6 +1065,96 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 arr = torch.frombuffer(bytearray(joined), dtype=t.dtype).reshape((n,) + tuple(t.shape[1:]))
                 t[idx] = arr.to(dev, non_blocking=True)
                 offset += sz
+
+    @staticmethod
+    def _unpack_recurrent_single_from_u8(
+        layer_cache: Any,
+        block_ids: List[int],
+        slot_u8: Any,
+        idx_t: Optional[Any] = None,
+    ) -> None:
+        """Zero-copy scatter of one recurrent state slot from pinned `memfd` uint8 view to GPU/CPU."""
+        tensors = layer_cache if isinstance(layer_cache, (list, tuple)) else (layer_cache,)
+        dev = tensors[0].device
+        n = len(block_ids)
+        with gpu_sync_allowed():
+            idx = idx_t if idx_t is not None else torch.tensor(block_ids, dtype=torch.long, device=dev)
+            offset = 0
+            for t in tensors:
+                sz = int(t[0].numel() * t.element_size())
+                src = slot_u8[offset : offset + sz].view(t.dtype).reshape(tuple(t.shape[1:]))
+                if dev.type == "cuda":
+                    gpu_blk = src.to(dev, non_blocking=True)
+                    if n == 1:
+                        t[block_ids[0]].copy_(gpu_blk, non_blocking=True)
+                    else:
+                        t[idx] = gpu_blk.unsqueeze(0).expand((n,) + tuple(t.shape[1:]))
+                else:
+                    if n == 1:
+                        t[block_ids[0]].copy_(src)
+                    else:
+                        t[idx] = src.unsqueeze(0).expand((n,) + tuple(t.shape[1:]))
+                offset += sz
+
+    @staticmethod
+    def _unpack_recurrent_batch_from_u8(
+        layer_cache: Any,
+        block_ids: List[int],
+        slots_u8: Any,
+        slot_bytes: int,
+    ) -> None:
+        """Zero-copy scatter of N distinct recurrent/indexer slots from pinned `memfd` uint8 view."""
+        tensors = layer_cache if isinstance(layer_cache, (list, tuple)) else (layer_cache,)
+        n = len(block_ids)
+        if n <= 0:
+            return
+        dev = tensors[0].device
+        mat = slots_u8.reshape(n, slot_bytes)
+        with gpu_sync_allowed():
+            idx = torch.tensor(block_ids, dtype=torch.long, device=dev)
+            offset = 0
+            for t in tensors:
+                sz = int(t[0].numel() * t.element_size())
+                sl = mat[:, offset : offset + sz]
+                if not sl.is_contiguous():
+                    sl = sl.contiguous()
+                arr = sl.view(t.dtype).reshape((n,) + tuple(t.shape[1:]))
+                t[idx] = arr.to(dev, non_blocking=(dev.type == "cuda")) if dev.type == "cuda" else arr
+                offset += sz
+
+    @staticmethod
+    def _pack_recurrent_single_into_u8(
+        layer_cache: Any,
+        src_block: int,
+        slot_u8: Any,
+    ) -> None:
+        """Zero-copy pack of one recurrent state block directly into a pinned `memfd` uint8 slot."""
+        tensors = layer_cache if isinstance(layer_cache, (list, tuple)) else (layer_cache,)
+        with gpu_sync_allowed():
+            offset = 0
+            for t in tensors:
+                sz = int(t[0].numel() * t.element_size())
+                blk = t[src_block].detach().contiguous().view(torch.uint8).reshape(-1)
+                slot_u8[offset : offset + sz].copy_(blk, non_blocking=False)
+                offset += sz
+            if offset < slot_u8.numel():
+                slot_u8[offset:].zero_()
+
+    @staticmethod
+    def _dequant_fp8m_gpu(raw_fp8_u8: Any, batch_n: int, n_vecs: int, d: int) -> Any:
+        """Pure-PyTorch GPU FP8M -> BF16 dequantization matching `Fp8E4m3RustCodec` bit-for-bit.
+
+        Payload per chunk: 10-byte `FP8M` header + `n_vecs` records of `[scale_bf16(2) | fp8(d)]`.
+        Uses branchless `torch.nan_to_num` (zero host sync) to match Rust `FP8_E4M3_LUT`.
+        """
+        fp8m_bytes = 10 + n_vecs * (2 + d)
+        body = raw_fp8_u8.reshape(batch_n, fp8m_bytes)[:, 10:].reshape(batch_n * n_vecs, 2 + d)
+        scales = body[:, :2].contiguous().view(torch.bfloat16).to(torch.float32)
+        q_f32 = torch.nan_to_num(
+            body[:, 2:].contiguous().view(torch.float8_e4m3fn).to(torch.float32),
+            nan=0.0,
+        )
+        return (q_f32 * scales).to(torch.bfloat16).view(torch.uint8).reshape(-1)
 
     def _extract_salt(self, obj: Any) -> bytes:
         salt = getattr(obj, "cache_salt", None)
@@ -1199,6 +1367,60 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             out[p] = owned
         return out
 
+    def _build_probe_keys_all_ranks(
+        self,
+        token_ids: Sequence[int],
+        cache_salt: bytes,
+        stage_layer_ids: Dict[int, List[int]],
+        max_chunks: int,
+        *,
+        channel: Optional[str] = None,
+        grp: Optional[AttnGroupSpec] = None,
+        prefix_digests: Optional[List[bytes]] = None,
+        use_hex: Optional[bool] = None,
+    ) -> Tuple[List[Any], int, int]:
+        """Build flat probe keys across all required `(pp_rank, tp_rank, layer_id)` tuples."""
+        n_chunks = min(len(token_ids) // self.chunk_tokens, max_chunks)
+        if n_chunks <= 0:
+            return [], 0, 0
+        digests = (
+            prefix_digests
+            if (prefix_digests is not None and len(prefix_digests) >= n_chunks)
+            else compute_prefix_token_digests(token_ids, self.chunk_tokens, max_chunks=n_chunks)
+        )
+        hex_mode = self._use_hex_wire_keys() if use_hex is None else use_hex
+        flat_keys: List[Any] = []
+        n_series = 0
+        for pp_r, _tp_r, ld in self._probe_rank_specs:
+            lids = stage_layer_ids.get(pp_r, [])
+            for lid in lids:
+                keys: Sequence[Any] = (
+                    self._chunk_keys_hex_for_request(
+                        token_ids,
+                        cache_salt=cache_salt,
+                        layer_group_id=lid,
+                        channel=channel,
+                        max_chunks=n_chunks,
+                        grp=grp,
+                        layout_digest=ld,
+                        prefix_digests=digests,
+                    )
+                    if hex_mode
+                    else self._chunk_keys_for_request(
+                        token_ids,
+                        cache_salt=cache_salt,
+                        layer_group_id=lid,
+                        channel=channel,
+                        max_chunks=n_chunks,
+                        grp=grp,
+                        layout_digest=ld,
+                        prefix_digests=digests,
+                    )
+                )
+                flat_keys.extend(keys)
+                n_series += 1
+        return flat_keys, n_series, n_chunks
+
     def _batch_exists_layers_all_ranks(
         self,
         token_ids: Sequence[int],
@@ -1211,31 +1433,17 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         prefix_digests: Optional[List[bytes]] = None,
     ) -> List[bool]:
         """Probe chunk availability across all required (pp_rank, tp_rank, layer_id) tuples in one RPC."""
-        n_chunks = min(len(token_ids) // self.chunk_tokens, max_chunks)
+        flat_keys, n_series, n_chunks = self._build_probe_keys_all_ranks(
+            token_ids,
+            cache_salt=cache_salt,
+            stage_layer_ids=stage_layer_ids,
+            max_chunks=max_chunks,
+            channel=channel,
+            grp=grp,
+            prefix_digests=prefix_digests,
+        )
         if n_chunks <= 0:
             return []
-        digests = (
-            prefix_digests
-            if (prefix_digests is not None and len(prefix_digests) >= n_chunks)
-            else compute_prefix_token_digests(token_ids, self.chunk_tokens, max_chunks=n_chunks)
-        )
-        flat_keys: List[List[int]] = []
-        n_series = 0
-        for pp_r, _tp_r, ld in self._probe_rank_specs:
-            lids = stage_layer_ids.get(pp_r, [])
-            for lid in lids:
-                keys = self._chunk_keys_for_request(
-                    token_ids,
-                    cache_salt=cache_salt,
-                    layer_group_id=lid,
-                    channel=channel,
-                    max_chunks=n_chunks,
-                    grp=grp,
-                    layout_digest=ld,
-                    prefix_digests=digests,
-                )
-                flat_keys.extend(keys)
-                n_series += 1
         if n_series == 0:
             return [True] * n_chunks
         flat_present = self.client.batch_exists(flat_keys)
@@ -1250,11 +1458,20 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         cache_salt: bytes = b"",
     ) -> List[Dict[str, Any]]:
         """Query per-node prefix affinity across local + configured peer daemons."""
-        keys = self._chunk_keys_for_request(
-            token_ids,
-            cache_salt=cache_salt,
-            layer_group_id=self._probe_layer_id,
-            grp=self._probe_group,
+        keys: Sequence[Any] = (
+            self._chunk_keys_hex_for_request(
+                token_ids,
+                cache_salt=cache_salt,
+                layer_group_id=self._probe_layer_id,
+                grp=self._probe_group,
+            )
+            if self._use_hex_wire_keys()
+            else self._chunk_keys_for_request(
+                token_ids,
+                cache_salt=cache_salt,
+                layer_group_id=self._probe_layer_id,
+                grp=self._probe_group,
+            )
         )
         if not keys:
             return []
@@ -1317,25 +1534,38 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             token_ids, self.chunk_tokens, max_chunks=max_chunks
         )
 
-        # 1. Probe ALL full-attention (non-SWA) groups across all owned layers & all TP/PP ranks.
+        # 1. Probe ALL full-attention (non-SWA) groups across all owned layers & all TP/PP ranks
+        #    in ONE combined `batch_exists` RPC (hex keys when supported).
         full_groups = [g for g in self._attn_groups if g.sliding_window is None and g.layer_names]
+        use_hex = self._use_hex_wire_keys()
         try:
             if full_groups:
-                present = [True] * max_chunks
+                full_keys: List[Any] = []
+                full_series = 0
                 for fg in full_groups:
                     fg_lids = self._group_probe_layer_ids(fg)
                     stage_map = self._stage_layer_ids_for_group(
                         fg_lids, is_primary=(fg is self._primary_attn_group)
                     )
-                    fg_present = self._batch_exists_layers_all_ranks(
+                    fk, ns, _ = self._build_probe_keys_all_ranks(
                         token_ids,
                         cache_salt=salt,
                         stage_layer_ids=stage_map,
                         max_chunks=max_chunks,
                         grp=fg,
                         prefix_digests=req_prefix_digests,
+                        use_hex=use_hex,
                     )
-                    present = [a and b for a, b in zip(present, fg_present)]
+                    full_keys.extend(fk)
+                    full_series += ns
+                if full_series == 0:
+                    present = [True] * max_chunks
+                else:
+                    flat_p = self.client.batch_exists(full_keys)
+                    present = [
+                        all(flat_p[s * max_chunks + c] for s in range(full_series))
+                        for c in range(max_chunks)
+                    ]
             else:
                 stage_map = self._stage_layer_ids_for_group(
                     [self._probe_layer_id], is_primary=True
@@ -1362,57 +1592,83 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 break
 
         # 2. Pre-fetch presence across EVERY layer of EVERY SWA, recurrent (GDN/Mamba/PLE),
-        # and indexer group, then intersect ALL group constraints simultaneously at each candidate
-        # boundary `c` from `attn_matched` down to 1 (preventing boundary reduction from invalidating
-        # earlier SWA trailing windows).
+        # and indexer group in ONE combined `batch_exists` RPC, then intersect ALL group
+        # constraints simultaneously at each candidate boundary `c` from `attn_matched` down to 1.
         matched_chunks = attn_matched
         if attn_matched > 0:
             try:
-                swa_constraints: List[Tuple[int, List[bool]]] = []
+                hybrid_keys: List[Any] = []
+                # Each entry: (kind, meta, start_idx, n_series)
+                hybrid_slices: List[Tuple[str, Any, int, int]] = []
                 for swa_grp in self._attn_groups:
                     if swa_grp.sliding_window is None or not swa_grp.layer_names:
                         continue
                     swa_lids = self._group_probe_layer_ids(swa_grp)
                     swa_stage_map = self._stage_layer_ids_for_group(swa_lids)
-                    swa_present = self._batch_exists_layers_all_ranks(
+                    sk, ns, _ = self._build_probe_keys_all_ranks(
                         token_ids,
                         cache_salt=salt,
                         stage_layer_ids=swa_stage_map,
                         max_chunks=attn_matched,
                         grp=swa_grp,
                         prefix_digests=req_prefix_digests,
+                        use_hex=use_hex,
                     )
                     win_chunks = max(1, math.ceil(swa_grp.sliding_window / self.chunk_tokens))
-                    swa_constraints.append((win_chunks, swa_present))
+                    hybrid_slices.append(("swa", win_chunks, len(hybrid_keys), ns))
+                    hybrid_keys.extend(sk)
 
-                mamba_constraints: List[List[bool]] = []
                 for _m_gid, _m_bs, m_lnames in self._mamba_groups:
                     if not m_lnames:
                         continue
                     m_lids = sorted({self._recurrent_layer_id(ln) for ln in m_lnames})
                     m_stage_map = self._stage_layer_ids_for_group(m_lids)
-                    m_present = self._batch_exists_layers_all_ranks(
+                    mk, ns, _ = self._build_probe_keys_all_ranks(
                         token_ids,
                         cache_salt=salt,
                         stage_layer_ids=m_stage_map,
                         channel="RecurrentState",
                         max_chunks=attn_matched,
                         prefix_digests=req_prefix_digests,
+                        use_hex=use_hex,
                     )
-                    mamba_constraints.append(m_present)
+                    hybrid_slices.append(("mamba", None, len(hybrid_keys), ns))
+                    hybrid_keys.extend(mk)
 
-                indexer_present: Optional[List[bool]] = None
                 if self._indexer_layer_names:
                     idx_lids = sorted({10000 + self._layer_id(ln) for ln in self._indexer_layer_names})
                     idx_stage_map = self._stage_layer_ids_for_group(idx_lids)
-                    indexer_present = self._batch_exists_layers_all_ranks(
+                    ik, ns, _ = self._build_probe_keys_all_ranks(
                         token_ids,
                         cache_salt=salt,
                         stage_layer_ids=idx_stage_map,
                         channel="RecurrentState",
                         max_chunks=attn_matched,
                         prefix_digests=req_prefix_digests,
+                        use_hex=use_hex,
                     )
+                    hybrid_slices.append(("indexer", None, len(hybrid_keys), ns))
+                    hybrid_keys.extend(ik)
+
+                swa_constraints: List[Tuple[int, List[bool]]] = []
+                mamba_constraints: List[List[bool]] = []
+                indexer_present: Optional[List[bool]] = None
+                if hybrid_slices:
+                    flat_hp = self.client.batch_exists(hybrid_keys) if hybrid_keys else []
+                    for kind, meta_val, base_i, ns in hybrid_slices:
+                        if ns == 0:
+                            vec = [True] * attn_matched
+                        else:
+                            vec = [
+                                all(flat_hp[base_i + s * attn_matched + c] for s in range(ns))
+                                for c in range(attn_matched)
+                            ]
+                        if kind == "swa":
+                            swa_constraints.append((int(meta_val), vec))
+                        elif kind == "mamba":
+                            mamba_constraints.append(vec)
+                        elif kind == "indexer":
+                            indexer_present = vec
             except Exception as exc:
                 if self._standalone:
                     raise
@@ -1848,11 +2104,17 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             return t.permute(1, 0, 2, 3, 4, 5).reshape(2, n_chunks * cb, n, h, d).contiguous()
         return flat_u8.view(dtype).reshape((n_chunks * cb,) + tuple(layer_shape[1:])).contiguous()
 
-    def _get_gpu_load_staging(self, nbytes: int, device: Any) -> Any:
-        buf = getattr(self, "_gpu_load_staging", None)
+    def _get_gpu_load_staging(self, nbytes: int, device: Any, bank: int = 0) -> Any:
+        banks = getattr(self, "_gpu_load_staging_banks", None)
+        if banks is None:
+            banks = {}
+            self._gpu_load_staging_banks = banks
+        buf = banks.get(bank)
         if buf is None or buf.device != device or buf.numel() < nbytes:
             buf = torch.empty((nbytes,), dtype=torch.uint8, device=device)
-            self._gpu_load_staging = buf
+            banks[bank] = buf
+            if bank == 0:
+                self._gpu_load_staging = buf
         return buf[:nbytes]
 
     def _pack_chunks_k_then_v(
@@ -1920,6 +2182,8 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
     def _iter_fallback_attention_layers(self, forward_context: Any) -> List[Tuple[str, Any]]:
         out: List[Tuple[str, Any]] = []
+        if forward_context is None or not hasattr(forward_context, "no_compile_layers"):
+            return out
         for layer_name, layer in forward_context.no_compile_layers.items():
             kv_cache_layer = getattr(layer, "kv_cache", None)
             if kv_cache_layer is None:
@@ -1978,6 +2242,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             req.load_chunks > req.load_start_chunk for req in metadata.requests
         ):
             return
+        self._drain_active_layer_load()
         self._drain_async_saves()
 
         # Build group list (fallback to single primary group if kv_cache_groups was empty).
@@ -2005,6 +2270,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
         io_exec = getattr(self, "_io_executor", None)
         io_cli = getattr(self, "_io_client", None)
+        copy_stream = getattr(self, "_copy_stream", None)
+        has_saves_this_step = any(
+            r.total_chunks > r.store_start_chunk for r in metadata.requests
+        )
 
         use_hex = self._use_hex_wire_keys()
         for req in metadata.requests:
@@ -2049,19 +2318,53 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     # Prebuild per-batch destination block indices on the target device once per group.
                     sample_dev = getattr(group_layers[0][1], "device", None)
                     is_cuda_layer = getattr(sample_dev, "type", "") == "cuda"
-                    batch_specs: List[Tuple[List[int], List[int], Any]] = []
+                    use_gpu_fp8 = self._can_use_gpu_fp8_dequant(grp, is_cuda_layer)
+                    fp8_d = grp.head_dim if grp.head_dim > 0 else self.head_dim
+                    fp8_n_vecs = (cb * grp.slot_bytes) // (2 * fp8_d) if use_gpu_fp8 else 0
+                    fp8m_bytes = (10 + fp8_n_vecs * (2 + fp8_d)) if use_gpu_fp8 else 0
+
+                    # Each batch_spec: (batch_cis, raw_cis, fp8_cis, blk_idx_t, raw_blk_idx_t, fp8_blk_idx_t)
+                    batch_specs: List[Tuple[List[int], List[int], List[int], Any, Any, Any]] = []
                     for start_i in range(0, len(valid_cis), bank_chunks):
                         batch_cis = valid_cis[start_i : start_i + bank_chunks]
+                        if use_gpu_fp8:
+                            raw_cis = [ci for ci in batch_cis if self._chunk_channel_for_group(ci, grp) != "AttentionKv"]
+                            fp8_cis = [ci for ci in batch_cis if self._chunk_channel_for_group(ci, grp) == "AttentionKv"]
+                        else:
+                            raw_cis = batch_cis
+                            fp8_cis = []
                         dst_blocks = [b for ci in batch_cis for b in grp_blocks[ci * cb : (ci + 1) * cb]]
+                        raw_blocks = [b for ci in raw_cis for b in grp_blocks[ci * cb : (ci + 1) * cb]]
+                        fp8_blocks = [b for ci in fp8_cis for b in grp_blocks[ci * cb : (ci + 1) * cb]]
                         if torch is not None and sample_dev is not None:
                             with gpu_sync_allowed():
                                 blk_idx_t = torch.tensor(dst_blocks, dtype=torch.long, device=sample_dev)
+                                raw_blk_idx_t = (
+                                    blk_idx_t
+                                    if not fp8_blocks
+                                    else (
+                                        torch.tensor(raw_blocks, dtype=torch.long, device=sample_dev)
+                                        if raw_blocks
+                                        else None
+                                    )
+                                )
+                                fp8_blk_idx_t = (
+                                    blk_idx_t
+                                    if (fp8_blocks and not raw_blocks)
+                                    else (
+                                        torch.tensor(fp8_blocks, dtype=torch.long, device=sample_dev)
+                                        if fp8_blocks
+                                        else None
+                                    )
+                                )
                         else:
                             blk_idx_t = None
-                        batch_specs.append((batch_cis, dst_blocks, blk_idx_t))
+                            raw_blk_idx_t = None
+                            fp8_blk_idx_t = None
+                        batch_specs.append((batch_cis, raw_cis, fp8_cis, blk_idx_t, raw_blk_idx_t, fp8_blk_idx_t))
 
-                    # Flatten (layer, batch) work items for double-buffered daemon/GPU pipelining.
-                    work_items: List[Tuple[Any, int, List[int], Any, Sequence[Any]]] = []
+                    # Flatten (layer, chunk_batch) work items, then pack multiple layers per bank RPC.
+                    work_items: List[Tuple[str, Any, int, List[int], List[int], List[int], Any, Any, Any, Sequence[Any]]] = []
                     for layer_name, kv_cache_layer in group_layers:
                         lid = self._attn_layer_id(layer_name, grp)
                         all_keys: Sequence[Any] = (
@@ -2083,92 +2386,21 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 prefix_digests=prefix_digests,
                             )
                         )
-                        for batch_cis, _dst_blocks, blk_idx_t in batch_specs:
-                            work_items.append((kv_cache_layer, lid, batch_cis, blk_idx_t, all_keys))
-
-                    def _make_load_transfers(
-                        lid: int, batch_cis: List[int], all_keys: Sequence[Any], slot_off: int
-                    ) -> List[Dict[str, Any]]:
-                        trs = []
-                        ct = self.chunk_tokens
-                        pid = grp.pool_id
-                        for bi, ci in enumerate(batch_cis):
-                            s0 = slot_off + bi * cb
-                            spec: Dict[str, Any] = {
-                                "key": all_keys[ci],
-                                "channel": self._chunk_channel_for_group(ci, grp),
-                                "pool_id": pid,
-                                "slot_ids": list(range(s0, s0 + cb)),
-                                "layer_group_id": lid,
-                                "rope_offset": ci * ct,
-                                "model_digest": md_wire,
-                            }
-                            if salt_list:
-                                spec["cache_salt"] = salt_list
-                            trs.append(spec)
-                        return trs
-
-                    def _scatter_from_bank(
-                        kv_cache_layer: Any, batch_n: int, blk_idx_t: Any, byte_off: int
-                    ) -> Optional[Any]:
-                        total_bytes = batch_n * cb * grp.slot_bytes
-                        pool_u8 = grp.pool.as_torch_u8()
-                        with gpu_sync_allowed():
-                            if is_cuda_layer and isinstance(grp.pool, CudaIpcPool):
-                                # Already on GPU VRAM: zero host copy!
-                                gpu_u8 = pool_u8[byte_off : byte_off + total_bytes]
-                                kv_gpu = (
-                                    self._unpack_tensor_k_then_v(
-                                        gpu_u8, batch_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, grp=grp
-                                    )
-                                    if grp.use_compressed
-                                    else self._unpack_tensor_raw(
-                                        gpu_u8, batch_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype
-                                    )
-                                )
-                                if kv_cache_layer.ndim == 5 and kv_cache_layer.shape[0] == 2:
-                                    kv_cache_layer[:, blk_idx_t] = kv_gpu
-                                else:
-                                    kv_cache_layer[blk_idx_t] = kv_gpu
-                                ev = torch.cuda.Event()
-                                ev.record(torch.cuda.current_stream(kv_cache_layer.device))
-                                return ev
-                            if is_cuda_layer:
-                                # Direct pinned-memfd -> GPU DMA + GPU-side permute & scatter!
-                                gpu_u8 = self._get_gpu_load_staging(total_bytes, kv_cache_layer.device)
-                                gpu_u8.copy_(pool_u8[byte_off : byte_off + total_bytes], non_blocking=True)
-                                ev = torch.cuda.Event()
-                                ev.record(torch.cuda.current_stream(kv_cache_layer.device))
-                                kv_gpu = (
-                                    self._unpack_tensor_k_then_v(
-                                        gpu_u8, batch_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, grp=grp
-                                    )
-                                    if grp.use_compressed
-                                    else self._unpack_tensor_raw(
-                                        gpu_u8, batch_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype
-                                    )
-                                )
-                                if kv_cache_layer.ndim == 5 and kv_cache_layer.shape[0] == 2:
-                                    kv_cache_layer[:, blk_idx_t] = kv_gpu
-                                else:
-                                    kv_cache_layer[blk_idx_t] = kv_gpu
-                                return ev
-                            # CPU tensor fallback (zero bytearray/bytes copy via memfd tensor view).
-                            host_u8 = pool_u8[byte_off : byte_off + total_bytes]
-                            kv_cpu = (
-                                self._unpack_tensor_k_then_v(
-                                    host_u8, batch_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, grp=grp
-                                )
-                                if grp.use_compressed
-                                else self._unpack_tensor_raw(
-                                    host_u8, batch_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype
+                        for batch_cis, raw_cis, fp8_cis, blk_idx_t, raw_blk_idx_t, fp8_blk_idx_t in batch_specs:
+                            work_items.append(
+                                (
+                                    layer_name,
+                                    kv_cache_layer,
+                                    lid,
+                                    batch_cis,
+                                    raw_cis,
+                                    fp8_cis,
+                                    blk_idx_t,
+                                    raw_blk_idx_t,
+                                    fp8_blk_idx_t,
+                                    all_keys,
                                 )
                             )
-                            if kv_cache_layer.ndim == 5 and kv_cache_layer.shape[0] == 2:
-                                kv_cache_layer[:, blk_idx_t] = kv_cpu
-                            else:
-                                kv_cache_layer[blk_idx_t] = kv_cpu
-                            return None
 
                     can_pipeline = (
                         is_cuda_layer
@@ -2179,48 +2411,364 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         and io_cli is not None
                         and len(work_items) > 1
                     )
-                    if can_pipeline:
-                        # Multi-bank pipelining: daemon Rayon decodes item k+1 into bank (k+1)%num_banks
-                        # while GPU DMAs & scatters item k from bank k%num_banks.
+                    want_layer_overlap = (
+                        not self._standalone
+                        and can_pipeline
+                        and copy_stream is not None
+                        and not req.is_async_load
+                        and not self._is_multi_group
+                        and not has_saves_this_step
+                        and len(metadata.requests) == 1
+                        and len(active_groups) == 1
+                        and not self._mamba_groups
+                        and not self._indexer_layer_names
+                        and self._layer_overlap_enabled
+                        and forward_context is not None
+                    )
+
+                    # Pack consecutive layers into one bank RPC (up to 4 layers per bank; batch 0
+                    # holds 1 layer under layer-wise overlap so layer 0 starts GPU compute immediately).
+                    bank_batches: List[List[Tuple[Any, ...]]] = []
+                    cur_batch: List[Tuple[Any, ...]] = []
+                    cur_slots_used = 0
+                    for wi in work_items:
+                        _ln, _kv, _lid, batch_cis, raw_cis, fp8_cis, _bi, _rbi, _fbi, _ak = wi
+                        if use_gpu_fp8:
+                            fp8_slots = math.ceil((len(fp8_cis) * fp8m_bytes) / max(1, grp.slot_bytes)) if fp8_cis else 0
+                            slots_need = len(raw_cis) * cb + fp8_slots
+                        else:
+                            slots_need = len(batch_cis) * cb
+                        max_layers = 1 if (want_layer_overlap and not bank_batches) else 4
+                        if cur_batch and (
+                            cur_slots_used + slots_need > bank_slot_stride
+                            or len(cur_batch) >= max_layers
+                        ):
+                            bank_batches.append(cur_batch)
+                            cur_batch = []
+                            cur_slots_used = 0
+                        cur_batch.append(wi)
+                        cur_slots_used += slots_need
+                    if cur_batch:
+                        bank_batches.append(cur_batch)
+
+                    def _prepare_bank_batch(
+                        batch_items: List[Tuple[Any, ...]], bank_slot_off: int
+                    ) -> Tuple[List[Dict[str, Any]], List[Tuple[str, Any, int, int, Any, Any, int, int]]]:
+                        """Build one multi-layer `start_load` transfer list + per-layer scatter descriptors."""
+                        trs: List[Dict[str, Any]] = []
+                        scatter_plan: List[Tuple[str, Any, int, int, Any, Any, int, int]] = []
+                        ct = self.chunk_tokens
+                        pid = grp.pool_id
+                        sb = grp.slot_bytes
+                        cur_slot = bank_slot_off
+                        for (
+                            layer_name,
+                            kv_cache_layer,
+                            lid,
+                            batch_cis,
+                            raw_cis,
+                            fp8_cis,
+                            blk_idx_t,
+                            raw_blk_idx_t,
+                            fp8_blk_idx_t,
+                            all_keys,
+                        ) in batch_items:
+                            raw_byte_off = cur_slot * sb
+                            for bi, ci in enumerate(raw_cis):
+                                s0 = cur_slot + bi * cb
+                                spec: Dict[str, Any] = {
+                                    "key": all_keys[ci],
+                                    "channel": self._chunk_channel_for_group(ci, grp),
+                                    "pool_id": pid,
+                                    "slot_ids": list(range(s0, s0 + cb)),
+                                    "layer_group_id": lid,
+                                    "rope_offset": ci * ct,
+                                    "model_digest": md_wire,
+                                }
+                                if salt_list:
+                                    spec["cache_salt"] = salt_list
+                                trs.append(spec)
+                            cur_slot += len(raw_cis) * cb
+
+                            fp8_byte_off = cur_slot * sb
+                            if fp8_cis:
+                                fp8_cursor = fp8_byte_off
+                                for bi, ci in enumerate(fp8_cis):
+                                    # slot_ids carry expected uncompressed chunk size (cb * slot_bytes)
+                                    # while raw_fp8_dst_offset packs compact FP8M bytes contiguously.
+                                    s0 = cur_slot
+                                    spec = {
+                                        "key": all_keys[ci],
+                                        "channel": "AttentionKv",
+                                        "pool_id": pid,
+                                        "slot_ids": list(range(s0, s0 + cb)),
+                                        "layer_group_id": lid,
+                                        "rope_offset": ci * ct,
+                                        "model_digest": md_wire,
+                                        "raw_fp8_dst_offset": fp8_cursor,
+                                    }
+                                    if salt_list:
+                                        spec["cache_salt"] = salt_list
+                                    trs.append(spec)
+                                    fp8_cursor += fp8m_bytes
+                                cur_slot += math.ceil((fp8_cursor - fp8_byte_off) / max(1, sb))
+
+                            scatter_plan.append(
+                                (
+                                    layer_name,
+                                    kv_cache_layer,
+                                    len(raw_cis),
+                                    len(fp8_cis),
+                                    raw_blk_idx_t if use_gpu_fp8 else blk_idx_t,
+                                    fp8_blk_idx_t,
+                                    raw_byte_off,
+                                    fp8_byte_off,
+                                )
+                            )
+                        return trs, scatter_plan
+
+                    def _scatter_layer_from_bank(
+                        kv_cache_layer: Any,
+                        raw_n: int,
+                        fp8_n: int,
+                        raw_blk_idx_t: Any,
+                        fp8_blk_idx_t: Any,
+                        raw_byte_off: int,
+                        fp8_byte_off: int,
+                        bank_idx: int,
+                        target_stream: Optional[Any] = None,
+                    ) -> Optional[Any]:
+                        pool_u8 = grp.pool.as_torch_u8()
+                        with gpu_sync_allowed():
+                            if is_cuda_layer and isinstance(grp.pool, CudaIpcPool):
+                                total_bytes = raw_n * cb * grp.slot_bytes
+                                gpu_u8 = pool_u8[raw_byte_off : raw_byte_off + total_bytes]
+                                kv_gpu = (
+                                    self._unpack_tensor_k_then_v(
+                                        gpu_u8, raw_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, grp=grp
+                                    )
+                                    if grp.use_compressed
+                                    else self._unpack_tensor_raw(
+                                        gpu_u8, raw_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype
+                                    )
+                                )
+                                if kv_cache_layer.ndim == 5 and kv_cache_layer.shape[0] == 2:
+                                    kv_cache_layer[:, raw_blk_idx_t] = kv_gpu
+                                else:
+                                    kv_cache_layer[raw_blk_idx_t] = kv_gpu
+                                ev = torch.cuda.Event()
+                                ev.record(target_stream or torch.cuda.current_stream(kv_cache_layer.device))
+                                return ev
+                            if is_cuda_layer:
+                                st = target_stream or torch.cuda.current_stream(kv_cache_layer.device)
+                                if raw_n > 0:
+                                    raw_bytes = raw_n * cb * grp.slot_bytes
+                                    gpu_u8 = self._get_gpu_load_staging(
+                                        raw_bytes, kv_cache_layer.device, bank=bank_idx
+                                    )
+                                    if target_stream is not None:
+                                        gpu_u8.record_stream(target_stream)
+                                    gpu_u8.copy_(pool_u8[raw_byte_off : raw_byte_off + raw_bytes], non_blocking=True)
+                                    kv_gpu = (
+                                        self._unpack_tensor_k_then_v(
+                                            gpu_u8, raw_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, grp=grp
+                                        )
+                                        if grp.use_compressed
+                                        else self._unpack_tensor_raw(
+                                            gpu_u8, raw_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype
+                                        )
+                                    )
+                                    if kv_cache_layer.ndim == 5 and kv_cache_layer.shape[0] == 2:
+                                        kv_cache_layer[:, raw_blk_idx_t] = kv_gpu
+                                    else:
+                                        kv_cache_layer[raw_blk_idx_t] = kv_gpu
+                                if fp8_n > 0:
+                                    # Compact FP8M H2D (~50% PCIe bytes) + pure-PyTorch GPU dequant!
+                                    compact_bytes = fp8_n * fp8m_bytes
+                                    gpu_fp8_u8 = self._get_gpu_load_staging(
+                                        compact_bytes, kv_cache_layer.device, bank=bank_idx
+                                    )
+                                    if target_stream is not None:
+                                        gpu_fp8_u8.record_stream(target_stream)
+                                    gpu_fp8_u8.copy_(
+                                        pool_u8[fp8_byte_off : fp8_byte_off + compact_bytes],
+                                        non_blocking=True,
+                                    )
+                                    bf16_u8 = self._dequant_fp8m_gpu(gpu_fp8_u8, fp8_n, fp8_n_vecs, fp8_d)
+                                    kv_gpu = self._unpack_tensor_k_then_v(
+                                        bf16_u8, fp8_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, grp=grp
+                                    )
+                                    if kv_cache_layer.ndim == 5 and kv_cache_layer.shape[0] == 2:
+                                        kv_cache_layer[:, fp8_blk_idx_t] = kv_gpu
+                                    else:
+                                        kv_cache_layer[fp8_blk_idx_t] = kv_gpu
+                                ev = torch.cuda.Event()
+                                ev.record(st)
+                                return ev
+                            # CPU tensor fallback (zero bytearray/bytes copy via memfd tensor view).
+                            total_bytes = raw_n * cb * grp.slot_bytes
+                            host_u8 = pool_u8[raw_byte_off : raw_byte_off + total_bytes]
+                            kv_cpu = (
+                                self._unpack_tensor_k_then_v(
+                                    host_u8, raw_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, grp=grp
+                                )
+                                if grp.use_compressed
+                                else self._unpack_tensor_raw(
+                                    host_u8, raw_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype
+                                )
+                            )
+                            if kv_cache_layer.ndim == 5 and kv_cache_layer.shape[0] == 2:
+                                kv_cache_layer[:, raw_blk_idx_t] = kv_cpu
+                            else:
+                                kv_cache_layer[raw_blk_idx_t] = kv_cpu
+                            return None
+
+                    if want_layer_overlap and len(bank_batches) > 1:
+                        # 3-way hardware overlap:
+                        #   1) Rust daemon decodes/copies bank (b+1) on Rayon threads
+                        #   2) CUDA copy_stream H2D DMAs + GPU-dequants + scatters bank b
+                        #   3) vLLM main stream executes forward kernels on layers 0..L-1
+                        # Each layer waits on its own CUDA event inside `wait_for_layer_load()`.
+                        layer_names_ordered = [ln for ln, _ in group_layers]
+                        self._layer_ready_events = {ln: threading.Event() for ln in layer_names_ordered}
+                        self._layer_load_cuda_events = {}
+                        self._layer_load_devices = {ln: sample_dev for ln in layer_names_ordered}
+                        # Track how many chunk-batches belong to each layer (normally 1).
+                        layer_remaining: Dict[str, int] = {}
+                        for wi in work_items:
+                            layer_remaining[wi[0]] = layer_remaining.get(wi[0], 0) + 1
+
+                        with gpu_sync_allowed():
+                            start_ev = torch.cuda.Event()
+                            start_ev.record(torch.cuda.current_stream(sample_dev))
+                            copy_stream.wait_event(start_ev)
+                            for _bc, _rc, _fc, bi_t, rbi_t, fbi_t in batch_specs:
+                                if bi_t is not None:
+                                    bi_t.record_stream(copy_stream)
+                                if rbi_t is not None and rbi_t is not bi_t:
+                                    rbi_t.record_stream(copy_stream)
+                                if fbi_t is not None and fbi_t is not bi_t:
+                                    fbi_t.record_stream(copy_stream)
+
+                        # Capture request/group state for background worker thread.
+                        _req_id = req.req_id
+                        _req_start_b = req.load_start_chunk * cb
+                        _req_end_b = req.load_chunks * cb
+                        _req_blocks = list(grp_blocks[_req_start_b:_req_end_b])
+                        _batches = bank_batches
+                        _ready_map = dict(self._layer_ready_events)
+                        _all_ready_events = list(_ready_map.values())
+                        _cuda_ev_map = self._layer_load_cuda_events
+                        _dev = sample_dev
+                        _cstream = copy_stream
+                        _grp = grp
+
+                        def _bg_load_layers() -> None:
+                            try:
+                                with torch.cuda.device(_dev):
+                                    for bi_idx, batch_items in enumerate(_batches):
+                                        bank = bi_idx % num_banks
+                                        prev_ev = _grp.bank_load_events[bank]
+                                        if prev_ev is not None:
+                                            prev_ev.synchronize()
+                                            _grp.bank_load_events[bank] = None
+                                        slot_off = bank * bank_slot_stride
+                                        trs, scatter_plan = _prepare_bank_batch(batch_items, slot_off)
+                                        io_cli.start_load(_req_id, trs)
+                                        last_ev = None
+                                        with torch.cuda.stream(_cstream):
+                                            for (
+                                                lname,
+                                                kv_layer,
+                                                raw_n,
+                                                fp8_n,
+                                                r_idx,
+                                                f_idx,
+                                                r_off,
+                                                f_off,
+                                            ) in scatter_plan:
+                                                ev = _scatter_layer_from_bank(
+                                                    kv_layer,
+                                                    raw_n,
+                                                    fp8_n,
+                                                    r_idx,
+                                                    f_idx,
+                                                    r_off,
+                                                    f_off,
+                                                    bank,
+                                                    target_stream=_cstream,
+                                                )
+                                                last_ev = ev
+                                                layer_remaining[lname] -= 1
+                                                if layer_remaining[lname] <= 0:
+                                                    _cuda_ev_map[lname] = ev
+                                                    _ready_map[lname].set()
+                                        _grp.bank_load_events[bank] = last_ev
+                            except Exception as exc:
+                                failed_set = getattr(self, "_failed_load_req_ids", None)
+                                if failed_set is not None:
+                                    failed_set.add(_req_id)
+                                for b in _req_blocks:
+                                    if b != 0:
+                                        self._load_error_block_ids.add(int(b))
+                                self._warn_fail_open(f"start_load_kv({_req_id}:overlap)", exc)
+                            finally:
+                                for ev_obj in _all_ready_events:
+                                    ev_obj.set()
+
+                        self._active_layer_load_fut = io_exec.submit(_bg_load_layers)
+                        # Return immediately; vLLM synchronizes each layer via `wait_for_layer_load`.
+                        return
+
+                    if can_pipeline and len(bank_batches) > 1:
+                        # Multi-bank pipelining: daemon Rayon decodes batch k+1 into bank (k+1)%num_banks
+                        # while GPU DMAs (+ GPU FP8 dequant) & scatters batch k from bank k%num_banks.
                         pending_fut: Optional[Future] = None
+                        pending_plan: Optional[List[Tuple[str, Any, int, int, Any, Any, int, int]]] = None
                         try:
                             prev_ev0 = grp.bank_load_events[0]
                             if prev_ev0 is not None:
                                 with gpu_sync_allowed():
                                     prev_ev0.synchronize()
                                 grp.bank_load_events[0] = None
-                            first_layer, first_lid, first_cis, first_blk_idx, first_keys = work_items[0]
-                            pending_fut = io_exec.submit(
-                                io_cli.start_load,
-                                req.req_id,
-                                _make_load_transfers(first_lid, first_cis, first_keys, 0),
-                            )
-                            for wi, (kv_cache_layer, _lid, batch_cis, blk_idx_t, _all_keys) in enumerate(work_items):
-                                bank = wi % num_banks
+                            trs0, pending_plan = _prepare_bank_batch(bank_batches[0], 0)
+                            pending_fut = io_exec.submit(io_cli.start_load, req.req_id, trs0)
+                            for bi_idx in range(len(bank_batches)):
+                                bank = bi_idx % num_banks
                                 cur_fut = pending_fut
+                                cur_plan = pending_plan
                                 pending_fut = None
-                                assert cur_fut is not None
+                                pending_plan = None
+                                assert cur_fut is not None and cur_plan is not None
                                 cur_fut.result()
 
-                                if wi + 1 < len(work_items):
-                                    next_bank = (wi + 1) % num_banks
+                                if bi_idx + 1 < len(bank_batches):
+                                    next_bank = (bi_idx + 1) % num_banks
                                     prev_ev = grp.bank_load_events[next_bank]
                                     if prev_ev is not None:
                                         with gpu_sync_allowed():
                                             prev_ev.synchronize()
                                         grp.bank_load_events[next_bank] = None
-                                    _nl, next_lid, next_cis, _nblk, next_keys = work_items[wi + 1]
-                                    next_slot_off = next_bank * bank_slot_stride
-                                    pending_fut = io_exec.submit(
-                                        io_cli.start_load,
-                                        req.req_id,
-                                        _make_load_transfers(next_lid, next_cis, next_keys, next_slot_off),
+                                    next_trs, pending_plan = _prepare_bank_batch(
+                                        bank_batches[bi_idx + 1], next_bank * bank_slot_stride
                                     )
+                                    pending_fut = io_exec.submit(io_cli.start_load, req.req_id, next_trs)
 
-                                byte_off = bank * bank_slot_stride * grp.slot_bytes
-                                grp.bank_load_events[bank] = _scatter_from_bank(
-                                    kv_cache_layer, len(batch_cis), blk_idx_t, byte_off
-                                )
+                                last_ev = None
+                                for (
+                                    _lname,
+                                    kv_layer,
+                                    raw_n,
+                                    fp8_n,
+                                    r_idx,
+                                    f_idx,
+                                    r_off,
+                                    f_off,
+                                ) in cur_plan:
+                                    last_ev = _scatter_layer_from_bank(
+                                        kv_layer, raw_n, fp8_n, r_idx, f_idx, r_off, f_off, bank
+                                    )
+                                grp.bank_load_events[bank] = last_ev
                         finally:
                             if pending_fut is not None:
                                 try:
@@ -2228,26 +2776,43 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 except Exception:
                                     pass
                     else:
-                        for kv_cache_layer, lid, batch_cis, blk_idx_t, all_keys in work_items:
+                        for batch_items in bank_batches:
                             prev_ev = grp.bank_load_events[0]
                             if prev_ev is not None:
                                 with gpu_sync_allowed():
                                     prev_ev.synchronize()
                                 grp.bank_load_events[0] = None
-                            transfers = _make_load_transfers(lid, batch_cis, all_keys, 0)
-                            self.client.start_load(request_id=req.req_id, transfers=transfers)
-                            ev = _scatter_from_bank(kv_cache_layer, len(batch_cis), blk_idx_t, 0)
-                            if ev is not None:
-                                grp.bank_load_events[0] = ev
+                            trs, scatter_plan = _prepare_bank_batch(batch_items, 0)
+                            self.client.start_load(request_id=req.req_id, transfers=trs)
+                            last_ev = None
+                            for (
+                                _lname,
+                                kv_layer,
+                                raw_n,
+                                fp8_n,
+                                r_idx,
+                                f_idx,
+                                r_off,
+                                f_off,
+                            ) in scatter_plan:
+                                last_ev = _scatter_layer_from_bank(
+                                    kv_layer, raw_n, fp8_n, r_idx, f_idx, r_off, f_off, 0
+                                )
+                            if last_ev is not None:
+                                grp.bank_load_events[0] = last_ev
                                 # Synchronize before the next iteration overwrites bank 0 slots.
                                 with gpu_sync_allowed():
-                                    ev.synchronize()
+                                    last_ev.synchronize()
                                 grp.bank_load_events[0] = None
 
-                # 2. Load ALL hybrid Mamba/GDN/PLE recurrent state groups 100% LOSSLESS (O(1) boundary checkpoint!).
+                # 2. Load ALL hybrid Mamba/GDN/PLE recurrent state groups 100% LOSSLESS
+                #    in batched RPCs (1 RPC per pool capacity batch) with zero-copy pinned memfd DMA!
                 if self._mamba_groups and self._mamba_pool is not None:
                     last_ci = req.load_chunks - 1
                     m_prefix_digest = prefix_digests[last_ci]
+                    m_cap = max(1, self._mamba_pool.num_slots)
+                    m_slot_bytes = self._mamba_slot_bytes
+                    m_pool_u8 = self._mamba_pool.as_torch_u8() if torch is not None else None
                     for m_gid, m_bs, m_lnames in self._mamba_groups:
                         if m_gid >= len(req.group_block_ids) or m_bs <= 0:
                             continue
@@ -2273,59 +2838,100 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             )
                         if not dst_blocks:
                             continue
-                        for lname in m_lnames:
-                            layer_cache = self._registered_kv_caches.get(lname)
-                            if layer_cache is None:
-                                continue
-                            lid = self._recurrent_layer_id(lname)
-                            m_key: Any = (
-                                derive_chunk_key_hex_from_prefix_digest(
-                                    model_digest=self.model_digest,
-                                    layout_digest=self.layout_digest,
-                                    channel_kind="RecurrentState",
-                                    codec_id="Passthrough",
-                                    layer_group_id=lid,
-                                    prefix_digest=m_prefix_digest,
-                                    prefix_token_len=(last_ci + 1) * self.chunk_tokens,
-                                    cache_salt=req.cache_salt,
-                                    chunk_token_offset=last_ci * self.chunk_tokens,
+                        present_layers: List[Tuple[str, Any]] = [
+                            (ln, self._registered_kv_caches[ln])
+                            for ln in m_lnames
+                            if ln in self._registered_kv_caches
+                        ]
+                        if not present_layers:
+                            continue
+                        first_t = (
+                            present_layers[0][1][0]
+                            if isinstance(present_layers[0][1], (list, tuple))
+                            else present_layers[0][1]
+                        )
+                        m_dev = getattr(first_t, "device", None)
+                        m_idx_t = (
+                            torch.tensor(dst_blocks, dtype=torch.long, device=m_dev)
+                            if (torch is not None and m_dev is not None)
+                            else None
+                        )
+                        for b_start in range(0, len(present_layers), m_cap):
+                            batch_layers = present_layers[b_start : b_start + m_cap]
+                            m_transfers: List[Dict[str, Any]] = []
+                            for slot_i, (lname, _lc) in enumerate(batch_layers):
+                                lid = self._recurrent_layer_id(lname)
+                                m_key: Any = (
+                                    derive_chunk_key_hex_from_prefix_digest(
+                                        model_digest=self.model_digest,
+                                        layout_digest=self.layout_digest,
+                                        channel_kind="RecurrentState",
+                                        codec_id="Passthrough",
+                                        layer_group_id=lid,
+                                        prefix_digest=m_prefix_digest,
+                                        prefix_token_len=(last_ci + 1) * self.chunk_tokens,
+                                        cache_salt=req.cache_salt,
+                                        chunk_token_offset=last_ci * self.chunk_tokens,
+                                    )
+                                    if use_hex
+                                    else derive_chunk_key_from_prefix_digest(
+                                        model_digest=self.model_digest,
+                                        layout_digest=self.layout_digest,
+                                        channel_kind="RecurrentState",
+                                        codec_id="Passthrough",
+                                        layer_group_id=lid,
+                                        prefix_digest=m_prefix_digest,
+                                        prefix_token_len=(last_ci + 1) * self.chunk_tokens,
+                                        cache_salt=req.cache_salt,
+                                        chunk_token_offset=last_ci * self.chunk_tokens,
+                                    )
                                 )
-                                if use_hex
-                                else derive_chunk_key_from_prefix_digest(
-                                    model_digest=self.model_digest,
-                                    layout_digest=self.layout_digest,
-                                    channel_kind="RecurrentState",
-                                    codec_id="Passthrough",
-                                    layer_group_id=lid,
-                                    prefix_digest=m_prefix_digest,
-                                    prefix_token_len=(last_ci + 1) * self.chunk_tokens,
-                                    cache_salt=req.cache_salt,
-                                    chunk_token_offset=last_ci * self.chunk_tokens,
-                                )
-                            )
-                            m_spec: Dict[str, Any] = {
-                                "key": m_key,
-                                "channel": "RecurrentState",
-                                "pool_id": self._mamba_pool_id,
-                                "slot_ids": [0],
-                                "layer_group_id": lid,
-                                "rope_offset": last_ci * self.chunk_tokens,
-                                "model_digest": md_wire,
-                            }
-                            if salt_list:
-                                m_spec["cache_salt"] = salt_list
+                                m_spec: Dict[str, Any] = {
+                                    "key": m_key,
+                                    "channel": "RecurrentState",
+                                    "pool_id": self._mamba_pool_id,
+                                    "slot_ids": [slot_i],
+                                    "layer_group_id": lid,
+                                    "rope_offset": last_ci * self.chunk_tokens,
+                                    "model_digest": md_wire,
+                                }
+                                if salt_list:
+                                    m_spec["cache_salt"] = salt_list
+                                m_transfers.append(m_spec)
                             self.client.start_load(
                                 request_id=req.req_id,
-                                transfers=[m_spec],
+                                transfers=m_transfers,
                             )
-                            raw_block = self._mamba_pool.read_slot(0)
-                            self._unpack_recurrent_blocks(layer_cache, dst_blocks, [raw_block] * len(dst_blocks))
+                            if m_pool_u8 is not None:
+                                for slot_i, (_lname, layer_cache) in enumerate(batch_layers):
+                                    s_off = slot_i * m_slot_bytes
+                                    self._unpack_recurrent_single_from_u8(
+                                        layer_cache,
+                                        dst_blocks,
+                                        m_pool_u8[s_off : s_off + m_slot_bytes],
+                                        idx_t=m_idx_t,
+                                    )
+                                if (
+                                    b_start + m_cap < len(present_layers)
+                                    and m_dev is not None
+                                    and getattr(m_dev, "type", "") == "cuda"
+                                ):
+                                    with gpu_sync_allowed():
+                                        torch.cuda.current_stream(m_dev).synchronize()
+                            else:
+                                for slot_i, (_lname, layer_cache) in enumerate(batch_layers):
+                                    raw_block = self._mamba_pool.read_slot(slot_i)
+                                    self._unpack_recurrent_blocks(
+                                        layer_cache, dst_blocks, [raw_block] * len(dst_blocks)
+                                    )
 
-                # 3. Load QSA Indexer compressed_key_cache layers 100% LOSSLESS (all cached prefix blocks).
+                # 3. Load QSA Indexer compressed_key_cache layers 100% LOSSLESS (zero-copy pinned memfd DMA).
                 if self._indexer_layer_names and self._aux_pool is not None:
                     idx_blocks = req.group_block_ids[self._indexer_group_id]
                     cb = self._chunk_blocks
                     aux_cap = max(1, self._aux_pool.num_slots)
+                    aux_slot_bytes = self._aux_slot_bytes
+                    aux_pool_u8 = self._aux_pool.as_torch_u8() if torch is not None else None
                     for lname in self._indexer_layer_names:
                         layer_cache = self._registered_kv_caches.get(lname)
                         if layer_cache is None:
@@ -2370,8 +2976,26 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                     ispec["cache_salt"] = salt_list
                                 transfers.append(ispec)
                             self.client.start_load(request_id=req.req_id, transfers=transfers)
-                            raw_blocks = [self._aux_pool.read_slot(bi) for bi in range(len(transfers))]
-                            self._unpack_recurrent_blocks(layer_cache, dst_b, raw_blocks)
+                            if aux_pool_u8 is not None:
+                                n_tr = len(transfers)
+                                self._unpack_recurrent_batch_from_u8(
+                                    layer_cache,
+                                    dst_b,
+                                    aux_pool_u8[: n_tr * aux_slot_bytes],
+                                    aux_slot_bytes,
+                                )
+                                first_t = layer_cache[0] if isinstance(layer_cache, (list, tuple)) else layer_cache
+                                a_dev = getattr(first_t, "device", None)
+                                if (
+                                    end_ci < len(idx_keys)
+                                    and a_dev is not None
+                                    and getattr(a_dev, "type", "") == "cuda"
+                                ):
+                                    with gpu_sync_allowed():
+                                        torch.cuda.current_stream(a_dev).synchronize()
+                            else:
+                                raw_blocks = [self._aux_pool.read_slot(bi) for bi in range(len(transfers))]
+                                self._unpack_recurrent_blocks(layer_cache, dst_b, raw_blocks)
             except Exception as exc:
                 failed_set = getattr(self, "_failed_load_req_ids", None)
                 if failed_set is not None:
@@ -2408,6 +3032,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> KVConnectorTransferResults:
         """Return and clear async receive completions and multi-group receive failures."""
         _ = finished_req_ids
+        self._drain_active_layer_load()
         done = set(self._finished_recving)
         failed = set(self._failed_recving)
         self._finished_recving.clear()
@@ -2424,6 +3049,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         Multi-group (hybrid SWA/GDN/Mamba/PLE) models report failures via
         `get_transfer_results().failed_recving` instead, matching vLLM 0.36.0's scheduler contract.
         """
+        self._drain_active_layer_load()
         failed = set(self._load_error_block_ids)
         self._load_error_block_ids.clear()
         return failed
@@ -2439,9 +3065,18 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             op_id = self._active_load_ops.pop(f"{layer_name_or_req_id}:{layer_group_id}")
             self.client.wait_layer(op_id, layer_group_id)
             return self._pool.read_slot(slot_id)
+        ready_ev = self._layer_ready_events.get(layer_name_or_req_id)
+        if ready_ev is not None:
+            ready_ev.wait()
+            cuda_ev = self._layer_load_cuda_events.pop(layer_name_or_req_id, None)
+            dev = self._layer_load_devices.pop(layer_name_or_req_id, None)
+            if cuda_ev is not None and torch is not None and torch.cuda.is_available():
+                with gpu_sync_allowed():
+                    torch.cuda.current_stream(dev).wait_event(cuda_ev)
         return None
 
     def _save_attention_layer(self, layer_name: str, kv_layer: Any, grp: Optional[AttnGroupSpec]) -> None:
+        self._drain_active_layer_load()
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, ShardioKVConnectorMetadata)
         pool = grp.pool if (grp is not None and grp.pool is not None) else self._pool
@@ -2730,41 +3365,74 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         )
                     if src_block == 0:
                         continue
-                    for lname in m_lnames:
-                        layer_cache = self._registered_kv_caches.get(lname)
-                        if layer_cache is None:
-                            continue
-                        lid = self._recurrent_layer_id(lname)
-                        m_key = derive_chunk_key_from_prefix_digest(
-                            model_digest=self.model_digest,
-                            layout_digest=self.layout_digest,
-                            channel_kind="RecurrentState",
-                            codec_id="Passthrough",
-                            layer_group_id=lid,
-                            prefix_digest=m_prefix_digest,
-                            prefix_token_len=(last_ci + 1) * self.chunk_tokens,
-                            cache_salt=req.cache_salt,
-                            chunk_token_offset=last_ci * self.chunk_tokens,
-                        )
-                        blob = self._pack_recurrent_blocks(layer_cache, [src_block])[0]
-                        if len(blob) < self._mamba_slot_bytes:
-                            blob = blob + bytes(self._mamba_slot_bytes - len(blob))
-                        self._mamba_pool.write_slot(0, blob)
-                        op_id = self.client.start_save(
-                            [
-                                {
-                                    "key": m_key,
-                                    "channel": "RecurrentState",
-                                    "pool_id": self._mamba_pool_id,
-                                    "slot_ids": [0],
-                                    "layer_group_id": lid,
-                                    "rope_offset": last_ci * self.chunk_tokens,
-                                    "cache_salt": list(req.cache_salt),
-                                    "model_digest": list(self.model_digest),
-                                }
-                            ]
-                        )
-                        self._active_save_ops.append(op_id)
+                    use_hex = self._use_hex_wire_keys()
+                    md_wire: Any = self.model_digest.hex() if use_hex else list(self.model_digest)
+                    salt_list = list(req.cache_salt)
+                    m_cap = max(1, self._mamba_pool.num_slots)
+                    m_slot_bytes = self._mamba_slot_bytes
+                    m_pool_u8 = self._mamba_pool.as_torch_u8() if torch is not None else None
+                    present_layers: List[Tuple[str, Any]] = [
+                        (ln, self._registered_kv_caches[ln])
+                        for ln in m_lnames
+                        if ln in self._registered_kv_caches
+                    ]
+                    for b_start in range(0, len(present_layers), m_cap):
+                        batch_layers = present_layers[b_start : b_start + m_cap]
+                        m_transfers: List[Dict[str, Any]] = []
+                        for slot_i, (lname, layer_cache) in enumerate(batch_layers):
+                            lid = self._recurrent_layer_id(lname)
+                            m_key: Any = (
+                                derive_chunk_key_hex_from_prefix_digest(
+                                    model_digest=self.model_digest,
+                                    layout_digest=self.layout_digest,
+                                    channel_kind="RecurrentState",
+                                    codec_id="Passthrough",
+                                    layer_group_id=lid,
+                                    prefix_digest=m_prefix_digest,
+                                    prefix_token_len=(last_ci + 1) * self.chunk_tokens,
+                                    cache_salt=req.cache_salt,
+                                    chunk_token_offset=last_ci * self.chunk_tokens,
+                                )
+                                if use_hex
+                                else derive_chunk_key_from_prefix_digest(
+                                    model_digest=self.model_digest,
+                                    layout_digest=self.layout_digest,
+                                    channel_kind="RecurrentState",
+                                    codec_id="Passthrough",
+                                    layer_group_id=lid,
+                                    prefix_digest=m_prefix_digest,
+                                    prefix_token_len=(last_ci + 1) * self.chunk_tokens,
+                                    cache_salt=req.cache_salt,
+                                    chunk_token_offset=last_ci * self.chunk_tokens,
+                                )
+                            )
+                            if m_pool_u8 is not None:
+                                s_off = slot_i * m_slot_bytes
+                                self._pack_recurrent_single_into_u8(
+                                    layer_cache,
+                                    src_block,
+                                    m_pool_u8[s_off : s_off + m_slot_bytes],
+                                )
+                            else:
+                                blob = self._pack_recurrent_blocks(layer_cache, [src_block])[0]
+                                if len(blob) < m_slot_bytes:
+                                    blob = blob + bytes(m_slot_bytes - len(blob))
+                                self._mamba_pool.write_slot(slot_i, blob)
+                            mspec: Dict[str, Any] = {
+                                "key": m_key,
+                                "channel": "RecurrentState",
+                                "pool_id": self._mamba_pool_id,
+                                "slot_ids": [slot_i],
+                                "layer_group_id": lid,
+                                "rope_offset": last_ci * self.chunk_tokens,
+                                "model_digest": md_wire,
+                            }
+                            if salt_list:
+                                mspec["cache_salt"] = salt_list
+                            m_transfers.append(mspec)
+                        if m_transfers:
+                            op_id = self.client.start_save(m_transfers)
+                            self._active_save_ops.append(op_id)
 
         # Save newly computed delta chunks for QSA Indexer compressed_key_cache layers 100% LOSSLESS.
         if self._indexer_layer_names and self._aux_pool is not None:
@@ -2834,6 +3502,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 self._save_attention_layer(lname, kv_layer, grp)
 
     def wait_for_save(self) -> Any:
+        self._drain_active_layer_load()
         try:
             self._save_unsaved_attention_layers_if_needed()
             self._saved_attn_layers_this_step.clear()

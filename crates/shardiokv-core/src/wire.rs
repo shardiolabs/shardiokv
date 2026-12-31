@@ -40,6 +40,11 @@ pub struct TransferSpec {
     /// Optional model digest for synchronous `PurgeScope::Model`.
     #[serde(default, deserialize_with = "crate::key::deserialize_digest32_compat")]
     pub model_digest: Digest32,
+    /// Optional byte offset inside `pool_id` (`Memfd` only) for direct compact `FP8M` copy-out
+    /// on `StartLoad` (skipping CPU FP8->BF16 decode so GPU clients can dequantize with ~2x less
+    /// PCIe bandwidth). Requires `CodecId::Fp8E4m3`; rejected on `StartSave` or non-FP8 chunks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_fp8_dst_offset: Option<u64>,
 }
 
 /// Control-plane requests sent over the authenticated UDS control socket.
@@ -221,6 +226,9 @@ pub enum WireResponse {
         /// True when this daemon accepts 64-char hex strings for `ChunkKey` and `model_digest`.
         #[serde(default)]
         hex_keys: bool,
+        /// True when this daemon supports `TransferSpec::raw_fp8_dst_offset` compact `FP8M` loads.
+        #[serde(default)]
+        raw_fp8_load: bool,
         /// Active retention mode when non-default (e.g. `memory_only`). Omitted under `standard`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retention: Option<RetentionMode>,
@@ -298,6 +306,7 @@ mod tests {
                 rope_offset: 0,
                 cache_salt: Vec::new(),
                 model_digest: md,
+                raw_fp8_dst_offset: None,
             }],
         };
         let arr_json = serde_json::to_string(&arr_req).unwrap();
