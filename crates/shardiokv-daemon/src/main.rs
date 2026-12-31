@@ -668,6 +668,7 @@ fn run_serve(args: &[String]) {
     let mut n_kv_heads: usize = 8;
     let mut slot_bytes: usize = 16 * 1024;
     let mut retention = RetentionMode::Standard;
+    let mut sparse_ram_mib: u64 = 0;
     let mut max_ttl_secs: Option<u64> = None;
     let mut allow_swap = false;
 
@@ -699,6 +700,10 @@ fn run_serve(args: &[String]) {
                 l2_max_mib = args.get(i).and_then(|s| s.parse().ok());
             }
             "--l2-durable" => l2_durable = true,
+            "--sparse-ram-mib" => {
+                i += 1;
+                sparse_ram_mib = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+            }
             "--peer-listen" => {
                 i += 1;
                 peer_listen = args.get(i).cloned();
@@ -910,6 +915,7 @@ fn run_serve(args: &[String]) {
         l2_dir,
         l2_max_bytes: l2_max_mib.map(|m| m * 1024 * 1024),
         l2_durable,
+        sparse_ram_tier_bytes: sparse_ram_mib * 1024 * 1024,
         retention,
         max_ttl: effective_max_ttl,
         allow_swap,

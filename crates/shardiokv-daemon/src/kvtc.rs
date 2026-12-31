@@ -206,7 +206,7 @@ impl KvtcCalibration {
         }
         let digest = *blake3::hash(bytes).as_bytes();
         let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        if version != 1 {
+        if version != 1 && version != 2 {
             return Err(CodecError::Backend(format!(
                 "unsupported .skvcalib version {version}"
             )));
@@ -215,6 +215,11 @@ impl KvtcCalibration {
         let n_kv_heads = u16::from_le_bytes(bytes[10..12].try_into().unwrap()) as usize;
         let head_dim = u16::from_le_bytes(bytes[12..14].try_into().unwrap()) as usize;
         let use_unrope = bytes[14] != 0;
+        let group_size = if version == 2 {
+            usize::from(bytes[15]).max(1)
+        } else {
+            1
+        };
         let rope_theta = f64::from_le_bytes(bytes[16..24].try_into().unwrap());
         let target_ratio = f32::from_le_bytes(bytes[24..28].try_into().unwrap());
         let d_cat = n_kv_heads * head_dim;
@@ -223,59 +228,151 @@ impl KvtcCalibration {
         let mut layers_k = Vec::with_capacity(n_layers);
         let mut layers_v = Vec::with_capacity(n_layers);
 
-        for _layer in 0..n_layers {
-            for is_v in 0..2 {
-                if pos + 2 > bytes.len() {
-                    return Err(CodecError::Backend("truncated layer header".into()));
-                }
-                let rank = u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
-                pos += 2;
-
-                let need = d_cat * 4 + rank * 4 + rank + d_cat * rank * 2;
-                if pos + need > bytes.len() {
-                    return Err(CodecError::Backend("truncated layer calibration".into()));
-                }
-
-                let mut mean = Vec::with_capacity(d_cat);
-                for _ in 0..d_cat {
-                    mean.push(f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()));
-                    pos += 4;
-                }
-                let mut stds = Vec::with_capacity(rank);
-                for _ in 0..rank {
-                    stds.push(f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()));
-                    pos += 4;
-                }
-                let bit_alloc = bytes[pos..pos + rank].to_vec();
-                pos += rank;
-
-                let mut basis = Vec::with_capacity(d_cat * rank);
-                for _ in 0..(d_cat * rank) {
-                    let bf = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
-                    basis.push(bf16_to_f32(bf));
+        if version == 1 {
+            for _layer in 0..n_layers {
+                for is_v in 0..2 {
+                    if pos + 2 > bytes.len() {
+                        return Err(CodecError::Backend("truncated layer header".into()));
+                    }
+                    let rank = u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
                     pos += 2;
-                }
-                let mut basis_t = vec![0.0f32; rank * d_cat];
-                for j in 0..d_cat {
-                    for c in 0..rank {
-                        basis_t[c * d_cat + j] = basis[j * rank + c];
+
+                    let need = d_cat * 4 + rank * 4 + rank + d_cat * rank * 2;
+                    if pos + need > bytes.len() {
+                        return Err(CodecError::Backend("truncated layer calibration".into()));
+                    }
+
+                    let mut mean = Vec::with_capacity(d_cat);
+                    for _ in 0..d_cat {
+                        mean.push(f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()));
+                        pos += 4;
+                    }
+                    let mut stds = Vec::with_capacity(rank);
+                    for _ in 0..rank {
+                        stds.push(f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()));
+                        pos += 4;
+                    }
+                    let bit_alloc = bytes[pos..pos + rank].to_vec();
+                    pos += rank;
+
+                    let mut basis = Vec::with_capacity(d_cat * rank);
+                    for _ in 0..(d_cat * rank) {
+                        let bf = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+                        basis.push(bf16_to_f32(bf));
+                        pos += 2;
+                    }
+                    let mut basis_t = vec![0.0f32; rank * d_cat];
+                    for j in 0..d_cat {
+                        for c in 0..rank {
+                            basis_t[c * d_cat + j] = basis[j * rank + c];
+                        }
+                    }
+
+                    let lp = LayerPca {
+                        d_cat,
+                        rank,
+                        mean,
+                        stds,
+                        bit_alloc,
+                        basis,
+                        basis_t,
+                    };
+                    if is_v == 0 {
+                        layers_k.push(lp);
+                    } else {
+                        layers_v.push(lp);
                     }
                 }
+            }
+        } else {
+            // Version 2: grouped shared PCA basis per `group_size` adjacent layers,
+            // paired with per-layer `(mean, stds, bit_alloc)`.
+            let mut g_start = 0usize;
+            while g_start < n_layers {
+                let g_end = (g_start + group_size).min(n_layers);
+                let g_len = g_end - g_start;
+                for is_v in 0..2 {
+                    if pos + 2 > bytes.len() {
+                        return Err(CodecError::Backend("truncated v2 group header".into()));
+                    }
+                    let rank = u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
+                    pos += 2;
 
-                let lp = LayerPca {
-                    d_cat,
-                    rank,
-                    mean,
-                    stds,
-                    bit_alloc,
-                    basis,
-                    basis_t,
-                };
-                if is_v == 0 {
-                    layers_k.push(lp);
-                } else {
-                    layers_v.push(lp);
+                    let basis_bytes = d_cat * rank * 2;
+                    let per_layer_bytes = d_cat * 4 + rank * 4 + rank;
+                    let need = basis_bytes + g_len * per_layer_bytes;
+                    if pos + need > bytes.len() {
+                        return Err(CodecError::Backend("truncated v2 group calibration".into()));
+                    }
+
+                    let mut shared_basis = Vec::with_capacity(d_cat * rank);
+                    for _ in 0..(d_cat * rank) {
+                        let bf = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+                        shared_basis.push(bf16_to_f32(bf));
+                        pos += 2;
+                    }
+                    let mut shared_basis_t = vec![0.0f32; rank * d_cat];
+                    for j in 0..d_cat {
+                        for c in 0..rank {
+                            shared_basis_t[c * d_cat + j] = shared_basis[j * rank + c];
+                        }
+                    }
+
+                    for _ in 0..g_len {
+                        let mut mean = Vec::with_capacity(d_cat);
+                        for _ in 0..d_cat {
+                            mean.push(f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()));
+                            pos += 4;
+                        }
+                        let mut stds = Vec::with_capacity(rank);
+                        for _ in 0..rank {
+                            stds.push(f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()));
+                            pos += 4;
+                        }
+                        let bit_alloc = bytes[pos..pos + rank].to_vec();
+                        pos += rank;
+
+                        // Prune zero-bit components per layer so per-layer encode/decode only
+                        // touches active components with zero wasted FLOPs.
+                        let active_cols: Vec<usize> = bit_alloc
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(c, &b)| if b > 0 { Some(c) } else { None })
+                            .collect();
+                        let eff_rank = active_cols.len();
+                        let mut eff_stds = Vec::with_capacity(eff_rank);
+                        let mut eff_bits = Vec::with_capacity(eff_rank);
+                        let mut eff_basis = Vec::with_capacity(d_cat * eff_rank);
+                        let mut eff_basis_t = Vec::with_capacity(eff_rank * d_cat);
+                        for &c in &active_cols {
+                            eff_stds.push(stds[c]);
+                            eff_bits.push(bit_alloc[c]);
+                            eff_basis_t
+                                .extend_from_slice(&shared_basis_t[c * d_cat..(c + 1) * d_cat]);
+                        }
+                        for j in 0..d_cat {
+                            for &c in &active_cols {
+                                eff_basis.push(shared_basis[j * rank + c]);
+                            }
+                        }
+
+                        let lp = LayerPca {
+                            d_cat,
+                            rank: eff_rank,
+                            mean,
+                            stds: eff_stds,
+                            bit_alloc: eff_bits,
+                            basis: eff_basis,
+                            basis_t: eff_basis_t,
+                        };
+                        if is_v == 0 {
+                            layers_k.push(lp);
+                        } else {
+                            layers_v.push(lp);
+                        }
+                    }
                 }
+                g_start = g_end;
             }
         }
 

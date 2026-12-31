@@ -141,6 +141,7 @@ class AttnGroupSpec:
     block_size: int
     layer_names: List[str]
     sliding_window: Optional[int] = None
+    sink_len: int = 0
     is_mla: bool = False
     is_draft: bool = False
     kv_dtype: str = "bf16"
@@ -216,6 +217,8 @@ def _normalize_dtype_tag(raw_dtype: Any, fallback: str = "bf16") -> str:
     if raw_dtype is None:
         return fallback
     s = str(raw_dtype).lower()
+    if "turboquant" in s or "ultraquant" in s or "octave" in s:
+        return "packed_u8"
     if "nvfp4" in s or "fp4" in s:
         return "nvfp4"
     if "fp8" in s or "float8" in s or "e4m3" in s or "e5m2" in s:
@@ -459,23 +462,43 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
                 sw_raw = getattr(spec, "sliding_window", None)
                 sliding_window = int(sw_raw) if (sw_raw is not None and int(sw_raw) > 0) else None
+                mgr_cfg = getattr(grp, "manager_config", None)
+                mgr_params = getattr(mgr_cfg, "params", None)
+                sink_raw = (
+                    getattr(spec, "sink_len", None)
+                    or getattr(mgr_params, "sink_len", None)
+                    or getattr(grp, "sink_len", None)
+                )
+                sink_len = int(sink_raw) if (sink_raw is not None and int(sink_raw) > 0) else 0
                 is_mla = ("mla" in spec_name) or bool(getattr(spec, "use_mla", False))
                 is_draft = all(_is_draft_layer_name(ln) for ln in attn_only)
                 g_kvh = int(getattr(spec, "num_kv_heads", hf_n_kv_heads))
                 g_hd = int(getattr(spec, "head_size", hf_head_dim))
+                state_cb_raw = getattr(spec, "state_content_bytes", None)
+                state_cb = int(state_cb_raw) if (state_cb_raw is not None and int(state_cb_raw) > 0) else None
                 g_dtype = _normalize_dtype_tag(getattr(spec, "dtype", None), default_kv_dtype)
                 if "nvfp4" in cache_kv_dtype_cfg.lower() and sliding_window is None:
                     g_dtype = "nvfp4"
-                elem_b = 1 if g_dtype in ("fp8", "nvfp4") else (4 if g_dtype == "fp32" else 2)
-                est_slot_bytes = (
-                    bs * g_hd * elem_b if is_mla else 2 * bs * max(1, g_kvh) * g_hd * elem_b
-                )
+                if state_cb is not None and (
+                    g_dtype == "packed_u8"
+                    or "uint8" in str(getattr(spec, "dtype", "")).lower()
+                    or "turboquant" in cache_kv_dtype_cfg.lower()
+                    or "ultraquant" in cache_kv_dtype_cfg.lower()
+                ):
+                    g_dtype = "packed_u8"
+                    est_slot_bytes = bs * max(1, g_kvh) * state_cb
+                else:
+                    elem_b = 1 if g_dtype in ("fp8", "nvfp4") else (4 if g_dtype == "fp32" else 2)
+                    est_slot_bytes = (
+                        bs * g_hd * elem_b if is_mla else 2 * bs * max(1, g_kvh) * g_hd * elem_b
+                    )
 
                 ag = AttnGroupSpec(
                     group_id=gid,
                     block_size=bs,
                     layer_names=attn_only,
                     sliding_window=sliding_window,
+                    sink_len=sink_len,
                     is_mla=is_mla,
                     is_draft=is_draft,
                     kv_dtype=g_dtype,
@@ -1270,11 +1293,16 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         return salt.encode("utf-8") if isinstance(salt, str) else bytes(salt)
 
     def _chunk_channel_for_group(self, chunk_idx: int, grp: Optional[AttnGroupSpec] = None) -> str:
-        """Keep chunk 0 verbatim (`SinkTailVerbatim`), and force lossless verbatim for FP8/NVFP4/MLA/SWA-mismatch."""
+        """Keep sink chunks verbatim (`SinkTailVerbatim`), and force lossless verbatim for FP8/NVFP4/MLA/SWA-mismatch."""
         if grp is not None and not grp.use_compressed:
             return "SinkTailVerbatim"
-        if not self._standalone and chunk_idx == 0:
-            return "SinkTailVerbatim"
+        if not self._standalone:
+            if chunk_idx == 0:
+                return "SinkTailVerbatim"
+            if grp is not None and grp.sink_len > 0 and self.chunk_tokens > 0:
+                sink_chunks = math.ceil(grp.sink_len / self.chunk_tokens)
+                if chunk_idx < sink_chunks:
+                    return "SinkTailVerbatim"
         return "AttentionKv"
 
     def _chunk_channel(self, chunk_idx: int) -> str:
@@ -1722,7 +1750,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         use_hex=use_hex,
                     )
                     win_chunks = max(1, math.ceil(swa_grp.sliding_window / self.chunk_tokens))
-                    hybrid_slices.append(("swa", win_chunks, len(hybrid_keys), ns))
+                    sink_chunks = (
+                        math.ceil(swa_grp.sink_len / self.chunk_tokens)
+                        if swa_grp.sink_len > 0
+                        else 0
+                    )
+                    hybrid_slices.append(("swa", (win_chunks, sink_chunks), len(hybrid_keys), ns))
                     hybrid_keys.extend(sk)
 
                 for _m_gid, _m_bs, m_lnames in self._mamba_groups:
@@ -1757,7 +1790,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     hybrid_slices.append(("indexer", None, len(hybrid_keys), ns))
                     hybrid_keys.extend(ik)
 
-                swa_constraints: List[Tuple[int, List[bool]]] = []
+                swa_constraints: List[Tuple[int, int, List[bool]]] = []
                 mamba_constraints: List[List[bool]] = []
                 indexer_present: Optional[List[bool]] = None
                 if hybrid_slices:
@@ -1771,7 +1804,8 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 for c in range(attn_matched)
                             ]
                         if kind == "swa":
-                            swa_constraints.append((int(meta_val), vec))
+                            win_c, sink_c = meta_val
+                            swa_constraints.append((int(win_c), int(sink_c), vec))
                         elif kind == "mamba":
                             mamba_constraints.append(vec)
                         elif kind == "indexer":
@@ -1791,7 +1825,8 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         continue
                     if any(
                         not all(sp[max(0, c - win_c) : c])
-                        for win_c, sp in swa_constraints
+                        or (sink_c > 0 and not all(sp[: min(c, sink_c)]))
+                        for win_c, sink_c, sp in swa_constraints
                     ):
                         continue
                     best_c = c

@@ -1,0 +1,182 @@
+"""E2E tests for Slice 3 sparse upgrades: L1-RAM-first tier, SparseQueryBlocksBatch, cross-layer hints, and zero-cat LSE."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+try:
+    import torch
+
+    _HAS_TORCH = True
+except Exception:
+    torch = None  # type: ignore[assignment]
+    _HAS_TORCH = False
+
+
+def _find_daemon_bin() -> Path | None:
+    root = Path(__file__).resolve().parents[2]
+    for profile in ("debug", "release"):
+        cand = root / "target" / profile / "shardiokv"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+@unittest.skipUnless(_HAS_TORCH, "PyTorch required for sparse E2E test")
+class TestSparseBatchRamTierAndHints(unittest.TestCase):
+    def _start_daemon(
+        self,
+        tmp_dir: Path,
+        *,
+        sparse_ram_mib: int,
+        codec: str = "fp8",
+        l2_dir: Path | None = None,
+    ) -> tuple[subprocess.Popen, Path, str]:
+        bin_path = _find_daemon_bin()
+        if bin_path is None:
+            self.skipTest("shardiokv binary not built")
+        sock = tmp_dir / "s.sock"
+        tok_file = tmp_dir / "launch.token"
+        tok_hex = "ab" * 32
+        tok_file.write_text(tok_hex, encoding="utf-8")
+        os.chmod(tok_file, 0o600)
+
+        cmd = [
+            str(bin_path),
+            "serve",
+            "--socket",
+            str(sock),
+            "--token-file",
+            str(tok_file),
+            "--codec",
+            codec,
+            "--l1-mib",
+            "64",
+            "--sparse-ram-mib",
+            str(sparse_ram_mib),
+            "--head-dim",
+            "64",
+            "--n-kv-heads",
+            "2",
+            "--slot-bytes",
+            str(2 * 2 * 16 * 64 * 2),
+        ]
+        if l2_dir is not None:
+            cmd.extend(["--l2-dir", str(l2_dir)])
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            if sock.exists():
+                break
+            if proc.poll() is not None:
+                err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+                raise RuntimeError(f"daemon exited early: {err}")
+            time.sleep(0.05)
+        self.assertTrue(sock.exists(), "daemon socket did not appear")
+        return proc, sock, tok_hex
+
+    def test_l1_ram_first_tier_and_batched_query_and_cross_layer_hints(self) -> None:
+        from shardiokv_vllm.hisparse_adapter import ShardioSparseOffloadClient
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            l2_dir = root / "l2"
+            l2_dir.mkdir(mode=0o700)
+            proc, sock, tok_hex = self._start_daemon(
+                root, sparse_ram_mib=16, codec="fp8", l2_dir=l2_dir
+            )
+            try:
+                client = ShardioSparseOffloadClient(
+                    socket_path=sock,
+                    launch_token_hex=tok_hex,
+                    model_id="test-sparse-batch",
+                    n_kv_heads=2,
+                    head_dim=64,
+                    tokens_per_block=16,
+                    max_staging_blocks=16,
+                    num_prefetch_banks=4,
+                    preferred_codec="Fp8E4m3",
+                )
+                try:
+                    torch.manual_seed(7)
+                    # Append 32 cold blocks across 4 concurrent sessions on layer 0 & layer 1
+                    n_blocks = 32
+                    needle_blocks = [5, 11, 19, 27]
+                    queries = []
+                    for s_idx, needle_b in enumerate(needle_blocks):
+                        kv = torch.randn((n_blocks, 2, 2, 16, 64), dtype=torch.bfloat16) * 0.1
+                        q_vec = torch.randn((2, 64), dtype=torch.float32)
+                        q_vec = q_vec / q_vec.norm(dim=-1, keepdim=True)
+                        # Plant strong needle in block `needle_b`
+                        kv[needle_b, 0, :, 4, :] = (q_vec * 6.0).to(torch.bfloat16)
+                        queries.append(q_vec)
+                        for lid in (0, 1):
+                            idx_n, _rb, _cb = client.append_cold_blocks(
+                                session_id=f"sess-{s_idx}",
+                                layer_id=lid,
+                                kv_blocks=kv,
+                                base_token_offset=64,
+                                cache_salt=f"salt-{s_idx}".encode(),
+                            )
+                            self.assertEqual(idx_n, n_blocks)
+
+                    # 1. Because `--sparse-ram-mib 16` easily fits these compressed blocks,
+                    #    ZERO `.sseg` files should have been spilled to L2 NVMe!
+                    sseg_files = list(l2_dir.rglob("*.sseg"))
+                    self.assertEqual(
+                        sseg_files,
+                        [],
+                        f"expected L1-RAM-first tier to avoid NVMe spill, found {sseg_files}",
+                    )
+
+                    # 2. Batched `SparseQueryBlocksBatch` across all 4 sessions in ONE RPC
+                    specs = [
+                        {
+                            "session_id": f"sess-{s_idx}",
+                            "layer_id": 0,
+                            "query": queries[s_idx],
+                            "top_ub": 4,
+                            "top_mid": 2,
+                            "expand_lo": 0,
+                            "expand_hi": 0,
+                            "max_blocks": 8,
+                            "cache_salt": f"salt-{s_idx}".encode(),
+                        }
+                        for s_idx in range(len(needle_blocks))
+                    ]
+                    batch_res = client.query_and_load_blocks_batch(specs)
+                    self.assertEqual(len(batch_res), 4)
+                    for s_idx, (resp, loaded) in enumerate(batch_res):
+                        self.assertIn(needle_blocks[s_idx], resp["selected_blocks"])
+                        self.assertEqual(loaded.shape[0], len(resp["selected_blocks"]))
+
+                    # 3. Cross-layer scout hints: pass explicit hint_blocks=[3, 29] to layer 1
+                    resp_hint, loaded_hint = client.query_and_load_blocks(
+                        session_id="sess-0",
+                        layer_id=1,
+                        query=queries[0],
+                        top_ub=2,
+                        top_mid=1,
+                        expand_lo=0,
+                        expand_hi=0,
+                        max_blocks=8,
+                        cache_salt=b"salt-0",
+                        hint_blocks=[3, 29],
+                    )
+                    self.assertIn(3, resp_hint["selected_blocks"])
+                    self.assertIn(29, resp_hint["selected_blocks"])
+                    self.assertEqual(loaded_hint.shape[0], len(resp_hint["selected_blocks"]))
+                finally:
+                    client.close()
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

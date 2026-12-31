@@ -31,6 +31,7 @@ import torch
 import torch.nn.functional as F
 
 from .hisparse_adapter import ShardioSparseOffloadClient
+from .lse_merge import triton_sparse_batched_decode
 from .sparse_cache import ShardioSparseCache, _repeat_kv
 from .sparse_guard import enforce_sparse_nope_guard
 
@@ -166,6 +167,7 @@ class ShardioSparseConfig:
     max_cold_blocks: int = 48
     refresh_interval: int = 8
     stagger_async_prefetch: bool = True
+    cross_layer_hints: bool = False
 
     @classmethod
     def from_env(cls) -> "ShardioSparseConfig":
@@ -180,6 +182,7 @@ class ShardioSparseConfig:
             max_cold_blocks=_env_int("SHARDIOKV_SPARSE_MAX_BLOCKS", 48, minimum=1),
             refresh_interval=_env_int("SHARDIOKV_SPARSE_REFRESH", 8, minimum=1),
             stagger_async_prefetch=_env_bool("SHARDIOKV_SPARSE_ASYNC", True),
+            cross_layer_hints=_env_bool("SHARDIOKV_SPARSE_CROSS_LAYER_HINTS", False),
         )
 
 
@@ -280,6 +283,7 @@ class ShardioSparseRuntime:
             max_cold_blocks=self.config.max_cold_blocks,
             refresh_interval=self.config.refresh_interval,
             stagger_async_prefetch=self.config.stagger_async_prefetch,
+            cross_layer_hints=self.config.cross_layer_hints,
             cache_salt=salt_bytes,
         )
         sess = _SlotSession(
@@ -304,6 +308,121 @@ class ShardioSparseRuntime:
                 # vLLM's CircularBufferManager recycled this slot for a brand-new request.
                 return self._reset_slot(slot_id)
         return sess
+
+    def batch_warm_cold_decode(
+        self,
+        *,
+        slot_ids: List[int],
+        q_starts: List[int],
+        seq_lens: List[int],
+        layer_idx: int,
+        query: torch.Tensor,
+    ) -> int:
+        """Coalesce cold-block initial loads across `B > 1` concurrent decode requests into ONE batch RPC."""
+        batch_specs: List[Dict[str, Any]] = []
+        targets: List[Tuple[_SlotSession, Any]] = []
+        is_first_sparse = self._first_sparse_layer_idx is None or layer_idx == self._first_sparse_layer_idx
+        for r in range(len(slot_ids)):
+            s, e = q_starts[r], q_starts[r + 1]
+            if (e - s) != 1 or slot_ids[r] <= 0:
+                continue
+            sess = self._sessions.get(slot_ids[r])
+            if sess is None:
+                continue
+            cache = sess.cache
+            if is_first_sparse and not sess.flushed_after_prefill:
+                cache.flush_excess_to_cold()
+                sess.flushed_after_prefill = True
+            lb = cache._layer(layer_idx)
+            if lb.evicted_tokens <= 0 or lb.cold_k is not None or lb.pending_prefetch_id is not None:
+                continue
+            n_kv_heads = int(lb.sink_k.shape[1]) if lb.sink_k is not None else self.n_kv_heads
+            q_bh = query[s:e].transpose(0, 1).unsqueeze(0)
+            q_probe = cache._build_kv_query(q_bh, n_kv_heads, token_index=-1)
+            batch_specs.append(
+                {
+                    "session_id": cache.session_id,
+                    "layer_id": layer_idx,
+                    "query": q_probe,
+                    "top_ub": cache.top_ub,
+                    "top_mid": cache.top_mid,
+                    "expand_lo": cache.expand_lo,
+                    "expand_hi": cache.expand_hi,
+                    "max_blocks": cache.max_cold_blocks,
+                    "cache_salt": cache.cache_salt,
+                    "hint_blocks": cache._scout_hint_blocks(layer_idx),
+                }
+            )
+            targets.append((sess, lb))
+
+        if len(batch_specs) < 2:
+            return 0
+        client = self._ensure_client()
+        results = client.query_and_load_blocks_batch(batch_specs, device=query.device)
+        for (sess, lb), (resp, loaded) in zip(targets, results):
+            sess.cache.total_queries += 1
+            sess.cache._apply_loaded_blocks(lb, resp, loaded, query.dtype)
+        return len(batch_specs)
+
+    def forward_decode_batch(
+        self,
+        *,
+        slot_ids: List[int],
+        seq_lens: List[int],
+        layer_idx: int,
+        query: torch.Tensor,  # [B, H_q, D]
+        key: torch.Tensor,    # [B, H_kv, D]
+        value: torch.Tensor,  # [B, H_kv, D]
+        scale: float,
+        out: torch.Tensor,    # [B, H_q, D]
+    ) -> None:
+        """Batched pure-decode fast path: zero-cat rolling append + ONE Triton 3-zone decode kernel."""
+        if self._first_layer_idx is None:
+            self._first_layer_idx = layer_idx
+        if self._first_sparse_layer_idx is None:
+            self._first_sparse_layer_idx = layer_idx
+        is_first_sparse = layer_idx == self._first_sparse_layer_idx
+        num_reqs = len(slot_ids)
+        q_starts = list(range(num_reqs + 1))
+
+        # 1. Coalesce initial cold loads across all B requests into ONE `SparseQueryBlocksBatch` RPC.
+        if num_reqs > 1:
+            self.batch_warm_cold_decode(
+                slot_ids=slot_ids,
+                q_starts=q_starts,
+                seq_lens=seq_lens,
+                layer_idx=layer_idx,
+                query=query,
+            )
+
+        # 2. Append 1 decode token in-place per slot (zero `torch.cat`) & drive staggered async prefetch.
+        zones_per_req = []
+        for r in range(num_reqs):
+            past_len = max(0, int(seq_lens[r]) - 1)
+            sess = self._get_or_create_session(slot_ids[r], layer_idx, past_len)
+            cache = sess.cache
+            if is_first_sparse and not sess.flushed_after_prefill:
+                cache.flush_excess_to_cold()
+                sess.flushed_after_prefill = True
+            k_bh = key[r : r + 1].transpose(0, 1).unsqueeze(0)
+            v_bh = value[r : r + 1].transpose(0, 1).unsqueeze(0)
+            cache.update(k_bh, v_bh, layer_idx)
+            q_bh = query[r : r + 1].transpose(0, 1).unsqueeze(0)
+            lb = cache.step_decode_prefetch(
+                layer_idx=layer_idx,
+                query_states=q_bh,
+                is_first_layer=is_first_sparse,
+            )
+            zones_per_req.append((lb.sink_k, lb.sink_v, lb.cold_k, lb.cold_v, lb.recent_k, lb.recent_v))
+
+        # 3. Execute ALL B requests across `[sink | cold | recent]` in ONE Triton GPU kernel launch!
+        triton_sparse_batched_decode(
+            query[:num_reqs],
+            zones_per_req,
+            num_kv_heads=self.n_kv_heads,
+            scale=scale,
+            out=out[:num_reqs],
+        )
 
     def _forward_swa_layer(
         self,
@@ -710,6 +829,37 @@ class ShardioSparseAttentionImpl(AttentionImpl):
         q_starts = attn_metadata.query_start_loc_cpu
         seq_lens = attn_metadata.seq_lens_cpu
         slot_ids = attn_metadata.slot_ids_cpu
+
+        # Batched pure-decode GPU fast path: ONE Triton 3-zone kernel launch for all B requests!
+        is_pure_decode = (
+            self.sliding_window is None
+            and attn_metadata.max_query_len == 1
+            and attn_metadata.num_reqs > 0
+            and attn_metadata.num_actual_tokens == attn_metadata.num_reqs
+            and all(sid > 0 for sid in slot_ids)
+        )
+        if is_pure_decode:
+            runtime.forward_decode_batch(
+                slot_ids=slot_ids,
+                seq_lens=seq_lens,
+                layer_idx=layer_idx,
+                query=query[: attn_metadata.num_actual_tokens],
+                key=key[: attn_metadata.num_actual_tokens],
+                value=value[: attn_metadata.num_actual_tokens],
+                scale=self.scale,
+                out=output[: attn_metadata.num_actual_tokens],
+            )
+            return output
+
+        # Mixed prefill + decode batch: coalesce any decode cold loads into ONE batch RPC.
+        if self.sliding_window is None and attn_metadata.num_reqs > 1:
+            runtime.batch_warm_cold_decode(
+                slot_ids=slot_ids,
+                q_starts=q_starts,
+                seq_lens=seq_lens,
+                layer_idx=layer_idx,
+                query=query,
+            )
 
         for r in range(attn_metadata.num_reqs):
             s = q_starts[r]

@@ -13,6 +13,6 @@ pub use key::{
     MAX_CACHE_SALT_BYTES, RetentionMode, SCHEMA_VERSION, chain_prefix_hash,
 };
 pub use wire::{
-    NodePrefixMatch, PROTOCOL_VERSION, PoolKind, PurgeScope, ShardioKvMetrics, TransferSpec,
-    WireRequest, WireResponse,
+    NodePrefixMatch, PROTOCOL_VERSION, PoolKind, PurgeScope, ShardioKvMetrics,
+    SparseBatchQueryItem, SparseBatchQueryResult, TransferSpec, WireRequest, WireResponse,
 };

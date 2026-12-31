@@ -138,6 +138,8 @@ pub struct DaemonConfig {
     pub l2_max_bytes: Option<u64>,
     /// Persist L2 `.skv` files + atomic manifest across restarts (requires `l2_dir.is_some()`).
     pub l2_durable: bool,
+    /// Optional L1-RAM-first compressed cold tier for `--sparse` (0 = direct NVMe when `l2_dir` is set).
+    pub sparse_ram_tier_bytes: u64,
     pub retention: RetentionMode,
     /// Optional maximum chunk lifetime. Defaults to 1800s under `RetentionMode::MemoryOnly`.
     pub max_ttl: Option<Duration>,
@@ -767,7 +769,8 @@ impl ShardioKvServer {
             cfg.l1_capacity_bytes,
             cfg.l2_max_bytes,
             cfg.per_salt_quota_bytes,
-        );
+        )
+        .with_ram_tier_bytes(cfg.sparse_ram_tier_bytes);
         let peer_listen_opt = cfg.peer_listen.clone();
         let shared = Arc::new(SharedDaemon {
             cfg,
@@ -2129,6 +2132,7 @@ fn dispatch(
             pool_id,
             dst_slot_ids,
             cache_salt,
+            hint_blocks,
         } => {
             if shared.cfg.retention == RetentionMode::MemoryOnly {
                 return WireResponse::Error {
@@ -2149,7 +2153,17 @@ fn dispatch(
                 expand_hi,
                 pool_id,
                 &dst_slot_ids,
+                &hint_blocks,
             )
+        }
+        WireRequest::SparseQueryBlocksBatch { queries } => {
+            if shared.cfg.retention == RetentionMode::MemoryOnly {
+                return WireResponse::Error {
+                    code: "sparse_forbidden".into(),
+                    message: "retention: memory-only forbids sparse KV RPCs".into(),
+                };
+            }
+            run_sparse_query_batch_and_scatter(shared, conn_id, &queries)
         }
         WireRequest::SparsePrefetchStart {
             prefetch_id,
@@ -2163,6 +2177,7 @@ fn dispatch(
             pool_id,
             dst_slot_ids,
             cache_salt,
+            hint_blocks,
         } => {
             if shared.cfg.retention == RetentionMode::MemoryOnly {
                 return WireResponse::Error {
@@ -2191,6 +2206,7 @@ fn dispatch(
                     expand_hi,
                     pool_id,
                     &dst_slot_ids,
+                    &hint_blocks,
                 );
                 let (lock, cvar) = &sh.prefetches;
                 let mut tr = lock.lock().unwrap();
@@ -2268,6 +2284,7 @@ fn run_sparse_query_and_scatter(
     expand_hi: i32,
     pool_id: u32,
     dst_slot_ids: &[u32],
+    hint_blocks: &[u32],
 ) -> WireResponse {
     // 1. Hold state mutex only for the microseconds-scale 2-level Super-Box + DC-Box scan.
     let plan = {
@@ -2278,7 +2295,7 @@ fn run_sparse_query_and_scatter(
                 message: format!("pool {pool_id} not registered"),
             };
         }
-        match st.sparse.plan_query(
+        match st.sparse.plan_query_with_hints(
             session_id,
             cache_salt,
             layer_id,
@@ -2288,6 +2305,7 @@ fn run_sparse_query_and_scatter(
             expand_lo,
             expand_hi,
             dst_slot_ids.len(),
+            hint_blocks,
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -2345,6 +2363,106 @@ fn run_sparse_query_and_scatter(
     }
 }
 
+fn run_sparse_query_batch_and_scatter(
+    shared: &Arc<SharedDaemon>,
+    conn_id: u64,
+    queries: &[shardiokv_core::SparseBatchQueryItem],
+) -> WireResponse {
+    if queries.is_empty() {
+        return WireResponse::SparseQueryBlocksBatchAck {
+            results: Vec::new(),
+        };
+    }
+
+    // 1. Plan ALL queries under ONE state lock acquisition.
+    let plans: Vec<_> = {
+        let st = shared.state.lock().unwrap();
+        let mut out = Vec::with_capacity(queries.len());
+        for q in queries {
+            if !st.pools.contains_key(&(conn_id, q.pool_id)) {
+                return WireResponse::Error {
+                    code: "unknown_pool".into(),
+                    message: format!("pool {} not registered", q.pool_id),
+                };
+            }
+            match st.sparse.plan_query_with_hints(
+                &q.session_id,
+                &q.cache_salt,
+                q.layer_id,
+                &q.query,
+                q.top_ub,
+                q.top_mid,
+                q.expand_lo,
+                q.expand_hi,
+                q.dst_slot_ids.len(),
+                &q.hint_blocks,
+            ) {
+                Ok(p) => out.push(p),
+                Err(e) => {
+                    return WireResponse::Error {
+                        code: "sparse_query_failed".into(),
+                        message: e.to_string(),
+                    };
+                }
+            }
+        }
+        out
+    };
+
+    // 2. Execute ALL queries' RAM/NVMe decodes concurrently on Rayon with zero lock contention.
+    let kvtc_ref = shared.kvtc.as_ref();
+    let outputs: Result<Vec<_>, _> = plans
+        .into_par_iter()
+        .map(|plan| execute_sparse_decode_plan(plan, kvtc_ref))
+        .collect();
+    let outputs = match outputs {
+        Ok(v) => v,
+        Err(e) => {
+            return WireResponse::Error {
+                code: "sparse_query_failed".into(),
+                message: e.to_string(),
+            };
+        }
+    };
+
+    // 3. Re-lock once to scatter all decoded blocks into each query's dst_slot_ids.
+    let mut st = shared.state.lock().unwrap();
+    let mut results = Vec::with_capacity(outputs.len());
+    for (q, qout) in queries.iter().zip(outputs) {
+        let Some(reg) = st.pools.get_mut(&(conn_id, q.pool_id)) else {
+            return WireResponse::Error {
+                code: "unknown_pool".into(),
+                message: format!("pool {} not registered", q.pool_id),
+            };
+        };
+        let slot_bytes = reg.slot_bytes.unwrap_or(shared.cfg.slot_bytes);
+        let mut bytes_loaded = 0u64;
+        for (raw, &slot) in qout.decoded_blocks.iter().zip(q.dst_slot_ids.iter()) {
+            if let Err(e) = reg.pool.scatter_slots(&[slot], slot_bytes, raw) {
+                return WireResponse::Error {
+                    code: "scatter_failed".into(),
+                    message: e.to_string(),
+                };
+            }
+            bytes_loaded += raw.len() as u64;
+        }
+        let prune_ratio = if qout.total_blocks == 0 {
+            0.0
+        } else {
+            1.0 - (qout.selected_blocks.len() as f32 / qout.total_blocks as f32)
+        };
+        results.push(shardiokv_core::SparseBatchQueryResult {
+            total_blocks: qout.total_blocks,
+            selected_blocks: qout.selected_blocks,
+            token_spans: qout.token_spans,
+            prune_ratio,
+            bytes_loaded,
+        });
+    }
+
+    WireResponse::SparseQueryBlocksBatchAck { results }
+}
+
 fn send_resp(stream: &UnixStream, resp: &WireResponse) -> io::Result<()> {
     let bytes = serde_json::to_vec(resp).map_err(io::Error::other)?;
     send_frame_with_fd(stream, &bytes, None)
@@ -2391,6 +2509,7 @@ mod tests {
             l2_dir: l2,
             l2_max_bytes: None,
             l2_durable: false,
+            sparse_ram_tier_bytes: 0,
             retention: RetentionMode::Standard,
             max_ttl: None,
             allow_swap: false,

@@ -144,6 +144,10 @@ pub struct SparseSessionStore {
     default_n_kv_heads: usize,
     l2_dir: Option<PathBuf>,
     max_ram_bytes: u64,
+    /// Optional L1-RAM-first budget for compressed sparse cold blocks: when `> 0`, cold blocks
+    /// stay in host RAM while `used_ram_bytes + batch_bytes <= ram_tier_bytes` and only spill to
+    /// `.sseg` NVMe once this RAM tier is full. `0` preserves direct NVMe spillover when `l2_dir` is set.
+    ram_tier_bytes: u64,
     max_disk_bytes: Option<u64>,
     per_salt_quota_bytes: Option<u64>,
     used_ram_bytes: u64,
@@ -181,6 +185,7 @@ impl SparseSessionStore {
             default_n_kv_heads: n_kv_heads,
             l2_dir,
             max_ram_bytes: max_ram_bytes.max(1024 * 1024),
+            ram_tier_bytes: 0,
             max_disk_bytes,
             per_salt_quota_bytes,
             used_ram_bytes: 0,
@@ -189,6 +194,15 @@ impl SparseSessionStore {
             lru_order: VecDeque::new(),
             layers: HashMap::new(),
         }
+    }
+
+    /// Enable an L1-RAM-first compressed cold tier of `ram_tier_bytes` before spilling to NVMe `.sseg`.
+    pub fn with_ram_tier_bytes(mut self, ram_tier_bytes: u64) -> Self {
+        self.ram_tier_bytes = ram_tier_bytes;
+        if ram_tier_bytes > self.max_ram_bytes {
+            self.max_ram_bytes = ram_tier_bytes;
+        }
+        self
     }
 
     /// Appends one or more cold KV blocks (`[2, H, T_blk, D]` BF16 each), indexes Keys per KV head
@@ -269,16 +283,18 @@ impl SparseSessionStore {
             .sum();
         let index_overhead_bytes: u64 =
             (prepared.len() as u64) * ((2 * dim + 32 * eff_n_kv_heads) as u64);
-        let batch_ram_bytes = if self.l2_dir.is_some() {
-            index_overhead_bytes
-        } else {
+        // Keep compressed blocks in L1 host RAM when no L2 disk dir is configured OR when an
+        // explicit L1-RAM-first sparse tier (`ram_tier_bytes > 0`) still has headroom.
+        let keep_in_ram = self.l2_dir.is_none()
+            || (self.ram_tier_bytes > 0
+                && self.used_ram_bytes + index_overhead_bytes + batch_comp_bytes
+                    <= self.ram_tier_bytes);
+        let batch_ram_bytes = if keep_in_ram {
             batch_comp_bytes + index_overhead_bytes
-        };
-        let batch_disk_bytes = if self.l2_dir.is_some() {
-            batch_comp_bytes
         } else {
-            0
+            index_overhead_bytes
         };
+        let batch_disk_bytes = if keep_in_ram { 0 } else { batch_comp_bytes };
 
         // Enforce per-salt quota and global RAM/disk budgets by evicting oldest other layers.
         if let Some(quota) = self.per_salt_quota_bytes {
@@ -324,7 +340,7 @@ impl SparseSessionStore {
 
         let is_new = !self.layers.contains_key(&skey);
         if is_new {
-            let (segment_path, segment_file) = if let Some(dir) = &self.l2_dir {
+            let (segment_path, segment_file) = if !keep_in_ram && let Some(dir) = &self.l2_dir {
                 let sdir = dir.join(format!("sparse_{:02x}{:02x}", salt_hash[0], salt_hash[1]));
                 fs::create_dir_all(&sdir).map_err(|e| CodecError::Backend(e.to_string()))?;
                 #[cfg(unix)]
@@ -373,13 +389,37 @@ impl SparseSessionStore {
         }
 
         let state = self.layers.get_mut(&skey).expect("just inserted");
+        // Lazily open the `.sseg` spillover segment when an L1-RAM-first layer first overflows into NVMe.
+        if !keep_in_ram
+            && state.segment_file.is_none()
+            && let Some(dir) = &self.l2_dir
+        {
+            let sdir = dir.join(format!("sparse_{:02x}{:02x}", salt_hash[0], salt_hash[1]));
+            fs::create_dir_all(&sdir).map_err(|e| CodecError::Backend(e.to_string()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&sdir, fs::Permissions::from_mode(0o700));
+            }
+            let seg_p = sdir.join(format!("{sess_prefix}_l{layer_id}.sseg"));
+            let f = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&seg_p)
+                .map_err(|e| CodecError::Backend(e.to_string()))?;
+            state.segment_path = Some(seg_p);
+            state.segment_file = Some(Arc::new(f));
+        }
         let mut total_raw = 0u64;
         let mut total_comp = 0u64;
         let mut indexed = 0u32;
 
-        // If L2 NVMe is active, pack the entire batch into ONE contiguous write to the layer's
+        // If spilling to L2 NVMe, pack the entire batch into ONE contiguous write to the layer's
         // segment file and immediately advise the kernel `POSIX_FADV_DONTNEED` (0 permanent page cache).
-        let use_disk = state.segment_file.is_some();
+        let use_disk = !keep_in_ram && state.segment_file.is_some();
         let batch_start_offset = state.segment_write_pos;
         let mut packed_write = if use_disk {
             Vec::with_capacity(batch_comp_bytes as usize)
@@ -453,7 +493,8 @@ impl SparseSessionStore {
     }
 
     /// Runs per-KV-head 2-level `Super-Box (B=64)` + `DC-Box (B=16)` scan + O(log N) cross-block
-    /// span expansion and returns a lock-free [`SparseQueryPlan`] ready for parallel NVMe `pread`.
+    /// span expansion (plus optional cross-layer `hint_blocks`) and returns a lock-free
+    /// [`SparseQueryPlan`] ready for parallel decode.
     #[allow(clippy::too_many_arguments)]
     pub fn plan_query(
         &self,
@@ -466,6 +507,34 @@ impl SparseSessionStore {
         expand_lo: i32,
         expand_hi: i32,
         max_blocks: usize,
+    ) -> Result<SparseQueryPlan, CodecError> {
+        self.plan_query_with_hints(
+            session_id,
+            cache_salt,
+            layer_id,
+            query,
+            top_ub,
+            top_mid,
+            expand_lo,
+            expand_hi,
+            max_blocks,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_query_with_hints(
+        &self,
+        session_id: &str,
+        cache_salt: &[u8],
+        layer_id: u16,
+        query: &[f32],
+        top_ub: usize,
+        top_mid: usize,
+        expand_lo: i32,
+        expand_hi: i32,
+        max_blocks: usize,
+        hint_blocks: &[u32],
     ) -> Result<SparseQueryPlan, CodecError> {
         let salt_hash = *blake3::hash(cache_salt).as_bytes();
         let skey = SparseLayerKey {
@@ -567,6 +636,16 @@ impl SparseSessionStore {
                 if seen.insert(bidx) {
                     selected.push(bidx as u32);
                 }
+            }
+        }
+        // Union any valid cross-layer scout block-ID hints within remaining capacity.
+        for &hb in hint_blocks {
+            if selected.len() >= max_blocks {
+                break;
+            }
+            let bidx = hb as usize;
+            if bidx < state.blocks.len() && seen.insert(bidx) {
+                selected.push(hb);
             }
         }
         // Preserve chronological token order so downstream attention sees monotonic RoPE positions.

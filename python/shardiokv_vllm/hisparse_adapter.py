@@ -238,6 +238,7 @@ class ShardioSparseOffloadClient:
         expand_hi: int = 4,
         max_blocks: int = 16,
         cache_salt: bytes = b"",
+        hint_blocks: Optional[Sequence[int]] = None,
         device: Optional[torch.device] = None,
     ) -> Tuple[Dict[str, Any], torch.Tensor]:
         """Prunes cold blocks via `DC-Box` (`UB U Midpoint`) and decodes only surviving blocks."""
@@ -254,6 +255,7 @@ class ShardioSparseOffloadClient:
             pool_id=self._pool_id,
             dst_slot_ids=dst_slots,
             cache_salt=cache_salt,
+            hint_blocks=hint_blocks,
         )
         n_sel = len(resp["selected_blocks"])
         if n_sel == 0:
@@ -271,6 +273,80 @@ class ShardioSparseOffloadClient:
         if device is not None:
             tensor = tensor.to(device)
         return resp, tensor
+
+    def query_and_load_blocks_batch(
+        self,
+        batch_specs: Sequence[Dict[str, Any]],
+        *,
+        device: Optional[torch.device] = None,
+    ) -> List[Tuple[Dict[str, Any], torch.Tensor]]:
+        """Batch N concurrent requests' sparse cold queries into ONE UDS round-trip + Rayon decode.
+
+        Each item in `batch_specs` contains: `session_id`, `layer_id`, `query`, `top_ub`,
+        `top_mid`, `expand_lo`, `expand_hi`, `max_blocks`, optional `cache_salt`, `hint_blocks`.
+        """
+        if not batch_specs:
+            return []
+        # Partition Bank 0 (and temporarily borrow any free prefetch banks) across sub-batches
+        # so every item in a batch RPC receives disjoint `dst_slot_ids` in `self._pool`.
+        avail_banks = [0] + list(self._free_prefetch_banks)
+        results_all: List[Tuple[Dict[str, Any], torch.Tensor]] = []
+        idx = 0
+        total = len(batch_specs)
+        while idx < total:
+            sub_items: List[Dict[str, Any]] = []
+            sub_slot_lists: List[List[int]] = []
+            for bank_id in avail_banks:
+                if idx >= total:
+                    break
+                spec = batch_specs[idx]
+                idx += 1
+                max_b = min(int(spec.get("max_blocks", 16)), self.max_staging_blocks)
+                base = bank_id * self.max_staging_blocks
+                dst_slots = [base + i for i in range(max_b)]
+                sub_slot_lists.append(dst_slots)
+                q_t = spec["query"]
+                q_flat = (
+                    q_t.detach().cpu().float().reshape(-1).tolist()
+                    if hasattr(q_t, "detach")
+                    else [float(x) for x in q_t]
+                )
+                item: Dict[str, Any] = {
+                    "session_id": str(spec["session_id"]),
+                    "layer_id": int(spec["layer_id"]),
+                    "query": q_flat,
+                    "top_ub": int(spec.get("top_ub", 4)),
+                    "top_mid": int(spec.get("top_mid", 2)),
+                    "expand_lo": int(spec.get("expand_lo", -1)),
+                    "expand_hi": int(spec.get("expand_hi", 4)),
+                    "pool_id": self._pool_id,
+                    "dst_slot_ids": dst_slots,
+                    "cache_salt": list(spec.get("cache_salt", b"")),
+                }
+                hints = spec.get("hint_blocks")
+                if hints:
+                    item["hint_blocks"] = [int(b) for b in hints]
+                sub_items.append(item)
+
+            resps = self.client.sparse_query_blocks_batch(sub_items)
+            for resp, dst_slots in zip(resps, sub_slot_lists):
+                n_sel = len(resp["selected_blocks"])
+                if n_sel == 0:
+                    empty = torch.empty(
+                        (0, 2, self.n_kv_heads, self.tokens_per_block, self.head_dim),
+                        dtype=torch.bfloat16,
+                        device=device or torch.device("cpu"),
+                    )
+                    results_all.append((resp, empty))
+                else:
+                    raw_cat = b"".join(self._pool.read_slot(dst_slots[i]) for i in range(n_sel))
+                    tensor = torch.frombuffer(bytearray(raw_cat), dtype=torch.bfloat16).reshape(
+                        n_sel, 2, self.n_kv_heads, self.tokens_per_block, self.head_dim
+                    )
+                    if device is not None:
+                        tensor = tensor.to(device)
+                    results_all.append((resp, tensor))
+        return results_all
 
     def query_into_vllm_scratch(
         self,
@@ -330,6 +406,7 @@ class ShardioSparseOffloadClient:
         expand_hi: int = 4,
         max_blocks: int = 16,
         cache_salt: bytes = b"",
+        hint_blocks: Optional[Sequence[int]] = None,
     ) -> int:
         """Launches a non-blocking NVMe prefetch into a dedicated free `memfd` staging bank.
 
@@ -359,6 +436,7 @@ class ShardioSparseOffloadClient:
                 pool_id=self._pool_id,
                 dst_slot_ids=dst_slots,
                 cache_salt=cache_salt,
+                hint_blocks=hint_blocks,
             )
         except Exception:
             self._free_prefetch_banks.append(bank_id)

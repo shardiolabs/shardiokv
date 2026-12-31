@@ -146,14 +146,33 @@ class LayerPcaCalib:
 
 
 class KvtcPerLayerCalibrator:
-    """Per-layer PCA + DP bit allocation calibrator for `shardiokv-daemon --codec kvtc`."""
+    """Per-layer or cross-layer grouped PCA + DP bit allocation calibrator for `shardiokv-daemon --codec kvtc`.
 
-    def __init__(self, target_ratio: float = 16.0, use_unrope: bool = True):
+    - `group_size == 1`: independent per-layer PCA + per-layer DP bit allocation (`.skvcalib` v1).
+    - `group_size > 1, shared_basis=False`: per-layer PCA with **joint cross-layer DP bit allocation**
+      across each group of `group_size` adjacent layers (`.skvcalib` v1, reallocating bits from
+      low-variance redundant layers to high-variance anchor layers).
+    - `group_size > 1, shared_basis=True`: shared pooled PCA basis per group of `group_size` layers
+      with per-layer means/stds and joint DP bit allocation (`.skvcalib` v2, ~`group_size`x smaller
+      calibration artifact).
+    """
+
+    def __init__(
+        self,
+        target_ratio: float = 16.0,
+        use_unrope: bool = True,
+        group_size: int = 1,
+        shared_basis: bool = False,
+    ):
         self.target_ratio = float(target_ratio)
         self.use_unrope = bool(use_unrope)
+        self.group_size = max(1, int(group_size))
+        self.shared_basis = bool(shared_basis) and self.group_size > 1
         self.target_avg_bits = 16.0 / self.target_ratio
         self.calib_k: List[LayerPcaCalib] = []
         self.calib_v: List[LayerPcaCalib] = []
+        self.group_bases_k: List[Any] = []
+        self.group_bases_v: List[Any] = []
 
     def calibrate(
         self,
@@ -170,40 +189,129 @@ class KvtcPerLayerCalibrator:
         d_cat = n_kv_heads * head_dim
         self.calib_k.clear()
         self.calib_v.clear()
+        self.group_bases_k.clear()
+        self.group_bases_v.clear()
 
-        for layer in range(n_layers):
-            for is_v, store in ((0, self.calib_k), (1, self.calib_v)):
-                x = calib_kv[layer, is_v].float()
-                if is_v == 0 and self.use_unrope and cos is not None and sin is not None:
-                    x = unapply_rope(x, cos, sin)
-                mat = x.permute(1, 0, 2).reshape(seq_len, d_cat)
-                mean = mat.mean(dim=0)
-                centered = mat - mean
-                cov = (centered.T @ centered) / max(seq_len - 1, 1)
-                eigvals, eigvecs = torch.linalg.eigh(cov)
-                idx = torch.argsort(eigvals, descending=True)
-                eigvals = eigvals[idx].clamp(min=1e-12)
-                eigvecs = eigvecs[:, idx]
+        g_sz = self.group_size
+        for g_start in range(0, n_layers, g_sz):
+            g_end = min(n_layers, g_start + g_sz)
+            g_len = g_end - g_start
+            for is_v, store, g_bases in (
+                (0, self.calib_k, self.group_bases_k),
+                (1, self.calib_v, self.group_bases_v),
+            ):
+                mats = []
+                means = []
+                for layer in range(g_start, g_end):
+                    x = calib_kv[layer, is_v].float()
+                    if is_v == 0 and self.use_unrope and cos is not None and sin is not None:
+                        x = unapply_rope(x, cos, sin)
+                    mat = x.permute(1, 0, 2).reshape(seq_len, d_cat)
+                    mean = mat.mean(dim=0)
+                    mats.append(mat - mean)
+                    means.append(mean)
 
-                bits_full = allocate_bits_dp(eigvals.cpu().numpy(), self.target_avg_bits)
-                kept = bits_full > 0
-                r = int(kept.sum())
-                if r == 0:
-                    kept[0] = True
-                    bits_full[0] = 2
-                    r = 1
-                basis = eigvecs[:, :r].contiguous().to(device)
-                stds = torch.sqrt(eigvals[:r]).contiguous().to(device)
-                bit_alloc = bits_full[:r].astype(np.int32)
-                store.append(
-                    LayerPcaCalib(
-                        mean=mean,
-                        basis=basis,
-                        stds=stds,
-                        bit_alloc=bit_alloc,
-                        full_dim=d_cat,
+                if self.shared_basis and g_len > 1:
+                    # Pooled covariance across all layers in the group -> one shared orthonormal basis.
+                    cov_sum = torch.zeros((d_cat, d_cat), dtype=torch.float32, device=device)
+                    for centered in mats:
+                        cov_sum += (centered.T @ centered) / max(seq_len - 1, 1)
+                    cov_pool = cov_sum / float(g_len)
+                    eigvals_g, eigvecs_g = torch.linalg.eigh(cov_pool)
+                    order = torch.argsort(eigvals_g, descending=True)
+                    eigvecs_g = eigvecs_g[:, order]
+
+                    # Per-layer variances along the shared basis directions, then joint cross-layer DP.
+                    layer_vars = []
+                    for centered in mats:
+                        proj = centered @ eigvecs_g
+                        lv = (proj * proj).mean(dim=0).clamp(min=1e-12)
+                        layer_vars.append(lv)
+                    stacked_vars = torch.cat(layer_vars, dim=0).cpu().numpy()
+                    bits_joint = allocate_bits_dp(stacked_vars, self.target_avg_bits)
+                    layer_bits = [bits_joint[i * d_cat : (i + 1) * d_cat] for i in range(g_len)]
+
+                    # Find max active component index across the group for compact shared basis.
+                    max_r = 1
+                    for lb in layer_bits:
+                        nz = np.nonzero(lb > 0)[0]
+                        if len(nz) > 0:
+                            max_r = max(max_r, int(nz[-1]) + 1)
+                    shared_basis_t = eigvecs_g[:, :max_r].contiguous().to(device)
+                    g_bases.append(shared_basis_t)
+
+                    for i in range(g_len):
+                        lb = layer_bits[i][:max_r].copy()
+                        if int((lb > 0).sum()) == 0:
+                            lb[0] = 2
+                        stds_l = torch.sqrt(layer_vars[i][:max_r]).contiguous().to(device)
+                        store.append(
+                            LayerPcaCalib(
+                                mean=means[i],
+                                basis=shared_basis_t,
+                                stds=stds_l,
+                                bit_alloc=lb.astype(np.int32),
+                                full_dim=d_cat,
+                            )
+                        )
+                elif g_len > 1:
+                    # Per-layer PCA bases with JOINT cross-layer DP bit allocation across the group!
+                    per_eigs = []
+                    per_vecs = []
+                    for centered in mats:
+                        cov = (centered.T @ centered) / max(seq_len - 1, 1)
+                        ev, evec = torch.linalg.eigh(cov)
+                        order = torch.argsort(ev, descending=True)
+                        per_eigs.append(ev[order].clamp(min=1e-12))
+                        per_vecs.append(evec[:, order])
+                    stacked_ev = torch.cat(per_eigs, dim=0).cpu().numpy()
+                    bits_joint = allocate_bits_dp(stacked_ev, self.target_avg_bits)
+                    for i in range(g_len):
+                        bits_full = bits_joint[i * d_cat : (i + 1) * d_cat].copy()
+                        kept = bits_full > 0
+                        r = int(kept.sum())
+                        if r == 0:
+                            kept[0] = True
+                            bits_full[0] = 2
+                            r = 1
+                        basis = per_vecs[i][:, :r].contiguous().to(device)
+                        stds = torch.sqrt(per_eigs[i][:r]).contiguous().to(device)
+                        store.append(
+                            LayerPcaCalib(
+                                mean=means[i],
+                                basis=basis,
+                                stds=stds,
+                                bit_alloc=bits_full[:r].astype(np.int32),
+                                full_dim=d_cat,
+                            )
+                        )
+                else:
+                    centered = mats[0]
+                    cov = (centered.T @ centered) / max(seq_len - 1, 1)
+                    eigvals, eigvecs = torch.linalg.eigh(cov)
+                    idx = torch.argsort(eigvals, descending=True)
+                    eigvals = eigvals[idx].clamp(min=1e-12)
+                    eigvecs = eigvecs[:, idx]
+
+                    bits_full = allocate_bits_dp(eigvals.cpu().numpy(), self.target_avg_bits)
+                    kept = bits_full > 0
+                    r = int(kept.sum())
+                    if r == 0:
+                        kept[0] = True
+                        bits_full[0] = 2
+                        r = 1
+                    basis = eigvecs[:, :r].contiguous().to(device)
+                    stds = torch.sqrt(eigvals[:r]).contiguous().to(device)
+                    bit_alloc = bits_full[:r].astype(np.int32)
+                    store.append(
+                        LayerPcaCalib(
+                            mean=means[0],
+                            basis=basis,
+                            stds=stds,
+                            bit_alloc=bit_alloc,
+                            full_dim=d_cat,
+                        )
                     )
-                )
 
         if torch.cuda.is_available():
             torch.cuda.synchronize()
@@ -279,34 +387,59 @@ def write_skvcalib(
     use_unrope: bool,
     target_ratio: float,
 ) -> bytes:
-    """Serialize calibrated per-layer PCA matrices into `.skvcalib` v1 binary format."""
+    """Serialize calibrated PCA matrices into `.skvcalib` v1 (per-layer) or v2 (grouped shared-basis) format."""
     import numpy as np
     import torch
+
+    use_v2 = bool(getattr(codec, "shared_basis", False)) and int(getattr(codec, "group_size", 1)) > 1
+    version = 2 if use_v2 else 1
+    group_size = int(getattr(codec, "group_size", 1)) if use_v2 else 0
 
     buf = bytearray()
     buf.extend(b"SKVC")
     buf.extend(
         struct.pack(
             "<IHHHBBdf",
-            1,  # version
+            version,
             n_layers,
             n_kv_heads,
             head_dim,
             1 if use_unrope else 0,
-            0,  # pad
+            group_size & 0xFF,
             float(rope_theta),
             float(target_ratio),
         )
     )
-    for layer in range(n_layers):
-        for calib in (codec.calib_k[layer], codec.calib_v[layer]):
-            rank = int(calib.basis.shape[1])
-            buf.extend(struct.pack("<H", rank))
-            buf.extend(calib.mean.detach().cpu().to(torch.float32).numpy().tobytes())
-            buf.extend(calib.stds.detach().cpu().to(torch.float32).numpy().tobytes())
-            buf.extend(calib.bit_alloc.astype(np.uint8).tobytes())
-            basis_bf16 = calib.basis.detach().cpu().to(torch.bfloat16).contiguous()
-            buf.extend(basis_bf16.view(torch.uint16).numpy().tobytes())
+    if not use_v2:
+        for layer in range(n_layers):
+            for calib in (codec.calib_k[layer], codec.calib_v[layer]):
+                rank = int(calib.basis.shape[1])
+                buf.extend(struct.pack("<H", rank))
+                buf.extend(calib.mean.detach().cpu().to(torch.float32).numpy().tobytes())
+                buf.extend(calib.stds.detach().cpu().to(torch.float32).numpy().tobytes())
+                buf.extend(calib.bit_alloc.astype(np.uint8).tobytes())
+                basis_bf16 = calib.basis.detach().cpu().to(torch.bfloat16).contiguous()
+                buf.extend(basis_bf16.view(torch.uint16).numpy().tobytes())
+    else:
+        g_idx = 0
+        for g_start in range(0, n_layers, group_size):
+            g_end = min(n_layers, g_start + group_size)
+            for is_v, g_bases, calibs in (
+                (0, codec.group_bases_k, codec.calib_k),
+                (1, codec.group_bases_v, codec.calib_v),
+            ):
+                _ = is_v
+                basis_t = g_bases[g_idx]
+                rank = int(basis_t.shape[1])
+                buf.extend(struct.pack("<H", rank))
+                basis_bf16 = basis_t.detach().cpu().to(torch.bfloat16).contiguous()
+                buf.extend(basis_bf16.view(torch.uint16).numpy().tobytes())
+                for layer in range(g_start, g_end):
+                    calib = calibs[layer]
+                    buf.extend(calib.mean.detach().cpu().to(torch.float32).numpy().tobytes())
+                    buf.extend(calib.stds.detach().cpu().to(torch.float32).numpy().tobytes())
+                    buf.extend(calib.bit_alloc.astype(np.uint8).tobytes())
+            g_idx += 1
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     raw = bytes(buf)
@@ -331,6 +464,17 @@ def main(argv: Optional[List[str]] = None) -> None:
         type=int,
         default=4096,
         help="Calibration token count (default 4096)",
+    )
+    parser.add_argument(
+        "--group-size",
+        type=int,
+        default=1,
+        help="Adjacent layers grouped for joint cross-layer DP bit allocation (default 1 = independent)",
+    )
+    parser.add_argument(
+        "--shared-basis",
+        action="store_true",
+        help="Share one pooled PCA basis per layer group (writes compact .skvcalib v2; requires --group-size > 1)",
     )
     args = parser.parse_args(argv)
 
@@ -372,7 +516,12 @@ def main(argv: Optional[List[str]] = None) -> None:
         err = (apply_rope(unapply_rope(k0, cos, sin), cos, sin) - k0).abs().max().item()
         rope_ok = err < 1e-3
 
-    kvtc = KvtcPerLayerCalibrator(target_ratio=args.target_ratio, use_unrope=rope_ok)
+    kvtc = KvtcPerLayerCalibrator(
+        target_ratio=args.target_ratio,
+        use_unrope=rope_ok,
+        group_size=args.group_size,
+        shared_basis=args.shared_basis,
+    )
     cal_ms = kvtc.calibrate(calib_kv, cos=cos if rope_ok else None, sin=sin if rope_ok else None)
 
     out_path = Path(args.out)

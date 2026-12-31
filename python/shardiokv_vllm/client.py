@@ -600,22 +600,37 @@ class ShardioKvClient:
         pool_id: int,
         dst_slot_ids: Sequence[int],
         cache_salt: bytes = b"",
+        hint_blocks: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
-        return self._rpc(
+        payload: Dict[str, Any] = {
+            "op": "sparse_query_blocks",
+            "session_id": session_id,
+            "layer_id": int(layer_id),
+            "query": [float(x) for x in query],
+            "top_ub": int(top_ub),
+            "top_mid": int(top_mid),
+            "expand_lo": int(expand_lo),
+            "expand_hi": int(expand_hi),
+            "pool_id": int(pool_id),
+            "dst_slot_ids": [int(s) for s in dst_slot_ids],
+            "cache_salt": list(cache_salt),
+        }
+        if hint_blocks:
+            payload["hint_blocks"] = [int(b) for b in hint_blocks]
+        return self._rpc(payload)
+
+    def sparse_query_blocks_batch(
+        self,
+        queries: Sequence[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Execute N sparse queries across concurrent requests in ONE UDS round-trip."""
+        resp = self._rpc(
             {
-                "op": "sparse_query_blocks",
-                "session_id": session_id,
-                "layer_id": int(layer_id),
-                "query": [float(x) for x in query],
-                "top_ub": int(top_ub),
-                "top_mid": int(top_mid),
-                "expand_lo": int(expand_lo),
-                "expand_hi": int(expand_hi),
-                "pool_id": int(pool_id),
-                "dst_slot_ids": [int(s) for s in dst_slot_ids],
-                "cache_salt": list(cache_salt),
+                "op": "sparse_query_blocks_batch",
+                "queries": list(queries),
             }
         )
+        return list(resp.get("results", []))
 
     def sparse_prefetch_start(
         self,
@@ -630,25 +645,27 @@ class ShardioKvClient:
         pool_id: int,
         dst_slot_ids: Sequence[int],
         cache_salt: bytes = b"",
+        hint_blocks: Optional[Sequence[int]] = None,
     ) -> int:
         """Fire-and-forget async 2-level Super-Box scan + parallel NVMe decode into `dst_slot_ids`."""
         prefetch_id = self._next_op_id()
-        self._rpc(
-            {
-                "op": "sparse_prefetch_start",
-                "prefetch_id": prefetch_id,
-                "session_id": session_id,
-                "layer_id": int(layer_id),
-                "query": [float(x) for x in query],
-                "top_ub": int(top_ub),
-                "top_mid": int(top_mid),
-                "expand_lo": int(expand_lo),
-                "expand_hi": int(expand_hi),
-                "pool_id": int(pool_id),
-                "dst_slot_ids": [int(s) for s in dst_slot_ids],
-                "cache_salt": list(cache_salt),
-            }
-        )
+        payload: Dict[str, Any] = {
+            "op": "sparse_prefetch_start",
+            "prefetch_id": prefetch_id,
+            "session_id": session_id,
+            "layer_id": int(layer_id),
+            "query": [float(x) for x in query],
+            "top_ub": int(top_ub),
+            "top_mid": int(top_mid),
+            "expand_lo": int(expand_lo),
+            "expand_hi": int(expand_hi),
+            "pool_id": int(pool_id),
+            "dst_slot_ids": [int(s) for s in dst_slot_ids],
+            "cache_salt": list(cache_salt),
+        }
+        if hint_blocks:
+            payload["hint_blocks"] = [int(b) for b in hint_blocks]
+        self._rpc(payload)
         return prefetch_id
 
     def sparse_prefetch_wait(self, prefetch_id: int, timeout_ms: int = 30000) -> Dict[str, Any]:
