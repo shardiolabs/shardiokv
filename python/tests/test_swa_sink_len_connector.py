@@ -641,6 +641,7 @@ class TestSwaSinkLenConnector(unittest.TestCase):
             reverse_layers: bool = False,
             n_bf16: int = 1,
             n_packed: int = 1,
+            chunk_blocks: int = 4,
             shared_store: Dict[Any, Any] | None = None,
         ):
             old_env = os.environ.get("SHARDIOKV_INLINE_KV")
@@ -672,7 +673,7 @@ class TestSwaSinkLenConnector(unittest.TestCase):
                         "socket_path": "/tmp/fake-vllm-mixed.sock",
                         "token_file": tmp_tok.name,
                         "codec": "Passthrough",
-                        "chunk_blocks": 4,
+                        "chunk_blocks": chunk_blocks,
                     }
                 )
                 hf = SimpleNamespace(
@@ -817,6 +818,61 @@ class TestSwaSinkLenConnector(unittest.TestCase):
         finally:
             c_pack_maj_5d.unregister_kv_caches()
             c_pack_maj_4d.unregister_kv_caches()
+
+        # Regression: 5D (num_blocks=8, 2, 16, 8, 128) (kv_axis == 1) with chunk_blocks in {1, 2, 4}:
+        # gathering 2 blocks produces shape (2, 2, 16, 8, 128) and MUST NOT swap K and V!
+        for cb in (1, 2, 4):
+            cb_store: Dict[Any, Any] = {"stored": {}, "payloads": {}}
+            c_save_cb = _make_mixed_conn("turboquant35", n_bf16=1, n_packed=1, chunk_blocks=cb, shared_store=cb_store)
+            c_load_cb = _make_mixed_conn("turboquant35", n_bf16=1, n_packed=1, chunk_blocks=cb, shared_store=cb_store)
+            torch.manual_seed(200 + cb)
+            kv_n2_src = torch.randn((8, 2, 16, 8, 128), dtype=torch.bfloat16)
+            kv_n2_dst = torch.zeros_like(kv_n2_src)
+            kv_tq_s = torch.randint(0, 256, (8, 8, 16, 152), dtype=torch.uint8)
+            kv_tq_d = torch.zeros_like(kv_tq_s)
+            c_save_cb.register_kv_caches({"model.layers.0.self_attn": kv_n2_src, "model.layers.1.self_attn": kv_tq_s})
+            c_load_cb.register_kv_caches({"model.layers.0.self_attn": kv_n2_dst, "model.layers.1.self_attn": kv_tq_d})
+            try:
+                toks_cb = list(range(1, cb * 16 + 1))
+                src_blks = list(range(1, 1 + cb))
+                dst_blks = list(range(2, 2 + cb))
+                c_save_cb._connector_metadata = ShardioKVConnectorMetadata(
+                    requests=[
+                        VllmReqTransfer(
+                            req_id=f"n2-save-{cb}",
+                            token_ids=toks_cb,
+                            group_block_ids=[src_blks],
+                            cache_salt=b"s",
+                            load_chunks=0,
+                            store_start_chunk=0,
+                            total_chunks=1,
+                        )
+                    ]
+                )
+                c_save_cb.save_kv_layer("model.layers.0.self_attn", kv_n2_src, None)
+                c_save_cb.save_kv_layer("model.layers.1.self_attn", kv_tq_s, None)
+
+                c_load_cb._connector_metadata = ShardioKVConnectorMetadata(
+                    requests=[
+                        VllmReqTransfer(
+                            req_id=f"n2-load-{cb}",
+                            token_ids=toks_cb,
+                            group_block_ids=[dst_blks],
+                            cache_salt=b"s",
+                            load_chunks=1,
+                            store_start_chunk=1,
+                            total_chunks=1,
+                        )
+                    ]
+                )
+                c_load_cb.start_load_kv(forward_context=None)
+                self.assertTrue(
+                    torch.equal(kv_n2_dst[2 : 2 + cb], kv_n2_src[1 : 1 + cb]),
+                    f"5D (N, 2, B, H, D) save/load must preserve K and V bit-identically for chunk_blocks={cb}",
+                )
+            finally:
+                c_save_cb.unregister_kv_caches()
+                c_load_cb.unregister_kv_caches()
 
         # Cross-connector save -> load roundtrip with REVERSED layer insertion order and nonzero
         # BF16 + uint8 tensors MUST restore every single BF16 element & packed byte bit-identically!

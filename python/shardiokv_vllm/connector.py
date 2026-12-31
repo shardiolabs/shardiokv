@@ -2433,7 +2433,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
     # Worker-side tensor packing (BF16 K-then-V + lossless raw FP8/NVFP4/MLA)
     # ------------------------------------------------------------------
     def _pack_tensor_k_then_v(
-        self, kv_t: Any, n_chunks: int, cb: int, grp: Optional[AttnGroupSpec] = None
+        self,
+        kv_t: Any,
+        n_chunks: int,
+        cb: int,
+        grp: Optional[AttnGroupSpec] = None,
+        kv_axis: Optional[int] = None,
     ) -> Any:
         """Pack [n_chunks * cb, ...] tensor (GPU or CPU) into flat contiguous uint8 [2, H, cb, N, D]."""
         block_sz = grp.block_size if grp is not None else self._attn_block_size
@@ -2446,14 +2451,16 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             else:
                 t = kv_t.reshape(n_chunks, cb, dim1, dim2, 2, d).permute(0, 4, 2, 1, 3, 5).contiguous()
             return t.view(torch.uint8).reshape(-1)
-        if kv_t.ndim == 5 and kv_t.shape[0] == 2:
-            _, _, n, h, d = kv_t.shape
-            t = kv_t.reshape(2, n_chunks, cb, n, h, d).permute(1, 0, 4, 2, 3, 5).contiguous()
-            return t.view(torch.uint8).reshape(-1)
-        if kv_t.ndim == 5 and kv_t.shape[1] == 2:
-            _, _, n, h, d = kv_t.shape
-            t = kv_t.reshape(n_chunks, cb, 2, n, h, d).permute(0, 2, 4, 1, 3, 5).contiguous()
-            return t.view(torch.uint8).reshape(-1)
+        if kv_t.ndim == 5:
+            eff_kv_axis = kv_axis if kv_axis is not None else (0 if kv_t.shape[0] == 2 else 1)
+            if eff_kv_axis == 0 and kv_t.shape[0] == 2:
+                _, _, n, h, d = kv_t.shape
+                t = kv_t.reshape(2, n_chunks, cb, n, h, d).permute(1, 0, 4, 2, 3, 5).contiguous()
+                return t.view(torch.uint8).reshape(-1)
+            if eff_kv_axis == 1 and kv_t.shape[1] == 2:
+                _, _, n, h, d = kv_t.shape
+                t = kv_t.reshape(n_chunks, cb, 2, n, h, d).permute(0, 2, 4, 1, 3, 5).contiguous()
+                return t.view(torch.uint8).reshape(-1)
         raise ValueError(f"Unsupported attention KV cache tensor shape: {tuple(kv_t.shape)}")
 
     def _unpack_tensor_k_then_v(
@@ -2489,9 +2496,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         raise ValueError(f"Unsupported attention KV cache tensor shape: {layer_shape}")
 
     @staticmethod
-    def _pack_tensor_raw(kv_t: Any, n_chunks: int, cb: int) -> Any:
+    def _pack_tensor_raw(
+        kv_t: Any, n_chunks: int, cb: int, kv_axis: Optional[int] = None
+    ) -> Any:
         """Bit-exact layout-agnostic tensor packing (GPU or CPU) into flat contiguous uint8."""
-        if kv_t.ndim == 5 and kv_t.shape[0] == 2:
+        eff_kv_axis = kv_axis if kv_axis is not None else (0 if (kv_t.ndim == 5 and kv_t.shape[0] == 2) else 1)
+        if kv_t.ndim == 5 and eff_kv_axis == 0 and kv_t.shape[0] == 2:
             _, _, n, h, d = kv_t.shape
             t = kv_t.reshape(2, n_chunks, cb, n, h, d).permute(1, 0, 2, 3, 4, 5).contiguous()
             return t.view(torch.uint8).reshape(-1)
@@ -3628,6 +3638,13 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             )
             salt_list = list(req.cache_salt)
             pool_u8 = pool.as_torch_u8()
+            # Resolve K/V axis from the un-gathered layer tensor so gathering 2 blocks from an
+            # `(num_blocks, 2, B, H, D)` tensor (`shape == (2, 2, ...)`) never swaps K and V!
+            kv_axis = (
+                0
+                if (kv_layer.ndim == 5 and kv_layer.shape[0] == 2)
+                else (1 if (kv_layer.ndim == 5 and kv_layer.shape[1] == 2) else None)
+            )
 
             for batch_cis, blk_idx in save_plan:
                 batch_n = len(batch_cis)
@@ -3668,15 +3685,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         cur_stream = torch.cuda.current_stream(kv_layer.device)
                         copy_stream.wait_stream(cur_stream)
                         with torch.cuda.stream(copy_stream):
-                            kv_gpu = (
-                                kv_layer[:, blk_idx]
-                                if (kv_layer.ndim == 5 and kv_layer.shape[0] == 2)
-                                else kv_layer[blk_idx]
-                            )
+                            kv_gpu = kv_layer[:, blk_idx] if kv_axis == 0 else kv_layer[blk_idx]
                             packed_u8 = (
-                                self._pack_tensor_k_then_v(kv_gpu, batch_n, cb, grp=grp)
+                                self._pack_tensor_k_then_v(kv_gpu, batch_n, cb, grp=grp, kv_axis=kv_axis)
                                 if use_canonical_ktv
-                                else self._pack_tensor_raw(kv_gpu, batch_n, cb)
+                                else self._pack_tensor_raw(kv_gpu, batch_n, cb, kv_axis=kv_axis)
                             )
                             packed_u8.record_stream(copy_stream)
                             pool_u8[byte_off : byte_off + nbytes].copy_(packed_u8, non_blocking=True)
@@ -3700,15 +3713,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 prev_load_ev.synchronize()
                             grp.bank_load_events[0] = None
                     with gpu_sync_allowed():
-                        kv_sel = (
-                            kv_layer[:, blk_idx]
-                            if (kv_layer.ndim == 5 and kv_layer.shape[0] == 2)
-                            else kv_layer[blk_idx]
-                        )
+                        kv_sel = kv_layer[:, blk_idx] if kv_axis == 0 else kv_layer[blk_idx]
                         packed_u8 = (
-                            self._pack_tensor_k_then_v(kv_sel, batch_n, cb, grp=grp)
+                            self._pack_tensor_k_then_v(kv_sel, batch_n, cb, grp=grp, kv_axis=kv_axis)
                             if use_canonical_ktv
-                            else self._pack_tensor_raw(kv_sel, batch_n, cb)
+                            else self._pack_tensor_raw(kv_sel, batch_n, cb, kv_axis=kv_axis)
                         )
                         pool_u8[:nbytes].copy_(packed_u8, non_blocking=False)
                         if is_cuda_layer and isinstance(pool, CudaIpcPool):
