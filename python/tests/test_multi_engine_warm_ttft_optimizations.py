@@ -714,8 +714,10 @@ class WarmHitTtftOptimizationTests(unittest.TestCase):
                 conn._drain_aux_load_event()
             self.assertIsInstance(conn._aux_load_event, _PoisonedDmaFence)
 
-            # Layer waiter must fail closed rather than silently proceeding without GPU ordering.
+            # Layer waiter must fail closed on initial AND repeated calls (never silently popping).
+            import gc
             import threading
+            import weakref
 
             conn._standalone = False
             ev_ready = threading.Event()
@@ -725,20 +727,31 @@ class WarmHitTtftOptimizationTests(unittest.TestCase):
             conn._layer_load_devices = {"model.layers.0.self_attn.attn": dev}
             with self.assertRaises(_DmaFenceUnrecoverable):
                 conn.wait_for_layer_load("model.layers.0.self_attn.attn")
+            with self.assertRaises(_DmaFenceUnrecoverable):
+                conn.wait_for_layer_load("model.layers.0.self_attn.attn")
 
-            # Cleanup must not crash when unregistering poisoned pools (and skips unsafe munmap/close).
+            # Cleanup must quarantine poisoned pools (preventing GC/__del__ munmap/unpin under live DMA).
             poisoned_mamba_pool = MemfdPool(num_slots=2, slot_bytes=4096)
+            pool_ref = weakref.ref(poisoned_mamba_pool)
             conn._mamba_pool = poisoned_mamba_pool
             conn.client.register_memfd_pool(conn._mamba_pool_id, poisoned_mamba_pool)
+            del poisoned_mamba_pool
             conn._mamba_load_event = poisoned
             conn._aux_load_event = poisoned
             conn.unregister_kv_caches()
+            gc.collect()
             self.assertIsNone(conn._mamba_load_event)
             self.assertIsNone(conn._aux_load_event)
             self.assertIsNone(conn._mamba_pool)
-            # Poisoned pool was detached without unsafe close while DMA was unprovable.
-            self.assertGreaterEqual(poisoned_mamba_pool.fd, 0)
-            poisoned_mamba_pool.close()
+            # Even with no external references, the quarantined pool remains alive and open!
+            retained = pool_ref()
+            self.assertIsNotNone(retained)
+            assert retained is not None
+            self.assertGreaterEqual(retained.fd, 0)
+            self.assertIn(retained, conn._quarantined_pools)
+            # Release test quarantine explicitly after assertion so test leaves no fd leak.
+            conn._quarantined_pools.clear()
+            retained.close()
         finally:
             conn.close()
 

@@ -630,6 +630,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._layer_ready_events: Dict[str, threading.Event] = {}
         self._layer_load_cuda_events: Dict[str, Any] = {}
         self._layer_load_devices: Dict[str, Any] = {}
+        self._quarantined_pools: List[Any] = []
         raw_calib = self.hello_ack.get("calib_digest")
         self.calib_digest: bytes = (
             bytes(raw_calib) if isinstance(raw_calib, list) and len(raw_calib) == 32 else b"\x00" * 32
@@ -1065,7 +1066,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 has_poisoned = any(isinstance(ev, _PoisonedDmaFence) for ev in grp.bank_load_events)
                 if grp.pool_id not in closed_pool_ids:
                     self._safe_unregister_pool(grp.pool_id)
-                    if not has_poisoned:
+                    if has_poisoned:
+                        # Retain strong reference so GC/__del__ cannot munmap/unpin under live DMA.
+                        self._quarantined_pools.append(grp.pool)
+                    else:
                         grp.pool.close()
                     closed_pool_ids.add(grp.pool_id)
                 grp.pool = None
@@ -1087,7 +1091,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             if not mamba_poisoned:
                 self._drain_mamba_load_event()
             self._safe_unregister_pool(self._mamba_pool_id)
-            if not mamba_poisoned:
+            if mamba_poisoned:
+                self._quarantined_pools.append(self._mamba_pool)
+            else:
                 self._mamba_pool.close()
             self._mamba_pool = None
             self._mamba_pool_id += 1
@@ -1097,7 +1103,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             if not aux_poisoned:
                 self._drain_aux_load_event()
             self._safe_unregister_pool(self._aux_pool_id)
-            if not aux_poisoned:
+            if aux_poisoned:
+                self._quarantined_pools.append(self._aux_pool)
+            else:
                 self._aux_pool.close()
             self._aux_pool = None
             self._aux_pool_id += 1
@@ -3216,11 +3224,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         ready_ev = self._layer_ready_events.get(layer_name_or_req_id)
         if ready_ev is not None:
             ready_ev.wait()
-            cuda_ev = self._layer_load_cuda_events.pop(layer_name_or_req_id, None)
-            dev = self._layer_load_devices.pop(layer_name_or_req_id, None)
+            cuda_ev = self._layer_load_cuda_events.get(layer_name_or_req_id)
             if isinstance(cuda_ev, _PoisonedDmaFence):
                 cuda_ev.synchronize()
-            elif cuda_ev is not None and torch is not None and torch.cuda.is_available():
+            self._layer_load_cuda_events.pop(layer_name_or_req_id, None)
+            dev = self._layer_load_devices.pop(layer_name_or_req_id, None)
+            if cuda_ev is not None and torch is not None and torch.cuda.is_available():
                 with gpu_sync_allowed():
                     torch.cuda.current_stream(dev).wait_event(cuda_ev)
         return None
