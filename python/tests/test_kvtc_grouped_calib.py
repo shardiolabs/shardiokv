@@ -59,7 +59,7 @@ class TestKvtcGroupedCalib(unittest.TestCase):
         cal_v2_shared = KvtcPerLayerCalibrator(target_ratio=8.0, use_unrope=False, group_size=4, shared_basis=True)
         cal_v2_shared.calibrate(kv_data)
 
-        # Joint cross-layer DP must allocate strictly more total bits to high-energy layer 3 than low-energy layer 0!
+        # Joint cross-layer greedy allocation must assign strictly more total bits to high-energy layer 3 than low-energy layer 0!
         bits_l0 = int(cal_v1_joint.calib_k[0].bit_alloc.sum())
         bits_l3 = int(cal_v1_joint.calib_k[3].bit_alloc.sum())
         self.assertGreater(bits_l3, bits_l0, f"expected layer 3 ({bits_l3}b) > layer 0 ({bits_l0}b)")

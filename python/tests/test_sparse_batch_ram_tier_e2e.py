@@ -448,6 +448,139 @@ class TestSparseBatchRamTierAndHints(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    def test_concurrent_same_layer_appends_preserve_chronological_order_and_model_isolation(self) -> None:
+        import concurrent.futures
+        from shardiokv_vllm.hisparse_adapter import ShardioSparseOffloadClient
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proc, sock, tok_hex = self._start_daemon(
+                root,
+                sparse_ram_mib=64,
+                codec="turboquant35",
+                extra_env={"RAYON_NUM_THREADS": "2"},
+            )
+            try:
+                w1 = ShardioSparseOffloadClient(
+                    socket_path=sock,
+                    launch_token_hex=tok_hex,
+                    model_id="model-alpha",
+                    n_kv_heads=2,
+                    head_dim=64,
+                    tokens_per_block=16,
+                    max_staging_blocks=256,
+                    num_prefetch_banks=2,
+                    preferred_codec="TurboQuant35",
+                )
+                w2 = ShardioSparseOffloadClient(
+                    socket_path=sock,
+                    launch_token_hex=tok_hex,
+                    model_id="model-alpha",
+                    n_kv_heads=2,
+                    head_dim=64,
+                    tokens_per_block=16,
+                    max_staging_blocks=256,
+                    num_prefetch_banks=2,
+                    preferred_codec="TurboQuant35",
+                )
+                w_other_model = ShardioSparseOffloadClient(
+                    socket_path=sock,
+                    launch_token_hex=tok_hex,
+                    model_id="model-beta",
+                    n_kv_heads=2,
+                    head_dim=64,
+                    tokens_per_block=16,
+                    max_staging_blocks=8,
+                    num_prefetch_banks=2,
+                    preferred_codec="TurboQuant35",
+                )
+                try:
+                    torch.manual_seed(77)
+                    kv_256 = torch.randn((256, 2, 2, 16, 64), dtype=torch.bfloat16) * 0.1
+                    kv_tail = torch.randn((1, 2, 2, 16, 64), dtype=torch.bfloat16) * 0.1
+                    # Plant a strong needle in the tail block at offset 4096.
+                    needle = torch.zeros((2, 64), dtype=torch.float32)
+                    needle[:, 0] = 20.0
+                    kv_tail[0, 0, :, :, 0] = 20.0
+
+                    # Fire large offset-0 append and tiny offset-4096 append concurrently under 2 Rayon threads.
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                        f1 = ex.submit(
+                            w1.append_cold_blocks,
+                            session_id="chrono-sess",
+                            layer_id=0,
+                            kv_blocks=kv_256,
+                            base_token_offset=0,
+                            cache_salt=b"chrono-salt",
+                        )
+                        time.sleep(0.01)
+                        f2 = ex.submit(
+                            w2.append_cold_blocks,
+                            session_id="chrono-sess",
+                            layer_id=0,
+                            kv_blocks=kv_tail,
+                            base_token_offset=4096,
+                            cache_salt=b"chrono-salt",
+                        )
+                        r1 = None
+                        r2 = None
+                        e1 = None
+                        e2 = None
+                        try:
+                            r1 = f1.result()
+                        except RuntimeError as exc:
+                            e1 = str(exc)
+                        try:
+                            r2 = f2.result()
+                        except RuntimeError as exc:
+                            e2 = str(exc)
+
+                    # Either both committed in strict chronological order (r1 then r2), OR if
+                    # r2 arrived first, r1 was cleanly rejected as non-monotonic. In BOTH cases,
+                    # querying the needle with span expansion MUST return the block at offset 4096!
+                    self.assertIsNotNone(r2, f"offset-4096 append failed unexpectedly: {e2}")
+                    if e1 is not None:
+                        self.assertIn("non-monotonic", e1)
+                    resp, _ = w1.query_and_load_blocks(
+                        session_id="chrono-sess",
+                        layer_id=0,
+                        query=needle,
+                        top_ub=4,
+                        top_mid=1,
+                        expand_lo=-16,
+                        expand_hi=16,
+                        max_blocks=4,
+                        cache_salt=b"chrono-salt",
+                    )
+                    last_idx = resp["total_blocks"] - 1
+                    self.assertIn(
+                        last_idx,
+                        resp["selected_blocks"],
+                        f"expected chronological tail block {last_idx} in {resp['selected_blocks']} (spans={resp['token_spans']})",
+                    )
+
+                    # Distinct model appending to the same (session, salt, layer) MUST be rejected!
+                    with self.assertRaises(RuntimeError) as ctx:
+                        w_other_model.append_cold_blocks(
+                            session_id="chrono-sess",
+                            layer_id=0,
+                            kv_blocks=kv_tail,
+                            base_token_offset=4112,
+                            cache_salt=b"chrono-salt",
+                        )
+                    self.assertIn("model_digest mismatch", str(ctx.exception))
+                finally:
+                    w_other_model.close()
+                    w2.close()
+                    w1.close()
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
 
 if __name__ == "__main__":
     unittest.main()

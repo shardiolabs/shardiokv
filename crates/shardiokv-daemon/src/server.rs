@@ -279,6 +279,8 @@ impl PrefetchTracker {
     }
 }
 
+type SparseLayerQueueKey = (String, [u8; 32], u16);
+
 struct InFlightSparseAppend {
     cache_salt: Vec<u8>,
     model_digest: Digest32,
@@ -288,16 +290,36 @@ struct InFlightSparseAppend {
 struct SparseAppendFenceGuard<'a> {
     shared: &'a SharedDaemon,
     append_id: u64,
+    layer_qkey: SparseLayerQueueKey,
     active: bool,
 }
 
 impl SparseAppendFenceGuard<'_> {
-    fn take_invalidated(mut self, st: &mut DaemonState) -> bool {
-        self.active = false;
+    fn remove_from_layer_queue(st: &mut DaemonState, qkey: &SparseLayerQueueKey, append_id: u64) {
+        if let Some(q) = st.sparse_layer_queues.get_mut(qkey) {
+            if q.front().copied() == Some(append_id) {
+                q.pop_front();
+            } else {
+                q.retain(|&id| id != append_id);
+            }
+            if q.is_empty() {
+                st.sparse_layer_queues.remove(qkey);
+            }
+        }
+    }
+
+    fn is_invalidated(&self, st: &DaemonState) -> bool {
         st.in_flight_sparse_appends
-            .remove(&self.append_id)
+            .get(&self.append_id)
             .map(|entry| entry.invalidated)
             .unwrap_or(true)
+    }
+
+    fn finish(mut self, st: &mut DaemonState) {
+        self.active = false;
+        st.in_flight_sparse_appends.remove(&self.append_id);
+        Self::remove_from_layer_queue(st, &self.layer_qkey, self.append_id);
+        self.shared.sparse_commit_cvar.notify_all();
     }
 }
 
@@ -307,6 +329,8 @@ impl Drop for SparseAppendFenceGuard<'_> {
             && let Ok(mut st) = self.shared.state.lock()
         {
             st.in_flight_sparse_appends.remove(&self.append_id);
+            Self::remove_from_layer_queue(&mut st, &self.layer_qkey, self.append_id);
+            self.shared.sparse_commit_cvar.notify_all();
         }
     }
 }
@@ -323,6 +347,9 @@ struct DaemonState {
     /// Active lock-free Rayon sparse appends fenced by exact `PurgeScope` (salt/model/all).
     next_sparse_append_id: u64,
     in_flight_sparse_appends: HashMap<u64, InFlightSparseAppend>,
+    /// Per-layer FIFO commit queues ensuring concurrent same-layer appends commit strictly
+    /// in submission order after lock-free Rayon preparation completes.
+    sparse_layer_queues: HashMap<SparseLayerQueueKey, std::collections::VecDeque<u64>>,
 }
 
 struct SharedDaemon {
@@ -335,6 +362,7 @@ struct SharedDaemon {
     purge_gen: AtomicU64,
     dispatches: (Mutex<usize>, Condvar),
     state: Mutex<DaemonState>,
+    sparse_commit_cvar: Condvar,
     saves: (Mutex<SaveTracker>, Condvar),
     prefetches: (Mutex<PrefetchTracker>, Condvar),
 }
@@ -371,6 +399,7 @@ impl SharedDaemon {
         let (lock, cvar) = &self.dispatches;
         let mut count = lock.lock().unwrap();
         self.shutting_down.store(true, Ordering::Release);
+        self.sparse_commit_cvar.notify_all();
         while *count > 0 {
             count = cvar.wait(count).unwrap();
         }
@@ -843,7 +872,9 @@ impl ShardioKvServer {
                 promote_blocked_until: None,
                 next_sparse_append_id: 1,
                 in_flight_sparse_appends: HashMap::new(),
+                sparse_layer_queues: HashMap::new(),
             }),
+            sparse_commit_cvar: Condvar::new(),
             saves: (Mutex::new(SaveTracker::default()), Condvar::new()),
             prefetches: (Mutex::new(PrefetchTracker::default()), Condvar::new()),
         });
@@ -2168,6 +2199,8 @@ fn dispatch(
                 };
                 let append_id = st.next_sparse_append_id;
                 st.next_sparse_append_id = st.next_sparse_append_id.wrapping_add(1);
+                let salt_hash = *blake3::hash(&cache_salt).as_bytes();
+                let layer_qkey = (session_id.clone(), salt_hash, layer_id);
                 st.in_flight_sparse_appends.insert(
                     append_id,
                     InFlightSparseAppend {
@@ -2176,9 +2209,14 @@ fn dispatch(
                         invalidated: false,
                     },
                 );
+                st.sparse_layer_queues
+                    .entry(layer_qkey.clone())
+                    .or_default()
+                    .push_back(append_id);
                 let guard = SparseAppendFenceGuard {
                     shared,
                     append_id,
+                    layer_qkey,
                     active: true,
                 };
                 (guard, gathered, hd, kvh)
@@ -2205,17 +2243,30 @@ fn dispatch(
                 }
             };
 
-            // 3. Re-acquire state mutex, verify no matching PurgeScope invalidated this append,
-            //    then atomically admit and commit.
+            // 3. Re-acquire state mutex, wait for any earlier same-layer append to commit so
+            //    chronological block order is preserved, verify no matching PurgeScope invalidated
+            //    this append, then atomically admit and commit.
             let mut st = shared.state.lock().unwrap();
-            let invalidated = fence_guard.take_invalidated(&mut st);
+            while st
+                .sparse_layer_queues
+                .get(&fence_guard.layer_qkey)
+                .and_then(|q| q.front().copied())
+                != Some(fence_guard.append_id)
+            {
+                if shared.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                st = shared.sparse_commit_cvar.wait(st).unwrap();
+            }
+            let invalidated = fence_guard.is_invalidated(&st);
             if invalidated || shared.shutting_down.load(Ordering::Acquire) {
+                fence_guard.finish(&mut st);
                 return WireResponse::Error {
                     code: "sparse_append_purged".into(),
                     message: "concurrent purge invalidated in-flight sparse append".into(),
                 };
             }
-            match st.sparse.commit_prepared_blocks(
+            let commit_res = st.sparse.commit_prepared_blocks(
                 &session_id,
                 &cache_salt,
                 model_digest,
@@ -2224,7 +2275,9 @@ fn dispatch(
                 eff_n_kv_heads,
                 tokens_per_block,
                 prepared,
-            ) {
+            );
+            fence_guard.finish(&mut st);
+            match commit_res {
                 Ok((blocks_indexed, raw_bytes, compressed_bytes)) => {
                     WireResponse::SparseAppendAck {
                         blocks_indexed,

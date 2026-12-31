@@ -4,7 +4,7 @@
 //! `python/shardiokv_calibrate.py` and performs:
 //!   1. Exact inverse RoPE on Keys (using `rope_theta` and `TransferSpec.rope_offset`)
 //!   2. Per-layer PCA projection `(X - mean) @ basis / stds`
-//!   3. DP-allocated variable-bitwidth Lloyd-Max quantization (1/2/3/4/6/8 bits per PC)
+//!   3. Greedy rate-distortion allocated variable-bitwidth Lloyd-Max quantization (1/2/3/4/6/8 bits per PC)
 //!   4. Tight bit-packing + fast DEFLATE entropy coding (`flate2`)
 
 use std::fs;

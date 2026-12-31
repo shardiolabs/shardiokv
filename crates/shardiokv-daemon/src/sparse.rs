@@ -107,12 +107,25 @@ pub fn prepare_sparse_blocks(
             "sparse append requires at least one block".into(),
         ));
     }
-    let t_blk = usize::from(tokens_per_block.max(1));
+    if tokens_per_block == 0 {
+        return Err(CodecError::Backend(
+            "sparse append requires tokens_per_block > 0".into(),
+        ));
+    }
+    let t_blk = usize::from(tokens_per_block);
     blocks_raw
         .par_iter()
         .enumerate()
         .map(|(bi, raw)| {
-            let tok_off = base_token_offset + (bi as u32) * u32::from(tokens_per_block);
+            let bi_u32 = u32::try_from(bi)
+                .map_err(|_| CodecError::Backend("sparse block index overflow".into()))?;
+            let tok_off = bi_u32
+                .checked_mul(u32::from(tokens_per_block))
+                .and_then(|d| base_token_offset.checked_add(d))
+                .ok_or_else(|| CodecError::Backend("sparse token_offset overflow".into()))?;
+            tok_off
+                .checked_add(u32::from(tokens_per_block))
+                .ok_or_else(|| CodecError::Backend("sparse token_offset end overflow".into()))?;
             let per_head_keys = extract_per_head_keys_f32(raw, n_kv_heads, t_blk, head_dim)?;
             let encoded = if codec_id == CodecId::KvtcPerLayer {
                 let k = kvtc.ok_or_else(|| CodecError::Backend("missing KVTC calib".into()))?;
@@ -398,13 +411,18 @@ impl SparseSessionStore {
                 "sparse append requires at least one block".into(),
             ));
         }
+        if tokens_per_block == 0 {
+            return Err(CodecError::Backend(
+                "sparse append requires tokens_per_block > 0".into(),
+            ));
+        }
         let salt_hash = *blake3::hash(cache_salt).as_bytes();
         let skey = SparseLayerKey {
             session_id: session_id.to_string(),
             salt_hash,
             layer_id,
         };
-        let t_blk = usize::from(tokens_per_block.max(1));
+        let t_blk = usize::from(tokens_per_block);
         let eff_head_dim = if head_dim > 0 {
             head_dim
         } else {
@@ -416,6 +434,26 @@ impl SparseSessionStore {
             self.default_n_kv_heads
         };
 
+        // Validate intra-batch chronological ordering and overflow safety before any mutation.
+        let mut prev_end: Option<u32> = None;
+        for p in &prepared {
+            if let Some(min_off) = prev_end
+                && p.tok_off < min_off
+            {
+                return Err(CodecError::Backend(format!(
+                    "non-monotonic sparse batch token_offset {} < expected >= {}",
+                    p.tok_off, min_off
+                )));
+            }
+            prev_end = Some(
+                p.tok_off
+                    .checked_add(u32::from(tokens_per_block))
+                    .ok_or_else(|| {
+                        CodecError::Backend("sparse token_offset end overflow".into())
+                    })?,
+            );
+        }
+
         let batch_comp_bytes: u64 = prepared
             .iter()
             .try_fold(0u64, |acc, p| {
@@ -423,6 +461,36 @@ impl SparseSessionStore {
             })
             .ok_or_else(|| CodecError::Backend("sparse batch size overflow".into()))?;
         let existing_layer = self.layers.get(&skey);
+        if let Some(existing) = existing_layer {
+            // Enforce single-model ownership per (session, salt, layer) so model-scoped
+            // `PurgeScope::Model` always removes 100% of blocks belonging to that model.
+            if existing.model_digest != model_digest {
+                return Err(CodecError::Backend(
+                    "sparse layer model_digest mismatch for existing session/salt/layer".into(),
+                ));
+            }
+            if existing.head_dim != eff_head_dim || existing.n_kv_heads != eff_n_kv_heads {
+                return Err(CodecError::Backend(
+                    "sparse layer dimensions mismatch for existing session/salt/layer".into(),
+                ));
+            }
+            // Enforce strict chronological block order so `plan_query`'s `partition_point`
+            // binary search over `state.blocks` is always sound.
+            if let Some(last) = existing.blocks.last() {
+                let min_next = last
+                    .token_offset
+                    .checked_add(u32::from(last.token_count))
+                    .ok_or_else(|| {
+                        CodecError::Backend("sparse layer token_offset overflow".into())
+                    })?;
+                if prepared[0].tok_off < min_next {
+                    return Err(CodecError::Backend(format!(
+                        "non-monotonic sparse token_offset {} < expected >= {}",
+                        prepared[0].tok_off, min_next
+                    )));
+                }
+            }
+        }
         let existing_blocks = existing_layer.map_or(0, |st| st.blocks.len());
         let layer_base_overhead = if existing_layer.is_none() {
             sparse_new_layer_ram_bytes(session_id.len(), eff_n_kv_heads)?
@@ -1739,5 +1807,123 @@ mod tests {
             .plan_query_with_hints("s", b"k", 0, &q, 0, 0, 0, 0, 2, &[4, 1, 999, 4])
             .unwrap();
         assert_eq!(hint_only.selected_blocks, vec![1, 4]);
+    }
+
+    #[test]
+    fn rejects_mismatched_model_digest_and_non_monotonic_token_offsets() {
+        let mut store = SparseSessionStore::new(16, 2, None, 64 * 1024 * 1024, None, None);
+        let blk_a = make_block(2, 4, 16, 1.0);
+        let blk_b = make_block(2, 4, 16, 2.0);
+        let model_a = [0x11; 32];
+        let model_b = [0x22; 32];
+
+        // 0 tokens_per_block must be rejected.
+        assert!(
+            store
+                .append_blocks(
+                    "sess",
+                    b"salt",
+                    model_a,
+                    0,
+                    16,
+                    2,
+                    std::slice::from_ref(&blk_a),
+                    0,
+                    0,
+                    CodecId::Passthrough,
+                    None,
+                )
+                .is_err()
+        );
+
+        // Initial append under model_a at offset 16 succeeds.
+        store
+            .append_blocks(
+                "sess",
+                b"salt",
+                model_a,
+                0,
+                16,
+                2,
+                std::slice::from_ref(&blk_a),
+                16,
+                4,
+                CodecId::Passthrough,
+                None,
+            )
+            .unwrap();
+
+        // Appending under a DIFFERENT model_digest to the same (sess, salt, layer) MUST fail!
+        let mismatch = store.append_blocks(
+            "sess",
+            b"salt",
+            model_b,
+            0,
+            16,
+            2,
+            std::slice::from_ref(&blk_b),
+            20,
+            4,
+            CodecId::Passthrough,
+            None,
+        );
+        assert!(mismatch.is_err(), "model_digest mismatch must be rejected");
+
+        // Appending an out-of-order or overlapping token_offset (< 20) MUST fail!
+        assert!(
+            store
+                .append_blocks(
+                    "sess",
+                    b"salt",
+                    model_a,
+                    0,
+                    16,
+                    2,
+                    std::slice::from_ref(&blk_b),
+                    0,
+                    4,
+                    CodecId::Passthrough,
+                    None,
+                )
+                .is_err(),
+            "earlier token_offset must be rejected"
+        );
+        assert!(
+            store
+                .append_blocks(
+                    "sess",
+                    b"salt",
+                    model_a,
+                    0,
+                    16,
+                    2,
+                    std::slice::from_ref(&blk_b),
+                    18,
+                    4,
+                    CodecId::Passthrough,
+                    None,
+                )
+                .is_err(),
+            "overlapping token_offset must be rejected"
+        );
+
+        // Chronological append under matching model_a succeeds, and purge_model(model_a) clears all.
+        store
+            .append_blocks(
+                "sess",
+                b"salt",
+                model_a,
+                0,
+                16,
+                2,
+                std::slice::from_ref(&blk_b),
+                20,
+                4,
+                CodecId::Passthrough,
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.purge_model(model_b), 0);
+        assert_eq!(store.purge_model(model_a), 2);
     }
 }

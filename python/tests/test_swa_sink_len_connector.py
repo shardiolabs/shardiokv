@@ -731,21 +731,92 @@ class TestSwaSinkLenConnector(unittest.TestCase):
         k25 = c25._chunk_keys_hex_for_request(toks, cache_salt=b"s", layer_group_id=1, max_chunks=2, grp=g_tq25)
         self.assertNotEqual(k35, k25)
 
-        # Asymmetric majority-count mixed groups where one has primary=packed_u8 (bf16 raw)
-        # and the other has primary=bf16 (bf16 k_then_v) MUST produce disjoint BF16 chunk keys!
-        c_pack_maj = _make_mixed_conn("turboquant35", n_bf16=1, n_packed=2)
+        # Dense BF16 layers ALWAYS use canonical K_THEN_V_NHD wire serialization regardless of
+        # whether the connector's primary group is packed_u8 or bf16, so chunk 0 shares cleanly
+        # while chunk 1 differs by channel (SinkTailVerbatim vs compressed AttentionKv).
+        shared_cross_layout: Dict[Any, Any] = {"stored": {}, "payloads": {}}
+        c_pack_maj_5d = _make_mixed_conn("turboquant35", n_bf16=1, n_packed=2, shared_store=shared_cross_layout)
+        c_pack_maj_4d = _make_mixed_conn("turboquant35", n_bf16=1, n_packed=2, shared_store=shared_cross_layout)
         c_bf16_maj = _make_mixed_conn("turboquant35", n_bf16=2, n_packed=1)
-        g_bf16_raw = c_pack_maj._layer_to_group["model.layers.0.self_attn"]
-        g_bf16_ktv = c_bf16_maj._layer_to_group["model.layers.0.self_attn"]
-        self.assertFalse(g_bf16_raw.use_compressed)
-        self.assertTrue(g_bf16_ktv.use_compressed)
-        k_bf16_raw = c_pack_maj._chunk_keys_hex_for_request(
-            toks, cache_salt=b"s", layer_group_id=0, max_chunks=2, grp=g_bf16_raw
+        g_bf16_pack = c_pack_maj_5d._layer_to_group["model.layers.0.self_attn"]
+        g_bf16_comp = c_bf16_maj._layer_to_group["model.layers.0.self_attn"]
+        self.assertFalse(g_bf16_pack.use_compressed)
+        self.assertTrue(g_bf16_pack.use_canonical_ktv)
+        self.assertTrue(g_bf16_comp.use_compressed)
+        self.assertTrue(g_bf16_comp.use_canonical_ktv)
+        k_bf16_pack = c_pack_maj_5d._chunk_keys_hex_for_request(
+            toks, cache_salt=b"s", layer_group_id=0, max_chunks=2, grp=g_bf16_pack
         )
-        k_bf16_ktv = c_bf16_maj._chunk_keys_hex_for_request(
-            toks, cache_salt=b"s", layer_group_id=0, max_chunks=2, grp=g_bf16_ktv
+        k_bf16_comp = c_bf16_maj._chunk_keys_hex_for_request(
+            toks, cache_salt=b"s", layer_group_id=0, max_chunks=2, grp=g_bf16_comp
         )
-        self.assertNotEqual(k_bf16_raw, k_bf16_ktv)
+        self.assertEqual(k_bf16_pack[0], k_bf16_comp[0])
+        self.assertNotEqual(k_bf16_pack[1], k_bf16_comp[1])
+
+        # Saving 5D BF16 (2, 8, 16, 8, 128) on one packed-majority connector and restoring into
+        # 4D HND BF16 (8, 8, 16, 256) on another MUST restore ALL 131,072 elements bit-identically!
+        torch.manual_seed(123)
+        kv_bf16_5d = torch.randn((2, 8, 16, 8, 128), dtype=torch.bfloat16)
+        kv_tq_p1 = torch.randint(0, 256, (8, 8, 16, 152), dtype=torch.uint8)
+        kv_tq_p2 = torch.randint(0, 256, (8, 8, 16, 152), dtype=torch.uint8)
+        kv_bf16_4d_dst = torch.zeros((8, 8, 16, 256), dtype=torch.bfloat16)
+        kv_tq_p1_dst = torch.zeros_like(kv_tq_p1)
+        kv_tq_p2_dst = torch.zeros_like(kv_tq_p2)
+        c_pack_maj_5d.register_kv_caches(
+            {
+                "model.layers.0.self_attn": kv_bf16_5d,
+                "model.layers.1.self_attn": kv_tq_p1,
+                "model.layers.2.self_attn": kv_tq_p2,
+            }
+        )
+        c_pack_maj_4d.register_kv_caches(
+            {
+                "model.layers.0.self_attn": kv_bf16_4d_dst,
+                "model.layers.1.self_attn": kv_tq_p1_dst,
+                "model.layers.2.self_attn": kv_tq_p2_dst,
+            }
+        )
+        try:
+            req_s5 = VllmReqTransfer(
+                req_id="cross-5d-save",
+                token_ids=toks,
+                group_block_ids=[[1, 2, 3, 4]],
+                cache_salt=b"s",
+                load_chunks=0,
+                store_start_chunk=0,
+                total_chunks=1,
+            )
+            c_pack_maj_5d._connector_metadata = ShardioKVConnectorMetadata(requests=[req_s5])
+            c_pack_maj_5d.save_kv_layer("model.layers.0.self_attn", kv_bf16_5d, None)
+            c_pack_maj_5d.save_kv_layer("model.layers.1.self_attn", kv_tq_p1, None)
+            c_pack_maj_5d.save_kv_layer("model.layers.2.self_attn", kv_tq_p2, None)
+
+            req_l4 = VllmReqTransfer(
+                req_id="cross-4d-load",
+                token_ids=toks,
+                group_block_ids=[[2, 3, 4, 5]],
+                cache_salt=b"s",
+                load_chunks=1,
+                store_start_chunk=1,
+                total_chunks=1,
+            )
+            c_pack_maj_4d._connector_metadata = ShardioKVConnectorMetadata(requests=[req_l4])
+            c_pack_maj_4d.start_load_kv(forward_context=None)
+
+            # In 4D HND (blk, H=8, B=16, 2*D=256), [..., :128] is K and [..., 128:] is V.
+            expected_k = kv_bf16_5d[0, 1:5].permute(0, 2, 1, 3).contiguous()
+            expected_v = kv_bf16_5d[1, 1:5].permute(0, 2, 1, 3).contiguous()
+            self.assertTrue(
+                torch.equal(kv_bf16_4d_dst[2:6, :, :, :128], expected_k),
+                "5D->4D packed-majority BF16 K restoration must be bit-identical",
+            )
+            self.assertTrue(
+                torch.equal(kv_bf16_4d_dst[2:6, :, :, 128:], expected_v),
+                "5D->4D packed-majority BF16 V restoration must be bit-identical",
+            )
+        finally:
+            c_pack_maj_5d.unregister_kv_caches()
+            c_pack_maj_4d.unregister_kv_caches()
 
         # Cross-connector save -> load roundtrip with REVERSED layer insertion order and nonzero
         # BF16 + uint8 tensors MUST restore every single BF16 element & packed byte bit-identically!

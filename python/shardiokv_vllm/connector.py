@@ -153,6 +153,7 @@ class AttnGroupSpec:
     pool: Optional[Any] = None
     chunk_blocks: int = 1
     use_compressed: bool = True
+    use_canonical_ktv: bool = True
     num_banks: int = 1
     bank_chunks: int = 1
     bank_slot_stride: int = 0
@@ -670,13 +671,19 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             self._chunk_blocks = max(1, self.chunk_tokens // self._attn_block_size)
             for g in self._attn_groups:
                 g.chunk_blocks = max(1, self.chunk_tokens // g.block_size)
+                # Canonical `K_THEN_V_NHD` wire packing applies to ALL dense BF16 attention
+                # layers (4D NHD/HND and 5D), independent of whether the daemon session
+                # compresses them (`AttentionKv`) or stores them verbatim (`SinkTailVerbatim`).
+                g.use_canonical_ktv = (
+                    g.kv_dtype == "bf16"
+                    and not g.is_mla
+                    and not g.is_draft
+                )
                 # Compressed AttentionKv requires BOTH the group AND the negotiated session
                 # dtype to be BF16 with matching (head_dim, n_kv_heads).
                 g.use_compressed = (
-                    g.kv_dtype == "bf16"
+                    g.use_canonical_ktv
                     and dtype == "bf16"
-                    and not g.is_mla
-                    and not g.is_draft
                     and g.head_dim == int(head_dim)
                     and g.n_kv_heads == int(n_kv_heads)
                 )
@@ -1054,14 +1061,20 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 grp.kv_dtype = det_dtype
                         if is_mla:
                             grp.is_mla = True
-                        grp.use_compressed = (
+                        grp.use_canonical_ktv = (
                             grp.kv_dtype == "bf16"
-                            and self.dtype == "bf16"
                             and not grp.is_mla
                             and not grp.is_draft
+                            and (
+                                layer.ndim == 4
+                                or (layer.ndim == 5 and (layer.shape[0] == 2 or layer.shape[1] == 2))
+                            )
+                        )
+                        grp.use_compressed = (
+                            grp.use_canonical_ktv
+                            and self.dtype == "bf16"
                             and grp.head_dim == self.head_dim
                             and grp.n_kv_heads == self.n_kv_heads
-                            and layer.ndim in (4, 5)
                         )
                         break
                 # Target ~128 MiB total staging (4 x 32 MiB banks) so multiple 8K-16K layers
@@ -1477,10 +1490,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             eff_pf = getattr(self, "packed_format", None) if packed_format is None else packed_format
         if eff_pf:
             layout_tag = f"{layout_tag}:pf={eff_pf}"
-        elif grp is not None and not grp.use_compressed:
+        elif grp is not None and not grp.use_canonical_ktv:
             # Distinguish raw-slot wire serialization (`_pack_tensor_raw`) from canonical
-            # `K_THEN_V_NHD` serialization (`_pack_tensor_k_then_v`) so heterogeneous BF16/raw
-            # partitions can never collide on the same chunk key across different primary dtypes.
+            # `K_THEN_V_NHD` serialization (`_pack_tensor_k_then_v`) so non-canonical raw
+            # groups (FP8/NVFP4/MLA/draft) can never collide with canonical K-then-V bytes.
             layout_tag = f"{layout_tag}:wire=raw:bs{int(grp.block_size)}"
         return {
             "engine_kind": "vllm",
@@ -1516,17 +1529,17 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self_hd = getattr(self, "head_dim", 0)
         self_kvh = getattr(self, "n_kv_heads", 0)
         primary_grp = getattr(self, "_primary_attn_group", None)
-        self_use_comp = (
-            primary_grp.use_compressed
+        self_use_ktv = (
+            primary_grp.use_canonical_ktv
             if primary_grp is not None
-            else (self_dtype == "bf16" if self_dtype is not None else grp.use_compressed)
+            else (self_dtype == "bf16" if self_dtype is not None else grp.use_canonical_ktv)
         )
         self_bs = getattr(self, "_attn_block_size", 0)
         return (
             grp.packed_format != self_pf
             or (self_dtype is not None and grp.kv_dtype != self_dtype)
-            or (grp.use_compressed != self_use_comp)
-            or (not grp.use_compressed and not grp.packed_format and self_bs > 0 and grp.block_size != self_bs)
+            or (grp.use_canonical_ktv != self_use_ktv)
+            or (not grp.use_canonical_ktv and not grp.packed_format and self_bs > 0 and grp.block_size != self_bs)
             or (grp.head_dim > 0 and self_hd > 0 and grp.head_dim != self_hd)
             or (grp.n_kv_heads > 0 and self_kvh > 0 and grp.n_kv_heads != self_kvh)
         )
@@ -2437,6 +2450,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             _, _, n, h, d = kv_t.shape
             t = kv_t.reshape(2, n_chunks, cb, n, h, d).permute(1, 0, 4, 2, 3, 5).contiguous()
             return t.view(torch.uint8).reshape(-1)
+        if kv_t.ndim == 5 and kv_t.shape[1] == 2:
+            _, _, n, h, d = kv_t.shape
+            t = kv_t.reshape(n_chunks, cb, 2, n, h, d).permute(0, 2, 4, 1, 3, 5).contiguous()
+            return t.view(torch.uint8).reshape(-1)
         raise ValueError(f"Unsupported attention KV cache tensor shape: {tuple(kv_t.shape)}")
 
     def _unpack_tensor_k_then_v(
@@ -2465,6 +2482,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             _, _, n, h, d = layer_shape
             t = flat_u8.view(dtype).reshape(n_chunks, 2, h, cb, n, d)
             return t.permute(1, 0, 3, 4, 2, 5).reshape(2, n_chunks * cb, n, h, d).contiguous()
+        if len(layer_shape) == 5 and layer_shape[1] == 2:
+            _, _, n, h, d = layer_shape
+            t = flat_u8.view(dtype).reshape(n_chunks, 2, h, cb, n, d)
+            return t.permute(0, 3, 1, 4, 2, 5).reshape(n_chunks * cb, 2, n, h, d).contiguous()
         raise ValueError(f"Unsupported attention KV cache tensor shape: {layer_shape}")
 
     @staticmethod
@@ -2643,6 +2664,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 pool=self._pool,
                 chunk_blocks=self._chunk_blocks,
                 use_compressed=(self.dtype == "bf16"),
+                use_canonical_ktv=(self.dtype == "bf16"),
                 io_registered=False,
             )
             self._configure_group_banks(fallback_grp)
@@ -2929,7 +2951,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                     self._unpack_tensor_k_then_v(
                                         gpu_u8, raw_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, grp=grp
                                     )
-                                    if grp.use_compressed
+                                    if grp.use_canonical_ktv
                                     else self._unpack_tensor_raw(
                                         gpu_u8, raw_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype
                                     )
@@ -2956,7 +2978,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                         self._unpack_tensor_k_then_v(
                                             gpu_u8, raw_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, grp=grp
                                         )
-                                        if grp.use_compressed
+                                        if grp.use_canonical_ktv
                                         else self._unpack_tensor_raw(
                                             gpu_u8, raw_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype
                                         )
@@ -2993,7 +3015,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 self._unpack_tensor_k_then_v(
                                     host_u8, raw_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, grp=grp
                                 )
-                                if grp.use_compressed
+                                if grp.use_canonical_ktv
                                 else self._unpack_tensor_raw(
                                     host_u8, raw_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype
                                 )
@@ -3520,7 +3542,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         gid = grp.group_id if grp is not None else self._attn_group_id
         cb = grp.chunk_blocks if grp is not None else self._chunk_blocks
         slot_bytes = grp.slot_bytes if (grp is not None and grp.slot_bytes > 0) else self.slot_bytes
-        use_compressed = grp.use_compressed if grp is not None else (self.dtype == "bf16")
+        use_canonical_ktv = grp.use_canonical_ktv if grp is not None else (self.dtype == "bf16")
         lid = self._attn_layer_id(layer_name, grp)
         num_banks = max(1, grp.num_banks) if (grp is not None and grp.bank_slot_stride > 0) else 1
         bank_chunks = (
@@ -3653,7 +3675,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             )
                             packed_u8 = (
                                 self._pack_tensor_k_then_v(kv_gpu, batch_n, cb, grp=grp)
-                                if use_compressed
+                                if use_canonical_ktv
                                 else self._pack_tensor_raw(kv_gpu, batch_n, cb)
                             )
                             packed_u8.record_stream(copy_stream)
@@ -3685,7 +3707,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         )
                         packed_u8 = (
                             self._pack_tensor_k_then_v(kv_sel, batch_n, cb, grp=grp)
-                            if use_compressed
+                            if use_canonical_ktv
                             else self._pack_tensor_raw(kv_sel, batch_n, cb)
                         )
                         pool_u8[:nbytes].copy_(packed_u8, non_blocking=False)
