@@ -117,6 +117,22 @@ except Exception:  # Standalone mode without vLLM imported
             return self._connector_metadata
 
 
+class _DmaFenceUnrecoverable(RuntimeError):
+    """Raised when both CUDA event fence recording and fallback stream sync fail."""
+
+
+class _PoisonedDmaFence:
+    """Fail-closed sentinel stored in place of a CUDA Event when DMA completion cannot be proved."""
+
+    def __init__(self, exc: Exception) -> None:
+        self.exc = exc
+
+    def synchronize(self) -> None:
+        raise _DmaFenceUnrecoverable(
+            f"cannot safely reuse pool after unrecoverable DMA fence failure: {self.exc}"
+        ) from self.exc
+
+
 @dataclass
 class AttnGroupSpec:
     """Per-KV-cache-group descriptor supporting heterogeneous attention, SWA, FP8/NVFP4, and MLA."""
@@ -660,9 +676,33 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             "no",
         )
 
+    def _record_dma_fence_or_sync(self, stream: Any, device: Any) -> Optional[Any]:
+        """Record a CUDA completion event on `stream`, falling back to `stream.synchronize()`.
+
+        Returns:
+          - a recorded `torch.cuda.Event` on the normal path,
+          - `None` if event recording failed but `stream.synchronize()` drained the stream, or
+          - `_PoisonedDmaFence` if both failed (fail-closed against unsafe pool reuse/reads).
+        """
+        try:
+            with gpu_sync_allowed():
+                ev = torch.cuda.Event()
+                ev.record(stream)
+            return ev
+        except Exception:
+            try:
+                with gpu_sync_allowed():
+                    stream.synchronize()
+                return None
+            except Exception as sync_exc:
+                self._warn_fail_open(f"dma_fence_fallback_sync({device})", sync_exc)
+                return _PoisonedDmaFence(sync_exc)
+
     def _drain_mamba_load_event(self) -> None:
         ev = getattr(self, "_mamba_load_event", None)
         if ev is not None:
+            if isinstance(ev, _PoisonedDmaFence):
+                ev.synchronize()
             self._mamba_load_event = None
             with gpu_sync_allowed():
                 ev.synchronize()
@@ -670,6 +710,8 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
     def _drain_aux_load_event(self) -> None:
         ev = getattr(self, "_aux_load_event", None)
         if ev is not None:
+            if isinstance(ev, _PoisonedDmaFence):
+                ev.synchronize()
             self._aux_load_event = None
             with gpu_sync_allowed():
                 ev.synchronize()
@@ -797,7 +839,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         if cuda_events and torch is not None and torch.cuda.is_available():
             with gpu_sync_allowed():
                 for lname, ev in list(cuda_events.items()):
-                    if ev is not None:
+                    if isinstance(ev, _PoisonedDmaFence):
+                        self._warn_fail_open(f"drain_layer_load({lname})", ev.exc)
+                    elif ev is not None:
                         dev = devices.get(lname) if devices is not None else None
                         torch.cuda.current_stream(dev).wait_event(ev)
         if cuda_events is not None:
@@ -808,15 +852,24 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         if ready_events is not None:
             ready_events.clear()
 
-    def _drain_bank_load_events(self, target_grp: Optional[AttnGroupSpec] = None) -> None:
-        """Wait for pinned-memfd/CUDA-IPC -> GPU H2D DMA completion before reusing/closing banks."""
+    def _drain_bank_load_events(self, target_grp: Optional[AttnGroupSpec] = None) -> bool:
+        """Wait for pinned-memfd/CUDA-IPC -> GPU H2D DMA completion before reusing/closing banks.
+
+        Returns False if any bank held a `_PoisonedDmaFence` (DMA completion could not be proved).
+        """
+        all_drained = True
         groups = (target_grp,) if target_grp is not None else getattr(self, "_attn_groups", ())
         for grp in groups:
             for i, ev in enumerate(grp.bank_load_events):
                 if ev is not None:
+                    if isinstance(ev, _PoisonedDmaFence):
+                        all_drained = False
+                        self._warn_fail_open(f"drain_bank_load_events(g{grp.group_id}:b{i})", ev.exc)
+                        continue
                     grp.bank_load_events[i] = None
                     with gpu_sync_allowed():
                         ev.synchronize()
+        return all_drained
 
     def register_kv_caches(self, kv_caches: Optional[Dict[str, Any]] = None) -> None:
         if self._pool is not None or any(g.pool is not None for g in self._attn_groups):
@@ -1009,9 +1062,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         closed_pool_ids: set[int] = set()
         for grp in self._attn_groups:
             if grp.pool is not None:
+                has_poisoned = any(isinstance(ev, _PoisonedDmaFence) for ev in grp.bank_load_events)
                 if grp.pool_id not in closed_pool_ids:
                     self._safe_unregister_pool(grp.pool_id)
-                    grp.pool.close()
+                    if not has_poisoned:
+                        grp.pool.close()
                     closed_pool_ids.add(grp.pool_id)
                 grp.pool = None
                 grp.bank_futures = []
@@ -1028,17 +1083,25 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             self._pool_id = self._next_attn_pool_id
             self._next_attn_pool_id += 1
         if self._mamba_pool is not None:
-            self._drain_mamba_load_event()
+            mamba_poisoned = isinstance(self._mamba_load_event, _PoisonedDmaFence)
+            if not mamba_poisoned:
+                self._drain_mamba_load_event()
             self._safe_unregister_pool(self._mamba_pool_id)
-            self._mamba_pool.close()
+            if not mamba_poisoned:
+                self._mamba_pool.close()
             self._mamba_pool = None
             self._mamba_pool_id += 1
+        self._mamba_load_event = None
         if self._aux_pool is not None:
-            self._drain_aux_load_event()
+            aux_poisoned = isinstance(self._aux_load_event, _PoisonedDmaFence)
+            if not aux_poisoned:
+                self._drain_aux_load_event()
             self._safe_unregister_pool(self._aux_pool_id)
-            self._aux_pool.close()
+            if not aux_poisoned:
+                self._aux_pool.close()
             self._aux_pool = None
             self._aux_pool_id += 1
+        self._aux_load_event = None
 
     @staticmethod
     def _parse_layer_idx(layer_name: str, fallback: int) -> int:
@@ -2592,9 +2655,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                     kv_cache_layer[:, raw_blk_idx_t] = kv_gpu
                                 else:
                                     kv_cache_layer[raw_blk_idx_t] = kv_gpu
-                                ev = torch.cuda.Event()
-                                ev.record(target_stream or torch.cuda.current_stream(kv_cache_layer.device))
-                                return ev
+                                return self._record_dma_fence_or_sync(
+                                    target_stream or torch.cuda.current_stream(kv_cache_layer.device),
+                                    kv_cache_layer.device,
+                                )
                             if is_cuda_layer:
                                 st = target_stream or torch.cuda.current_stream(kv_cache_layer.device)
                                 if raw_n > 0:
@@ -2638,9 +2702,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                         kv_cache_layer[:, fp8_blk_idx_t] = kv_gpu
                                     else:
                                         kv_cache_layer[fp8_blk_idx_t] = kv_gpu
-                                ev = torch.cuda.Event()
-                                ev.record(st)
-                                return ev
+                                return self._record_dma_fence_or_sync(st, kv_cache_layer.device)
                             # CPU tensor fallback (zero bytearray/bytes copy via memfd tensor view).
                             total_bytes = raw_n * cb * grp.slot_bytes
                             host_u8 = pool_u8[raw_byte_off : raw_byte_off + total_bytes]
@@ -2748,9 +2810,8 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                                         _ready_map[lname].set()
                                             finally:
                                                 if batch_enqueued:
-                                                    fence_ev = torch.cuda.Event()
-                                                    fence_ev.record(_cstream)
-                                                    _grp.bank_load_events[bank] = fence_ev
+                                                    fence = self._record_dma_fence_or_sync(_cstream, _dev)
+                                                    _grp.bank_load_events[bank] = fence
                             except Exception as exc:
                                 failed_set = getattr(self, "_failed_load_req_ids", None)
                                 if failed_set is not None:
@@ -2759,15 +2820,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                     if b != 0:
                                         self._load_error_block_ids.add(int(b))
                                 if enqueued_any_gpu:
-                                    try:
-                                        with torch.cuda.device(_dev):
-                                            err_ev = torch.cuda.Event()
-                                            err_ev.record(_cstream)
+                                    with torch.cuda.device(_dev):
+                                        err_fence = self._record_dma_fence_or_sync(_cstream, _dev)
+                                    if err_fence is not None:
                                         for ln_rem, rem_cnt in layer_remaining.items():
                                             if rem_cnt > 0 and ln_rem not in _cuda_ev_map:
-                                                _cuda_ev_map[ln_rem] = err_ev
-                                    except Exception:
-                                        pass
+                                                _cuda_ev_map[ln_rem] = err_fence
                                 self._warn_fail_open(f"start_load_kv({_req_id}:overlap)", exc)
                             finally:
                                 for ev_obj in _all_ready_events:
@@ -2842,10 +2900,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                             grp.bank_load_events[bank] = ev
                                 finally:
                                     if batch_enqueued and is_cuda_layer:
-                                        with gpu_sync_allowed():
-                                            fence_ev = torch.cuda.Event()
-                                            fence_ev.record(torch.cuda.current_stream(sample_dev))
-                                            grp.bank_load_events[bank] = fence_ev
+                                        grp.bank_load_events[bank] = self._record_dma_fence_or_sync(
+                                            torch.cuda.current_stream(sample_dev), sample_dev
+                                        )
                         finally:
                             if pending_fut is not None:
                                 try:
@@ -2881,10 +2938,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                         grp.bank_load_events[0] = ev
                             finally:
                                 if batch_enqueued and is_cuda_layer:
-                                    with gpu_sync_allowed():
-                                        fence_ev = torch.cuda.Event()
-                                        fence_ev.record(torch.cuda.current_stream(sample_dev))
-                                        grp.bank_load_events[0] = fence_ev
+                                    grp.bank_load_events[0] = self._record_dma_fence_or_sync(
+                                        torch.cuda.current_stream(sample_dev), sample_dev
+                                    )
                             if grp.bank_load_events[0] is not None:
                                 # Synchronize before the next iteration overwrites bank 0 slots.
                                 with gpu_sync_allowed():
@@ -3007,10 +3063,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                         and m_dev is not None
                                         and getattr(m_dev, "type", "") == "cuda"
                                     ):
-                                        with gpu_sync_allowed():
-                                            m_ev = torch.cuda.Event()
-                                            m_ev.record(torch.cuda.current_stream(m_dev))
-                                            self._mamba_load_event = m_ev
+                                        self._mamba_load_event = self._record_dma_fence_or_sync(
+                                            torch.cuda.current_stream(m_dev), m_dev
+                                        )
                             else:
                                 for slot_i, (_lname, layer_cache) in enumerate(batch_layers):
                                     raw_block = self._mamba_pool.read_slot(slot_i)
@@ -3083,10 +3138,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                     )
                                 finally:
                                     if a_dev is not None and getattr(a_dev, "type", "") == "cuda":
-                                        with gpu_sync_allowed():
-                                            a_ev = torch.cuda.Event()
-                                            a_ev.record(torch.cuda.current_stream(a_dev))
-                                            self._aux_load_event = a_ev
+                                        self._aux_load_event = self._record_dma_fence_or_sync(
+                                            torch.cuda.current_stream(a_dev), a_dev
+                                        )
                             else:
                                 raw_blocks = [self._aux_pool.read_slot(bi) for bi in range(len(transfers))]
                                 self._unpack_recurrent_blocks(layer_cache, dst_b, raw_blocks)
@@ -3164,7 +3218,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             ready_ev.wait()
             cuda_ev = self._layer_load_cuda_events.pop(layer_name_or_req_id, None)
             dev = self._layer_load_devices.pop(layer_name_or_req_id, None)
-            if cuda_ev is not None and torch is not None and torch.cuda.is_available():
+            if isinstance(cuda_ev, _PoisonedDmaFence):
+                cuda_ev.synchronize()
+            elif cuda_ev is not None and torch is not None and torch.cuda.is_available():
                 with gpu_sync_allowed():
                     torch.cuda.current_stream(dev).wait_event(cuda_ev)
         return None
@@ -3279,9 +3335,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         self._collect_save_future(prev_fut, f"save_attention({layer_name})")
                     prev_load_ev = grp.bank_load_events[bank]
                     if prev_load_ev is not None:
-                        grp.bank_load_events[bank] = None
                         with gpu_sync_allowed():
                             prev_load_ev.synchronize()
+                        grp.bank_load_events[bank] = None
                     slot_off = bank * bank_slot_stride
                     byte_off = slot_off * slot_bytes
                     transfers = []
@@ -3333,9 +3389,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     if grp is not None and grp.bank_load_events:
                         prev_load_ev = grp.bank_load_events[0]
                         if prev_load_ev is not None:
-                            grp.bank_load_events[0] = None
                             with gpu_sync_allowed():
                                 prev_load_ev.synchronize()
+                            grp.bank_load_events[0] = None
                     with gpu_sync_allowed():
                         kv_sel = (
                             kv_layer[:, blk_idx]

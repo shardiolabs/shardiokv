@@ -38,6 +38,8 @@ from shardiokv_vllm.connector import (
     ShardioKVConnector,
     ShardioKVConnectorMetadata,
     VllmReqTransfer,
+    _DmaFenceUnrecoverable,
+    _PoisonedDmaFence,
 )
 
 try:
@@ -649,6 +651,96 @@ class WarmHitTtftOptimizationTests(unittest.TestCase):
                 os.environ.pop("SHARDIOKV_LAYER_OVERLAP", None)
             else:
                 os.environ["SHARDIOKV_LAYER_OVERLAP"] = old_env
+
+    @unittest.skipIf(torch is None or not torch.cuda.is_available(), "CUDA unavailable")
+    def test_dma_fence_fallback_stream_sync_and_poisoned_fence_blocks_reuse(self) -> None:
+        """Fault-injection test: failed Event.record falls back to stream.synchronize(); if both
+        fail, `_PoisonedDmaFence` prevents unsafe pool/bank reuse and fails closed on layer wait."""
+        token = secrets.token_hex(32)
+        sock, _ = self._spawn_daemon("dma-fence-fault", token_hex=token, codec="fp8")
+        conn = ShardioKVConnector(
+            socket_path=sock,
+            launch_token_hex=token,
+            model_id="test/dma-fence-fault",
+            n_layers=2,
+            n_kv_heads=4,
+            head_dim=128,
+            chunk_tokens=16,
+            slot_bytes=8192,
+            preferred_codec="Fp8E4m3",
+        )
+        try:
+            dev = torch.device("cuda")
+            orig_event_cls = torch.cuda.Event
+
+            class _BrokenEvent:
+                def record(self, _stream: Any = None) -> None:
+                    raise RuntimeError("injected cudaEventRecord failure")
+
+            # Tier 1: Event.record fails -> fallback stream.synchronize() succeeds -> returns None!
+            synced = {"count": 0}
+
+            class _GoodStream:
+                def synchronize(self) -> None:
+                    synced["count"] += 1
+
+            torch.cuda.Event = _BrokenEvent  # type: ignore[misc]
+            try:
+                res = conn._record_dma_fence_or_sync(_GoodStream(), dev)
+                self.assertIsNone(res)
+                self.assertEqual(synced["count"], 1)
+
+                # Tier 2: BOTH Event.record AND stream.synchronize fail -> returns _PoisonedDmaFence!
+                class _BrokenStream:
+                    def synchronize(self) -> None:
+                        raise RuntimeError("injected cudaStreamSynchronize failure")
+
+                poisoned = conn._record_dma_fence_or_sync(_BrokenStream(), dev)
+                self.assertIsInstance(poisoned, _PoisonedDmaFence)
+            finally:
+                torch.cuda.Event = orig_event_cls  # type: ignore[misc]
+
+            # Verify poisoned fence blocks reuse on Mamba pool, Aux pool, and layer wait (fail-closed).
+            conn._mamba_load_event = poisoned
+            with self.assertRaises(_DmaFenceUnrecoverable):
+                conn._drain_mamba_load_event()
+            # Must remain poisoned after first refusal (never silently cleared!).
+            self.assertIsInstance(conn._mamba_load_event, _PoisonedDmaFence)
+            with self.assertRaises(_DmaFenceUnrecoverable):
+                conn._drain_mamba_load_event()
+
+            conn._aux_load_event = poisoned
+            with self.assertRaises(_DmaFenceUnrecoverable):
+                conn._drain_aux_load_event()
+            self.assertIsInstance(conn._aux_load_event, _PoisonedDmaFence)
+
+            # Layer waiter must fail closed rather than silently proceeding without GPU ordering.
+            import threading
+
+            conn._standalone = False
+            ev_ready = threading.Event()
+            ev_ready.set()
+            conn._layer_ready_events = {"model.layers.0.self_attn.attn": ev_ready}
+            conn._layer_load_cuda_events = {"model.layers.0.self_attn.attn": poisoned}
+            conn._layer_load_devices = {"model.layers.0.self_attn.attn": dev}
+            with self.assertRaises(_DmaFenceUnrecoverable):
+                conn.wait_for_layer_load("model.layers.0.self_attn.attn")
+
+            # Cleanup must not crash when unregistering poisoned pools (and skips unsafe munmap/close).
+            poisoned_mamba_pool = MemfdPool(num_slots=2, slot_bytes=4096)
+            conn._mamba_pool = poisoned_mamba_pool
+            conn.client.register_memfd_pool(conn._mamba_pool_id, poisoned_mamba_pool)
+            conn._mamba_load_event = poisoned
+            conn._aux_load_event = poisoned
+            conn.unregister_kv_caches()
+            self.assertIsNone(conn._mamba_load_event)
+            self.assertIsNone(conn._aux_load_event)
+            self.assertIsNone(conn._mamba_pool)
+            # Poisoned pool was detached without unsafe close while DMA was unprovable.
+            self.assertGreaterEqual(poisoned_mamba_pool.fd, 0)
+            poisoned_mamba_pool.close()
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":
