@@ -12,4 +12,4 @@ Verification: Rust workspace unit tests (including bit-exact 256-code `FP8M` dec
 
 # Release note: Performance
 
-- **Lower warm-hit TTFT on vLLM V1:** Added compact `FP8M` loads (`raw_fp8_dst_offset`) with pure-PyTorch GPU dequantization (~2× less PCIe H2D traffic), multi-layer bank batching per `StartLoad` RPC, layer-wise `_copy_stream` overlap via `wait_for_layer_load()`, single-RPC batched Mamba/GDN recurrent loads/saves over CUDA-pinned `memfd`, and hex-key combined hybrid `batch_exists` probing.
+- **Lower warm-hit TTFT on vLLM V1:** Added compact `FP8M` loads (`raw_fp8_dst_offset`) with pure-PyTorch GPU dequantization (~2× less PCIe H2D traffic), multi-layer bank batching per `StartLoad` RPC, layer-wise `_copy_stream` overlap via `wait_for_layer_load()`, single-RPC batched Mamba/GDN recurrent loads/saves over CUDA-pinned `memfd`, and hex-key combined hybrid `batch_exists` probing. Verified with unit and synthetic-CUDA tensor tests; live end-to-end GPU inference qualification remains a follow-up.

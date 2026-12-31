@@ -345,6 +345,8 @@ class WarmHitTtftOptimizationTests(unittest.TestCase):
             conn.bind_connector_metadata(meta_load)
             conn.start_load_kv(forward_context=None)
             if dev.type == "cuda":
+                self.assertIsNotNone(conn._mamba_load_event)
+                self.assertIsNotNone(conn._aux_load_event)
                 torch.cuda.synchronize(dev)
 
             # First load call MUST be 1 single batched RPC for all 20 Mamba layers!
@@ -355,6 +357,10 @@ class WarmHitTtftOptimizationTests(unittest.TestCase):
             for ln in idx_lnames:
                 self.assertTrue(torch.equal(idx_caches[ln][1], expected_idx[ln][0]))
                 self.assertTrue(torch.equal(idx_caches[ln][3], expected_idx[ln][1]))
+            if dev.type == "cuda":
+                conn.unregister_kv_caches()
+                self.assertIsNone(conn._mamba_load_event)
+                self.assertIsNone(conn._aux_load_event)
         finally:
             conn.close()
 
@@ -585,8 +591,64 @@ class WarmHitTtftOptimizationTests(unittest.TestCase):
                 self.assertEqual(conn.get_block_ids_with_load_errors(), set(blocks))
             finally:
                 conn._io_client.start_load = orig_io_load  # type: ignore[method-assign]
+
+            # 5. Staging tensors allocated under `torch.inference_mode()` on main thread MUST be
+            #    reusable by `_bg_load_layers` without triggering inference-tensor in-place errors.
+            conn._gpu_load_staging_banks.clear()
+            with torch.inference_mode():
+                # Pre-allocate inference-mode staging buffer via sync path, then reuse in overlap worker.
+                conn._layer_overlap_enabled = False
+                conn.bind_connector_metadata(meta_load)
+                conn.start_load_kv(forward_context=SimpleNamespace())
+                torch.cuda.synchronize(dev)
+
+            for ln in lnames:
+                kv_caches[ln].zero_()
+            conn._layer_overlap_enabled = True
+            with torch.inference_mode():
+                conn.bind_connector_metadata(meta_load)
+                conn.start_load_kv(forward_context=SimpleNamespace())
+                for ln in lnames:
+                    conn.wait_for_layer_load(ln)
+                    self.assertTrue(torch.equal(kv_caches[ln][:, blocks], ref_layers[ln]))
+                self.assertEqual(conn.get_block_ids_with_load_errors(), set())
+
+            # 6. Executor submit failure MUST NOT leave unsignaled `_layer_ready_events` that deadlock.
+            assert conn._io_executor is not None
+            orig_submit = conn._io_executor.submit
+
+            def _boom_submit(*args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError("injected submit failure")
+
+            conn._io_executor.submit = _boom_submit  # type: ignore[method-assign]
+            try:
+                conn.bind_connector_metadata(meta_load)
+                conn.start_load_kv(forward_context=SimpleNamespace())
+                for ln in lnames:
+                    conn.wait_for_layer_load(ln)
+                self.assertEqual(conn.get_block_ids_with_load_errors(), set(blocks))
+            finally:
+                conn._io_executor.submit = orig_submit  # type: ignore[method-assign]
         finally:
             conn.close()
+
+    def test_requires_piecewise_for_cudagraph_tracks_layer_overlap(self) -> None:
+        """`requires_piecewise_for_cudagraph()` returns True when layer_overlap is enabled."""
+        self.assertTrue(ShardioKVConnector.requires_piecewise_for_cudagraph({}))
+        self.assertTrue(ShardioKVConnector.requires_piecewise_for_cudagraph({"layer_overlap": True}))
+        self.assertFalse(ShardioKVConnector.requires_piecewise_for_cudagraph({"layer_overlap": False}))
+        old_env = os.environ.get("SHARDIOKV_LAYER_OVERLAP")
+        try:
+            os.environ["SHARDIOKV_LAYER_OVERLAP"] = "0"
+            self.assertFalse(ShardioKVConnector.requires_piecewise_for_cudagraph({}))
+            self.assertTrue(
+                ShardioKVConnector.requires_piecewise_for_cudagraph({"layer_overlap": True})
+            )
+        finally:
+            if old_env is None:
+                os.environ.pop("SHARDIOKV_LAYER_OVERLAP", None)
+            else:
+                os.environ["SHARDIOKV_LAYER_OVERLAP"] = old_env
 
 
 if __name__ == "__main__":

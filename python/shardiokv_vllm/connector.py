@@ -269,10 +269,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._mamba_pool: Optional[MemfdPool] = None
         self._mamba_slot_bytes: int = 0
         self._mamba_pool_slots: int = 16
+        self._mamba_load_event: Optional[Any] = None
         self._aux_pool_id: int = 2000
         self._aux_pool: Optional[MemfdPool] = None
         self._aux_slot_bytes: int = 0
         self._aux_pool_slots: int = 64
+        self._aux_load_event: Optional[Any] = None
         self._next_attn_pool_id: int = 1
         self._is_multi_group: bool = False
         self._extra_pool_slots_override: Optional[int] = None
@@ -640,6 +642,38 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         if not self._standalone and role == KVConnectorRole.WORKER:
             self.register_kv_caches()
 
+    @classmethod
+    def requires_piecewise_for_cudagraph(cls, extra_config: Optional[Dict[str, Any]] = None) -> bool:
+        """Require PIECEWISE CUDA graphs when layer-wise overlap (`wait_for_layer_load`) is enabled.
+
+        Full CUDA graph replay skips Python per-layer `wait_for_layer_load()` calls and could read
+        KV blocks before `_copy_stream` finishes loading them. Setting `layer_overlap: false` in
+        `kv_connector_extra_config` (or `SHARDIOKV_LAYER_OVERLAP=0`) disables background layer
+        overlap and allows full CUDA graphs.
+        """
+        cfg = extra_config or {}
+        if "layer_overlap" in cfg:
+            return bool(cfg["layer_overlap"])
+        return os.environ.get("SHARDIOKV_LAYER_OVERLAP", "1").lower() not in (
+            "0",
+            "false",
+            "no",
+        )
+
+    def _drain_mamba_load_event(self) -> None:
+        ev = getattr(self, "_mamba_load_event", None)
+        if ev is not None:
+            self._mamba_load_event = None
+            with gpu_sync_allowed():
+                ev.synchronize()
+
+    def _drain_aux_load_event(self) -> None:
+        ev = getattr(self, "_aux_load_event", None)
+        if ev is not None:
+            self._aux_load_event = None
+            with gpu_sync_allowed():
+                ev.synchronize()
+
     # ------------------------------------------------------------------
     # Pool lifecycle (supports sleep/wake, multi-group SWA/FP8/MLA, hybrid)
     # ------------------------------------------------------------------
@@ -994,11 +1028,13 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             self._pool_id = self._next_attn_pool_id
             self._next_attn_pool_id += 1
         if self._mamba_pool is not None:
+            self._drain_mamba_load_event()
             self._safe_unregister_pool(self._mamba_pool_id)
             self._mamba_pool.close()
             self._mamba_pool = None
             self._mamba_pool_id += 1
         if self._aux_pool is not None:
+            self._drain_aux_load_event()
             self._safe_unregister_pool(self._aux_pool_id)
             self._aux_pool.close()
             self._aux_pool = None
@@ -2630,14 +2666,16 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         #   3) vLLM main stream executes forward kernels on layers 0..L-1
                         # Each layer waits on its own CUDA event inside `wait_for_layer_load()`.
                         layer_names_ordered = [ln for ln, _ in group_layers]
-                        self._layer_ready_events = {ln: threading.Event() for ln in layer_names_ordered}
-                        self._layer_load_cuda_events = {}
-                        self._layer_load_devices = {ln: sample_dev for ln in layer_names_ordered}
+                        ready_map = {ln: threading.Event() for ln in layer_names_ordered}
+                        cuda_ev_map: Dict[str, Any] = {}
+                        devices_map = {ln: sample_dev for ln in layer_names_ordered}
                         # Track how many chunk-batches belong to each layer (normally 1).
                         layer_remaining: Dict[str, int] = {}
                         for wi in work_items:
                             layer_remaining[wi[0]] = layer_remaining.get(wi[0], 0) + 1
 
+                        # Perform all CUDA stream setup BEFORE publishing `_layer_ready_events`
+                        # so a setup failure can never leave unsignaled events that deadlock waiters.
                         with gpu_sync_allowed():
                             start_ev = torch.cuda.Event()
                             start_ev.record(torch.cuda.current_stream(sample_dev))
@@ -2656,16 +2694,17 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         _req_end_b = req.load_chunks * cb
                         _req_blocks = list(grp_blocks[_req_start_b:_req_end_b])
                         _batches = bank_batches
-                        _ready_map = dict(self._layer_ready_events)
-                        _all_ready_events = list(_ready_map.values())
-                        _cuda_ev_map = self._layer_load_cuda_events
+                        _ready_map = dict(ready_map)
+                        _all_ready_events = list(ready_map.values())
+                        _cuda_ev_map = cuda_ev_map
                         _dev = sample_dev
                         _cstream = copy_stream
                         _grp = grp
 
                         def _bg_load_layers() -> None:
+                            enqueued_any_gpu = False
                             try:
-                                with torch.cuda.device(_dev):
+                                with torch.inference_mode(), torch.cuda.device(_dev):
                                     for bi_idx, batch_items in enumerate(_batches):
                                         bank = bi_idx % num_banks
                                         prev_ev = _grp.bank_load_events[bank]
@@ -2675,19 +2714,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                         slot_off = bank * bank_slot_stride
                                         trs, scatter_plan = _prepare_bank_batch(batch_items, slot_off)
                                         io_cli.start_load(_req_id, trs)
-                                        last_ev = None
+                                        batch_enqueued = False
                                         with torch.cuda.stream(_cstream):
-                                            for (
-                                                lname,
-                                                kv_layer,
-                                                raw_n,
-                                                fp8_n,
-                                                r_idx,
-                                                f_idx,
-                                                r_off,
-                                                f_off,
-                                            ) in scatter_plan:
-                                                ev = _scatter_layer_from_bank(
+                                            try:
+                                                for (
+                                                    lname,
                                                     kv_layer,
                                                     raw_n,
                                                     fp8_n,
@@ -2695,15 +2726,31 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                                     f_idx,
                                                     r_off,
                                                     f_off,
-                                                    bank,
-                                                    target_stream=_cstream,
-                                                )
-                                                last_ev = ev
-                                                layer_remaining[lname] -= 1
-                                                if layer_remaining[lname] <= 0:
-                                                    _cuda_ev_map[lname] = ev
-                                                    _ready_map[lname].set()
-                                        _grp.bank_load_events[bank] = last_ev
+                                                ) in scatter_plan:
+                                                    batch_enqueued = True
+                                                    enqueued_any_gpu = True
+                                                    ev = _scatter_layer_from_bank(
+                                                        kv_layer,
+                                                        raw_n,
+                                                        fp8_n,
+                                                        r_idx,
+                                                        f_idx,
+                                                        r_off,
+                                                        f_off,
+                                                        bank,
+                                                        target_stream=_cstream,
+                                                    )
+                                                    if ev is not None:
+                                                        _grp.bank_load_events[bank] = ev
+                                                    layer_remaining[lname] -= 1
+                                                    if layer_remaining[lname] <= 0:
+                                                        _cuda_ev_map[lname] = ev
+                                                        _ready_map[lname].set()
+                                            finally:
+                                                if batch_enqueued:
+                                                    fence_ev = torch.cuda.Event()
+                                                    fence_ev.record(_cstream)
+                                                    _grp.bank_load_events[bank] = fence_ev
                             except Exception as exc:
                                 failed_set = getattr(self, "_failed_load_req_ids", None)
                                 if failed_set is not None:
@@ -2711,12 +2758,33 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 for b in _req_blocks:
                                     if b != 0:
                                         self._load_error_block_ids.add(int(b))
+                                if enqueued_any_gpu:
+                                    try:
+                                        with torch.cuda.device(_dev):
+                                            err_ev = torch.cuda.Event()
+                                            err_ev.record(_cstream)
+                                        for ln_rem, rem_cnt in layer_remaining.items():
+                                            if rem_cnt > 0 and ln_rem not in _cuda_ev_map:
+                                                _cuda_ev_map[ln_rem] = err_ev
+                                    except Exception:
+                                        pass
                                 self._warn_fail_open(f"start_load_kv({_req_id}:overlap)", exc)
                             finally:
                                 for ev_obj in _all_ready_events:
                                     ev_obj.set()
 
-                        self._active_layer_load_fut = io_exec.submit(_bg_load_layers)
+                        self._layer_ready_events = ready_map
+                        self._layer_load_cuda_events = cuda_ev_map
+                        self._layer_load_devices = devices_map
+                        try:
+                            self._active_layer_load_fut = io_exec.submit(_bg_load_layers)
+                        except Exception:
+                            self._layer_ready_events = {}
+                            self._layer_load_cuda_events = {}
+                            self._layer_load_devices = {}
+                            for ev_obj in _all_ready_events:
+                                ev_obj.set()
+                            raise
                         # Return immediately; vLLM synchronizes each layer via `wait_for_layer_load`.
                         return
 
@@ -2754,21 +2822,30 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                     )
                                     pending_fut = io_exec.submit(io_cli.start_load, req.req_id, next_trs)
 
-                                last_ev = None
-                                for (
-                                    _lname,
-                                    kv_layer,
-                                    raw_n,
-                                    fp8_n,
-                                    r_idx,
-                                    f_idx,
-                                    r_off,
-                                    f_off,
-                                ) in cur_plan:
-                                    last_ev = _scatter_layer_from_bank(
-                                        kv_layer, raw_n, fp8_n, r_idx, f_idx, r_off, f_off, bank
-                                    )
-                                grp.bank_load_events[bank] = last_ev
+                                batch_enqueued = False
+                                try:
+                                    for (
+                                        _lname,
+                                        kv_layer,
+                                        raw_n,
+                                        fp8_n,
+                                        r_idx,
+                                        f_idx,
+                                        r_off,
+                                        f_off,
+                                    ) in cur_plan:
+                                        batch_enqueued = True
+                                        ev = _scatter_layer_from_bank(
+                                            kv_layer, raw_n, fp8_n, r_idx, f_idx, r_off, f_off, bank
+                                        )
+                                        if ev is not None:
+                                            grp.bank_load_events[bank] = ev
+                                finally:
+                                    if batch_enqueued and is_cuda_layer:
+                                        with gpu_sync_allowed():
+                                            fence_ev = torch.cuda.Event()
+                                            fence_ev.record(torch.cuda.current_stream(sample_dev))
+                                            grp.bank_load_events[bank] = fence_ev
                         finally:
                             if pending_fut is not None:
                                 try:
@@ -2784,25 +2861,34 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 grp.bank_load_events[0] = None
                             trs, scatter_plan = _prepare_bank_batch(batch_items, 0)
                             self.client.start_load(request_id=req.req_id, transfers=trs)
-                            last_ev = None
-                            for (
-                                _lname,
-                                kv_layer,
-                                raw_n,
-                                fp8_n,
-                                r_idx,
-                                f_idx,
-                                r_off,
-                                f_off,
-                            ) in scatter_plan:
-                                last_ev = _scatter_layer_from_bank(
-                                    kv_layer, raw_n, fp8_n, r_idx, f_idx, r_off, f_off, 0
-                                )
-                            if last_ev is not None:
-                                grp.bank_load_events[0] = last_ev
+                            batch_enqueued = False
+                            try:
+                                for (
+                                    _lname,
+                                    kv_layer,
+                                    raw_n,
+                                    fp8_n,
+                                    r_idx,
+                                    f_idx,
+                                    r_off,
+                                    f_off,
+                                ) in scatter_plan:
+                                    batch_enqueued = True
+                                    ev = _scatter_layer_from_bank(
+                                        kv_layer, raw_n, fp8_n, r_idx, f_idx, r_off, f_off, 0
+                                    )
+                                    if ev is not None:
+                                        grp.bank_load_events[0] = ev
+                            finally:
+                                if batch_enqueued and is_cuda_layer:
+                                    with gpu_sync_allowed():
+                                        fence_ev = torch.cuda.Event()
+                                        fence_ev.record(torch.cuda.current_stream(sample_dev))
+                                        grp.bank_load_events[0] = fence_ev
+                            if grp.bank_load_events[0] is not None:
                                 # Synchronize before the next iteration overwrites bank 0 slots.
                                 with gpu_sync_allowed():
-                                    last_ev.synchronize()
+                                    grp.bank_load_events[0].synchronize()
                                 grp.bank_load_events[0] = None
 
                 # 2. Load ALL hybrid Mamba/GDN/PLE recurrent state groups 100% LOSSLESS
@@ -2898,26 +2984,33 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 if salt_list:
                                     m_spec["cache_salt"] = salt_list
                                 m_transfers.append(m_spec)
+                            self._drain_mamba_load_event()
                             self.client.start_load(
                                 request_id=req.req_id,
                                 transfers=m_transfers,
                             )
                             if m_pool_u8 is not None:
-                                for slot_i, (_lname, layer_cache) in enumerate(batch_layers):
-                                    s_off = slot_i * m_slot_bytes
-                                    self._unpack_recurrent_single_from_u8(
-                                        layer_cache,
-                                        dst_blocks,
-                                        m_pool_u8[s_off : s_off + m_slot_bytes],
-                                        idx_t=m_idx_t,
-                                    )
-                                if (
-                                    b_start + m_cap < len(present_layers)
-                                    and m_dev is not None
-                                    and getattr(m_dev, "type", "") == "cuda"
-                                ):
-                                    with gpu_sync_allowed():
-                                        torch.cuda.current_stream(m_dev).synchronize()
+                                m_enqueued = False
+                                try:
+                                    for slot_i, (_lname, layer_cache) in enumerate(batch_layers):
+                                        s_off = slot_i * m_slot_bytes
+                                        m_enqueued = True
+                                        self._unpack_recurrent_single_from_u8(
+                                            layer_cache,
+                                            dst_blocks,
+                                            m_pool_u8[s_off : s_off + m_slot_bytes],
+                                            idx_t=m_idx_t,
+                                        )
+                                finally:
+                                    if (
+                                        m_enqueued
+                                        and m_dev is not None
+                                        and getattr(m_dev, "type", "") == "cuda"
+                                    ):
+                                        with gpu_sync_allowed():
+                                            m_ev = torch.cuda.Event()
+                                            m_ev.record(torch.cuda.current_stream(m_dev))
+                                            self._mamba_load_event = m_ev
                             else:
                                 for slot_i, (_lname, layer_cache) in enumerate(batch_layers):
                                     raw_block = self._mamba_pool.read_slot(slot_i)
@@ -2975,24 +3068,25 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 if salt_list:
                                     ispec["cache_salt"] = salt_list
                                 transfers.append(ispec)
+                            self._drain_aux_load_event()
                             self.client.start_load(request_id=req.req_id, transfers=transfers)
                             if aux_pool_u8 is not None:
                                 n_tr = len(transfers)
-                                self._unpack_recurrent_batch_from_u8(
-                                    layer_cache,
-                                    dst_b,
-                                    aux_pool_u8[: n_tr * aux_slot_bytes],
-                                    aux_slot_bytes,
-                                )
                                 first_t = layer_cache[0] if isinstance(layer_cache, (list, tuple)) else layer_cache
                                 a_dev = getattr(first_t, "device", None)
-                                if (
-                                    end_ci < len(idx_keys)
-                                    and a_dev is not None
-                                    and getattr(a_dev, "type", "") == "cuda"
-                                ):
-                                    with gpu_sync_allowed():
-                                        torch.cuda.current_stream(a_dev).synchronize()
+                                try:
+                                    self._unpack_recurrent_batch_from_u8(
+                                        layer_cache,
+                                        dst_b,
+                                        aux_pool_u8[: n_tr * aux_slot_bytes],
+                                        aux_slot_bytes,
+                                    )
+                                finally:
+                                    if a_dev is not None and getattr(a_dev, "type", "") == "cuda":
+                                        with gpu_sync_allowed():
+                                            a_ev = torch.cuda.Event()
+                                            a_ev.record(torch.cuda.current_stream(a_dev))
+                                            self._aux_load_event = a_ev
                             else:
                                 raw_blocks = [self._aux_pool.read_slot(bi) for bi in range(len(transfers))]
                                 self._unpack_recurrent_blocks(layer_cache, dst_b, raw_blocks)
@@ -3377,6 +3471,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         if ln in self._registered_kv_caches
                     ]
                     for b_start in range(0, len(present_layers), m_cap):
+                        self._drain_mamba_load_event()
                         batch_layers = present_layers[b_start : b_start + m_cap]
                         m_transfers: List[Dict[str, Any]] = []
                         for slot_i, (lname, layer_cache) in enumerate(batch_layers):
@@ -3466,6 +3561,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         continue
                     raw_blocks = self._pack_recurrent_blocks(layer_cache, src_blocks)
                     for start_i in range(0, len(delta_keys), aux_cap):
+                        self._drain_aux_load_event()
                         end_i = min(len(delta_keys), start_i + aux_cap)
                         transfers = []
                         for bi, rel_i in enumerate(range(start_i, end_i)):

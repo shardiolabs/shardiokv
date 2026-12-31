@@ -658,8 +658,19 @@ impl KvCodec for Fp8E4m3RustCodec {
 
 impl Fp8E4m3RustCodec {
     /// Validates a compact `FP8M` payload header and exact length against `raw_bytes`
-    /// without allocating or decoding. Used by the zero-decode GPU-dequant `StartLoad` path.
+    /// without allocating or decoding.
     pub fn validate_payload(p: &[u8], raw_bytes: usize) -> Result<(), CodecError> {
+        Self::validate_payload_with_dim(p, raw_bytes, None)
+    }
+
+    /// Validates a compact `FP8M` payload header, exact length against `raw_bytes`, and
+    /// optionally exact vector dimension `expected_dim` (required by GPU compact `FP8M` loads
+    /// so client stride calculations cannot diverge from stored vector geometry).
+    pub fn validate_payload_with_dim(
+        p: &[u8],
+        raw_bytes: usize,
+        expected_dim: Option<usize>,
+    ) -> Result<(), CodecError> {
         if p.len() < 10 || &p[0..4] != b"FP8M" {
             return Err(CodecError::Backend("corrupt FP8M header".into()));
         }
@@ -667,6 +678,13 @@ impl Fp8E4m3RustCodec {
         let d = u16::from_le_bytes(p[8..10].try_into().unwrap()) as usize;
         if d == 0 || n_vecs == 0 {
             return Err(CodecError::Backend("empty FP8M payload".into()));
+        }
+        if let Some(exp_d) = expected_dim
+            && d != exp_d
+        {
+            return Err(CodecError::Backend(format!(
+                "FP8M head_dim {d} != negotiated head_dim {exp_d}"
+            )));
         }
         let expected_p = n_vecs
             .checked_mul(2usize.saturating_add(d))

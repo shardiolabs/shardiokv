@@ -1748,9 +1748,11 @@ fn dispatch(
                             ),
                         };
                     }
-                    if let Err(e) =
-                        Fp8E4m3RustCodec::validate_payload(encoded.payload(), expected_sizes[idx])
-                    {
+                    if let Err(e) = Fp8E4m3RustCodec::validate_payload_with_dim(
+                        encoded.payload(),
+                        expected_sizes[idx],
+                        Some(head_dim),
+                    ) {
                         return WireResponse::Error {
                             code: "decode_failed".into(),
                             message: e.to_string(),
@@ -1806,11 +1808,11 @@ fn dispatch(
                     }
                 })
                 && {
-                    let mut ranges: Vec<(usize, usize, usize)> = fetched
+                    let mut ranges: Vec<((u64, u64), usize, usize)> = fetched
                         .iter()
                         .map(|(_, _, _, tgt)| {
                             let (p, s, e) = tgt.as_ref().expect("checked");
-                            (p.base_addr(), *s, *e)
+                            (p.backing_id(), *s, *e)
                         })
                         .collect();
                     ranges.sort_unstable();
@@ -5072,6 +5074,124 @@ mod tests {
         assert!(matches!(
             wrong_salt,
             WireResponse::Error { ref code, .. } if code == "salt_mismatch"
+        ));
+
+        // Negative: registering the SAME memfd fd under a second pool_id creates a distinct
+        // virtual mapping of the same backing file; overlapping byte offsets MUST fail closed!
+        assert!(matches!(
+            rpc(
+                &stream,
+                &WireRequest::RegisterPool {
+                    pool_id: 2,
+                    kind: PoolKind::Memfd,
+                    byte_len: pool_bytes as u64,
+                    ipc_handle: Vec::new(),
+                    slot_bytes: Some(slot_bytes as u32),
+                },
+                Some(fd.as_raw_fd()),
+            ),
+            WireResponse::Ok
+        ));
+        let aliased_overlap = rpc(
+            &stream,
+            &WireRequest::StartLoad {
+                op_id: 9,
+                request_id: "bad-aliased-memfd".into(),
+                transfers: vec![
+                    TransferSpec {
+                        key: k1,
+                        channel: ChannelKind::AttentionKv,
+                        layer_group_id: 0,
+                        rope_offset: 16,
+                        pool_id: 1,
+                        slot_ids: vec![5],
+                        cache_salt: salt.clone(),
+                        model_digest: [0x22; 32],
+                        raw_fp8_dst_offset: Some((5 * slot_bytes) as u64),
+                    },
+                    TransferSpec {
+                        key: k1,
+                        channel: ChannelKind::AttentionKv,
+                        layer_group_id: 0,
+                        rope_offset: 16,
+                        pool_id: 2,
+                        slot_ids: vec![5],
+                        cache_salt: salt.clone(),
+                        model_digest: [0x22; 32],
+                        raw_fp8_dst_offset: Some((5 * slot_bytes + 8) as u64),
+                    },
+                ],
+            },
+            None,
+        );
+        assert!(matches!(
+            aliased_overlap,
+            WireResponse::Error { ref code, .. } if code == "scatter_failed"
+        ));
+
+        // Negative: a client negotiating a different head_dim MUST NOT receive compact FP8M bytes
+        // encoded with head_dim=128 even though total raw_bytes match.
+        let stream_mismatch = UnixStream::connect(&sock).unwrap();
+        let mismatch_layout = KvLayoutFingerprint {
+            engine_kind: "vllm".into(),
+            dtype: "bf16".into(),
+            layout_tag: "test".into(),
+            tp_size: 1,
+            kv_rank: 0,
+            head_dim: 64,
+            n_kv_heads: 4,
+        };
+        assert!(matches!(
+            rpc(
+                &stream_mismatch,
+                &WireRequest::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    launch_token_hex: "ee".repeat(32),
+                    engine_id: "raw-fp8-dim-mismatch".into(),
+                    layout: mismatch_layout,
+                    preferred_codec: CodecId::Fp8E4m3,
+                    calib_digest: [0u8; 32],
+                },
+                None,
+            ),
+            WireResponse::HelloAck { .. }
+        ));
+        assert!(matches!(
+            rpc(
+                &stream_mismatch,
+                &WireRequest::RegisterPool {
+                    pool_id: 1,
+                    kind: PoolKind::Memfd,
+                    byte_len: pool_bytes as u64,
+                    ipc_handle: Vec::new(),
+                    slot_bytes: Some(slot_bytes as u32),
+                },
+                Some(fd.as_raw_fd()),
+            ),
+            WireResponse::Ok
+        ));
+        let dim_mismatch = rpc(
+            &stream_mismatch,
+            &WireRequest::StartLoad {
+                op_id: 1,
+                request_id: "bad-dim".into(),
+                transfers: vec![TransferSpec {
+                    key: k1,
+                    channel: ChannelKind::AttentionKv,
+                    layer_group_id: 0,
+                    rope_offset: 16,
+                    pool_id: 1,
+                    slot_ids: vec![5],
+                    cache_salt: salt,
+                    model_digest: [0x22; 32],
+                    raw_fp8_dst_offset: Some((5 * slot_bytes) as u64),
+                }],
+            },
+            None,
+        );
+        assert!(matches!(
+            dim_mismatch,
+            WireResponse::Error { ref code, .. } if code == "decode_failed"
         ));
 
         srv.stop();
