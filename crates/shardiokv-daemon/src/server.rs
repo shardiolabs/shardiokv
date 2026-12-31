@@ -279,6 +279,38 @@ impl PrefetchTracker {
     }
 }
 
+struct InFlightSparseAppend {
+    cache_salt: Vec<u8>,
+    model_digest: Digest32,
+    invalidated: bool,
+}
+
+struct SparseAppendFenceGuard<'a> {
+    shared: &'a SharedDaemon,
+    append_id: u64,
+    active: bool,
+}
+
+impl SparseAppendFenceGuard<'_> {
+    fn take_invalidated(mut self, st: &mut DaemonState) -> bool {
+        self.active = false;
+        st.in_flight_sparse_appends
+            .remove(&self.append_id)
+            .map(|entry| entry.invalidated)
+            .unwrap_or(true)
+    }
+}
+
+impl Drop for SparseAppendFenceGuard<'_> {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(mut st) = self.shared.state.lock()
+        {
+            st.in_flight_sparse_appends.remove(&self.append_id);
+        }
+    }
+}
+
 struct DaemonState {
     arena: KvArena,
     sparse: SparseSessionStore,
@@ -288,6 +320,9 @@ struct DaemonState {
     /// Until this deadline, remote peer promotions are suppressed so in-flight cross-peer
     /// fetches cannot repopulate a scope while a propagated purge converges across the mesh.
     promote_blocked_until: Option<Instant>,
+    /// Active lock-free Rayon sparse appends fenced by exact `PurgeScope` (salt/model/all).
+    next_sparse_append_id: u64,
+    in_flight_sparse_appends: HashMap<u64, InFlightSparseAppend>,
 }
 
 struct SharedDaemon {
@@ -351,6 +386,19 @@ impl SharedDaemon {
             PurgeScope::Model(md) => st.sparse.purge_model(*md),
             PurgeScope::All => st.sparse.purge_all(),
         };
+        // Scope-aware invalidation of any lock-free Rayon sparse appends currently in flight:
+        // only appends whose (cache_salt, model_digest) fall within `scope` are fenced, so
+        // unrelated tenants/slots recycling salts never abort active offloads.
+        for entry in st.in_flight_sparse_appends.values_mut() {
+            let matches = match scope {
+                PurgeScope::All => true,
+                PurgeScope::Salt(salt) => entry.cache_salt == *salt,
+                PurgeScope::Model(md) => entry.model_digest == *md,
+            };
+            if matches {
+                entry.invalidated = true;
+            }
+        }
         // Advance purge generation and extend the remote-promotion suppression fence while
         // holding state lock so no in-flight cross-peer load can resurrect revoked chunks.
         self.purge_gen.fetch_add(1, Ordering::AcqRel);
@@ -793,6 +841,8 @@ impl ShardioKvServer {
                 sparse,
                 pools: HashMap::new(),
                 promote_blocked_until: None,
+                next_sparse_append_id: 1,
+                in_flight_sparse_appends: HashMap::new(),
             }),
             saves: (Mutex::new(SaveTracker::default()), Condvar::new()),
             prefetches: (Mutex::new(PrefetchTracker::default()), Condvar::new()),
@@ -2081,10 +2131,10 @@ fn dispatch(
                     message: "sparse append requires at least one block".into(),
                 };
             }
-            // 1. Hold state mutex ONLY to capture purge_gen fence and gather raw block bytes.
-            let (purge_gen_before, blocks_raw, eff_head_dim, eff_n_kv_heads) = {
-                let st = shared.state.lock().unwrap();
-                let pg = shared.purge_gen.load(Ordering::Acquire);
+            // 1. Hold state mutex ONLY to gather raw block bytes and register a scope-aware
+            //    in-flight append fence so only matching PurgeScopes (salt/model/all) cancel it.
+            let (fence_guard, blocks_raw, eff_head_dim, eff_n_kv_heads) = {
+                let mut st = shared.state.lock().unwrap();
                 let default_slot_bytes = shared.cfg.slot_bytes;
                 let Some(reg) = st.pools.get(&(conn_id, pool_id)) else {
                     return WireResponse::Error {
@@ -2116,7 +2166,22 @@ fn dispatch(
                 } else {
                     def_kvh
                 };
-                (pg, gathered, hd, kvh)
+                let append_id = st.next_sparse_append_id;
+                st.next_sparse_append_id = st.next_sparse_append_id.wrapping_add(1);
+                st.in_flight_sparse_appends.insert(
+                    append_id,
+                    InFlightSparseAppend {
+                        cache_salt: cache_salt.clone(),
+                        model_digest,
+                        invalidated: false,
+                    },
+                );
+                let guard = SparseAppendFenceGuard {
+                    shared,
+                    append_id,
+                    active: true,
+                };
+                (guard, gathered, hd, kvh)
             };
 
             // 2. Run Rayon-parallel key extraction + codec compression OUTSIDE the state mutex
@@ -2140,12 +2205,11 @@ fn dispatch(
                 }
             };
 
-            // 3. Re-acquire state mutex, verify no concurrent Purge invalidated this append,
+            // 3. Re-acquire state mutex, verify no matching PurgeScope invalidated this append,
             //    then atomically admit and commit.
             let mut st = shared.state.lock().unwrap();
-            if shared.purge_gen.load(Ordering::Acquire) != purge_gen_before
-                || shared.shutting_down.load(Ordering::Acquire)
-            {
+            let invalidated = fence_guard.take_invalidated(&mut st);
+            if invalidated || shared.shutting_down.load(Ordering::Acquire) {
                 return WireResponse::Error {
                     code: "sparse_append_purged".into(),
                     message: "concurrent purge invalidated in-flight sparse append".into(),

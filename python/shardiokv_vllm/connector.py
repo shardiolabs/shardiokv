@@ -623,12 +623,23 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
             self._is_multi_group = len(groups) > 1 or len(self._attn_groups) > 1
 
-            # Choose the primary full-attention group (grows O(T), gets TurboQuant35/KVTC when BF16).
+            # Choose the primary full-attention group deterministically (independent of layer
+            # dict insertion order so reversed-order heterogeneous KVCacheGroups negotiate
+            # identical primary dtype and wire serialization).
+            def _primary_rank(g: AttnGroupSpec) -> Tuple[int, int, int, str, int]:
+                return (
+                    int(g.group_id),
+                    len(g.layer_names),
+                    1 if g.kv_dtype == "bf16" else 0,
+                    g.packed_format or "",
+                    int(g.slot_bytes),
+                )
+
             full_target_groups = [g for g in self._attn_groups if g.sliding_window is None and not g.is_draft]
             if full_target_groups:
-                self._primary_attn_group = full_target_groups[-1]
+                self._primary_attn_group = max(full_target_groups, key=_primary_rank)
             elif self._attn_groups:
-                self._primary_attn_group = self._attn_groups[-1]
+                self._primary_attn_group = max(self._attn_groups, key=_primary_rank)
 
             if self._primary_attn_group is not None:
                 pg = self._primary_attn_group
@@ -728,8 +739,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 f"pp_stage_probe_layers length {len(self._pp_stage_probe_layers)} != pp_size={self.pp_size}"
             )
 
-        self.layout = self._build_layout(self.kv_rank, self.pp_rank)
-        self.layout_digest = self._layout_digest_for_rank(self.kv_rank, self.pp_rank)
+        self.layout = self._build_layout(self.kv_rank, self.pp_rank, grp=self._primary_attn_group)
+        self.layout_digest = self._layout_digest_for_rank(
+            self.kv_rank, self.pp_rank, grp=self._primary_attn_group
+        )
 
         # On TP >= 2 or PP >= 2, the Scheduler must intersect chunk availability across EVERY
         # (pp_rank, tp_rank) pair so a partial-rank eviction or missing peer never triggers a worker cache_miss.
@@ -741,7 +754,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             )
         if self._probe_all_ranks:
             self._probe_rank_specs: List[Tuple[int, int, bytes]] = [
-                (p, r, self._layout_digest_for_rank(r, p))
+                (p, r, self._layout_digest_for_rank(r, p, grp=self._primary_attn_group))
                 for p in range(self.pp_size)
                 for r in range(self.tp_size)
             ]
@@ -1445,15 +1458,30 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         dtype_override: Optional[str] = None,
         head_dim_override: Optional[int] = None,
         n_kv_heads_override: Optional[int] = None,
+        grp: Optional[AttnGroupSpec] = None,
     ) -> Dict[str, Any]:
         layout_tag = (
             "K_THEN_V_NHD"
             if self.pp_size <= 1
             else f"K_THEN_V_NHD:pp{int(pp_rank)}of{self.pp_size}"
         )
-        eff_pf = getattr(self, "packed_format", None) if packed_format is None else packed_format
+        if grp is not None:
+            eff_pf = grp.packed_format if grp.packed_format is not None else ""
+            if dtype_override is None:
+                dtype_override = grp.kv_dtype
+            if head_dim_override is None and grp.head_dim > 0:
+                head_dim_override = grp.head_dim
+            if n_kv_heads_override is None and grp.n_kv_heads > 0:
+                n_kv_heads_override = grp.n_kv_heads
+        else:
+            eff_pf = getattr(self, "packed_format", None) if packed_format is None else packed_format
         if eff_pf:
             layout_tag = f"{layout_tag}:pf={eff_pf}"
+        elif grp is not None and not grp.use_compressed:
+            # Distinguish raw-slot wire serialization (`_pack_tensor_raw`) from canonical
+            # `K_THEN_V_NHD` serialization (`_pack_tensor_k_then_v`) so heterogeneous BF16/raw
+            # partitions can never collide on the same chunk key across different primary dtypes.
+            layout_tag = f"{layout_tag}:wire=raw:bs{int(grp.block_size)}"
         return {
             "engine_kind": "vllm",
             "dtype": self.dtype if dtype_override is None else str(dtype_override),
@@ -1472,17 +1500,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         *,
         grp: Optional[AttnGroupSpec] = None,
     ) -> bytes:
-        if grp is not None:
-            layout = self._build_layout(
-                kv_rank,
-                pp_rank,
-                packed_format=grp.packed_format if grp.packed_format is not None else "",
-                dtype_override=grp.kv_dtype,
-                head_dim_override=grp.head_dim or self.head_dim,
-                n_kv_heads_override=grp.n_kv_heads or self.n_kv_heads,
-            )
-        else:
-            layout = self._build_layout(kv_rank, pp_rank, packed_format=packed_format)
+        layout = self._build_layout(
+            kv_rank,
+            pp_rank,
+            packed_format=packed_format,
+            grp=grp,
+        )
         return hashlib.sha256(repr(sorted(layout.items())).encode("utf-8")).digest()
 
     def _group_needs_custom_layout(self, grp: Optional[AttnGroupSpec]) -> bool:
@@ -1492,9 +1515,18 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self_dtype = getattr(self, "dtype", None)
         self_hd = getattr(self, "head_dim", 0)
         self_kvh = getattr(self, "n_kv_heads", 0)
+        primary_grp = getattr(self, "_primary_attn_group", None)
+        self_use_comp = (
+            primary_grp.use_compressed
+            if primary_grp is not None
+            else (self_dtype == "bf16" if self_dtype is not None else grp.use_compressed)
+        )
+        self_bs = getattr(self, "_attn_block_size", 0)
         return (
             grp.packed_format != self_pf
             or (self_dtype is not None and grp.kv_dtype != self_dtype)
+            or (grp.use_compressed != self_use_comp)
+            or (not grp.use_compressed and not grp.packed_format and self_bs > 0 and grp.block_size != self_bs)
             or (grp.head_dim > 0 and self_hd > 0 and grp.head_dim != self_hd)
             or (grp.n_kv_heads > 0 and self_kvh > 0 and grp.n_kv_heads != self_kvh)
         )

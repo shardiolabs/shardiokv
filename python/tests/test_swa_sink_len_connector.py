@@ -11,17 +11,24 @@ from shardiokv_vllm.connector import ShardioKVConnector
 
 
 class _FakeClient:
-    """In-memory fake daemon client tracking stored keys and channel names."""
+    """In-memory fake daemon client tracking stored keys, channels, and real slot payloads."""
 
-    def __init__(self) -> None:
-        self.stored: Dict[Any, str] = {}
+    def __init__(self, shared_store: Dict[Any, Any] | None = None) -> None:
+        if shared_store is None:
+            shared_store = {"stored": {}, "payloads": {}}
+        self.stored: Dict[Any, str] = shared_store["stored"]
+        self.payloads: Dict[Any, List[bytes]] = shared_store["payloads"]
+        self.pools: Dict[int, Any] = {}
         self.supports_hex_keys = True
 
     def hello(self, **_kwargs: Any) -> Dict[str, Any]:
         return {"hex_keys": True, "retention": "standard"}
 
-    def register_memfd_pool(self, _pool_id: int, _pool: Any) -> None:
-        pass
+    def register_memfd_pool(self, pool_id: int, pool: Any) -> None:
+        self.pools[int(pool_id)] = pool
+
+    def unregister_pool(self, pool_id: int) -> None:
+        self.pools.pop(int(pool_id), None)
 
     def batch_exists(self, keys: Sequence[Any]) -> List[bool]:
         return [(tuple(k) if isinstance(k, list) else k) in self.stored for k in keys]
@@ -29,11 +36,28 @@ class _FakeClient:
     def start_save(self, transfers: Sequence[Dict[str, Any]]) -> int:
         for tr in transfers:
             k = tr["key"]
-            self.stored[tuple(k) if isinstance(k, list) else k] = str(tr.get("channel", "AttentionKv"))
+            key_id = tuple(k) if isinstance(k, list) else k
+            self.stored[key_id] = str(tr.get("channel", "AttentionKv"))
+            pool = self.pools.get(int(tr.get("pool_id", -1)))
+            if pool is not None and "slot_ids" in tr:
+                self.payloads[key_id] = [pool.read_slot(int(sid)) for sid in tr["slot_ids"]]
         return 1
 
     def wait_save(self, _op_id: int) -> Dict[str, Any]:
         return {}
+
+    def start_load(self, request_id: str = "", transfers: Sequence[Dict[str, Any]] = ()) -> int:
+        _ = request_id
+        for tr in transfers:
+            k = tr["key"]
+            key_id = tuple(k) if isinstance(k, list) else k
+            slots = self.payloads.get(key_id)
+            if slots is None:
+                raise RuntimeError(f"missing key {key_id}")
+            pool = self.pools[int(tr["pool_id"])]
+            for sid, raw in zip(tr["slot_ids"], slots):
+                pool.write_slot(int(sid), raw)
+        return 1
 
 
 def _build_lastkv_style_connector(sink_len: int = 128, sliding_window: int = 128) -> ShardioKVConnector:
@@ -611,7 +635,14 @@ class TestSwaSinkLenConnector(unittest.TestCase):
         from shardiokv_vllm.connector import ShardioKVConnectorMetadata, VllmReqTransfer
         from shardiokv_vllm.turboquant_backend import ShardioTurboQuantAttentionBackend
 
-        def _make_mixed_conn(mode: str):
+        def _make_mixed_conn(
+            mode: str,
+            *,
+            reverse_layers: bool = False,
+            n_bf16: int = 1,
+            n_packed: int = 1,
+            shared_store: Dict[Any, Any] | None = None,
+        ):
             old_env = os.environ.get("SHARDIOKV_INLINE_KV")
             orig_cls = cmod.ShardioKvClient
             tmp_tok = tempfile.NamedTemporaryFile("w", delete=False)
@@ -623,13 +654,18 @@ class TestSwaSinkLenConnector(unittest.TestCase):
                     block_size=16, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
                 )
                 packed_spec = ShardioTurboQuantAttentionBackend.customize_spec(bf16_spec)
-                # Genuine vLLM 0.36 group mixing BF16 boundary layer 0 and packed interior layer 1!
-                mixed_grp = KVCacheGroup.from_layers(
-                    {
-                        "model.layers.0.self_attn": FullAttentionManager.layer_config(bf16_spec),
-                        "model.layers.1.self_attn": FullAttentionManager.layer_config(packed_spec),
-                    }
-                )
+                entries = []
+                idx = 0
+                for _ in range(n_bf16):
+                    entries.append((f"model.layers.{idx}.self_attn", FullAttentionManager.layer_config(bf16_spec)))
+                    idx += 1
+                for _ in range(n_packed):
+                    entries.append((f"model.layers.{idx}.self_attn", FullAttentionManager.layer_config(packed_spec)))
+                    idx += 1
+                if reverse_layers:
+                    entries.reverse()
+                # Genuine vLLM 0.36 group mixing BF16 boundary and packed interior layers!
+                mixed_grp = KVCacheGroup.from_layers(dict(entries))
                 kv_cfg = SimpleNamespace(kv_cache_groups=[mixed_grp], prefix_cacheable_group_ids=(0,))
                 kv_tcfg = SimpleNamespace(
                     kv_connector_extra_config={
@@ -640,7 +676,7 @@ class TestSwaSinkLenConnector(unittest.TestCase):
                     }
                 )
                 hf = SimpleNamespace(
-                    num_hidden_layers=2,
+                    num_hidden_layers=n_bf16 + n_packed,
                     num_attention_heads=16,
                     num_key_value_heads=8,
                     head_dim=128,
@@ -657,7 +693,7 @@ class TestSwaSinkLenConnector(unittest.TestCase):
                     parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
                     kv_transfer_config=kv_tcfg,
                 )
-                cmod.ShardioKvClient = lambda *a, **kw: _FakeClient()  # type: ignore[assignment]
+                cmod.ShardioKvClient = lambda *a, **kw: _FakeClient(shared_store)  # type: ignore[assignment]
                 conn = ShardioKVConnector.__new__(ShardioKVConnector)
                 conn._kv_transfer_config = kv_tcfg
                 conn.__init__(vllm_config=vcfg, role=1, kv_cache_config=kv_cfg)
@@ -670,7 +706,9 @@ class TestSwaSinkLenConnector(unittest.TestCase):
                     os.environ["SHARDIOKV_INLINE_KV"] = old_env
                 Path(tmp_tok.name).unlink(missing_ok=True)
 
-        c35 = _make_mixed_conn("turboquant35")
+        shared_store: Dict[Any, Any] = {"stored": {}, "payloads": {}}
+        c35 = _make_mixed_conn("turboquant35", reverse_layers=False, shared_store=shared_store)
+        c35_rev = _make_mixed_conn("turboquant35", reverse_layers=True, shared_store=shared_store)
         c25 = _make_mixed_conn("turboquant25")
 
         # Must partition into 2 AttnGroupSpecs both pointing to group_id=0 with distinct pools & slot_bytes!
@@ -693,17 +731,41 @@ class TestSwaSinkLenConnector(unittest.TestCase):
         k25 = c25._chunk_keys_hex_for_request(toks, cache_salt=b"s", layer_group_id=1, max_chunks=2, grp=g_tq25)
         self.assertNotEqual(k35, k25)
 
-        # Register real heterogeneous tensors and exercise save_kv_layer on BOTH layers with zero size error!
-        kv_bf16 = torch.zeros((8, 2, 16, 8, 128), dtype=torch.bfloat16)
-        kv_tq35 = torch.zeros((8, 8, 16, 152), dtype=torch.uint8)
+        # Asymmetric majority-count mixed groups where one has primary=packed_u8 (bf16 raw)
+        # and the other has primary=bf16 (bf16 k_then_v) MUST produce disjoint BF16 chunk keys!
+        c_pack_maj = _make_mixed_conn("turboquant35", n_bf16=1, n_packed=2)
+        c_bf16_maj = _make_mixed_conn("turboquant35", n_bf16=2, n_packed=1)
+        g_bf16_raw = c_pack_maj._layer_to_group["model.layers.0.self_attn"]
+        g_bf16_ktv = c_bf16_maj._layer_to_group["model.layers.0.self_attn"]
+        self.assertFalse(g_bf16_raw.use_compressed)
+        self.assertTrue(g_bf16_ktv.use_compressed)
+        k_bf16_raw = c_pack_maj._chunk_keys_hex_for_request(
+            toks, cache_salt=b"s", layer_group_id=0, max_chunks=2, grp=g_bf16_raw
+        )
+        k_bf16_ktv = c_bf16_maj._chunk_keys_hex_for_request(
+            toks, cache_salt=b"s", layer_group_id=0, max_chunks=2, grp=g_bf16_ktv
+        )
+        self.assertNotEqual(k_bf16_raw, k_bf16_ktv)
+
+        # Cross-connector save -> load roundtrip with REVERSED layer insertion order and nonzero
+        # BF16 + uint8 tensors MUST restore every single BF16 element & packed byte bit-identically!
+        torch.manual_seed(99)
+        kv_bf16_src = torch.randn((2, 8, 16, 8, 128), dtype=torch.bfloat16)
+        kv_tq35_src = torch.randint(0, 256, (8, 8, 16, 152), dtype=torch.uint8)
+        kv_bf16_dst = torch.zeros_like(kv_bf16_src)
+        kv_tq35_dst = torch.zeros_like(kv_tq35_src)
+
         c35.register_kv_caches(
-            {"model.layers.0.self_attn": kv_bf16, "model.layers.1.self_attn": kv_tq35}
+            {"model.layers.0.self_attn": kv_bf16_src, "model.layers.1.self_attn": kv_tq35_src}
+        )
+        c35_rev.register_kv_caches(
+            {"model.layers.1.self_attn": kv_tq35_dst, "model.layers.0.self_attn": kv_bf16_dst}
         )
         try:
             self.assertEqual(g_bf16.kv_dtype, "bf16")
             self.assertEqual(g_tq35.kv_dtype, "packed_u8")
-            req = VllmReqTransfer(
-                req_id="mixed-1",
+            req_save = VllmReqTransfer(
+                req_id="mixed-save",
                 token_ids=toks,
                 group_block_ids=[[1, 2, 3, 4]],
                 cache_salt=b"s",
@@ -711,13 +773,43 @@ class TestSwaSinkLenConnector(unittest.TestCase):
                 store_start_chunk=0,
                 total_chunks=1,
             )
-            c35._connector_metadata = ShardioKVConnectorMetadata(requests=[req])
-            c35.save_kv_layer("model.layers.0.self_attn", kv_bf16, None)
-            c35.save_kv_layer("model.layers.1.self_attn", kv_tq35, None)
-            fake: _FakeClient = c35.client  # type: ignore[assignment]
-            self.assertEqual(len(fake.stored), 2)
+            c35._connector_metadata = ShardioKVConnectorMetadata(requests=[req_save])
+            c35.save_kv_layer("model.layers.0.self_attn", kv_bf16_src, None)
+            c35.save_kv_layer("model.layers.1.self_attn", kv_tq35_src, None)
+            self.assertEqual(len(shared_store["stored"]), 2)
+
+            probe_req = SimpleNamespace(
+                request_id="mixed-load",
+                prompt_token_ids=toks,
+                all_token_ids=toks,
+                cache_salt="s",
+            )
+            matched, _ = c35_rev.get_num_new_matched_tokens(probe_req, num_computed_tokens=0)
+            self.assertEqual(matched, 64)
+
+            req_load = VllmReqTransfer(
+                req_id="mixed-load",
+                token_ids=toks,
+                group_block_ids=[[2, 3, 4, 5]],
+                cache_salt=b"s",
+                load_chunks=1,
+                store_start_chunk=1,
+                total_chunks=1,
+            )
+            c35_rev._connector_metadata = ShardioKVConnectorMetadata(requests=[req_load])
+            c35_rev.start_load_kv(forward_context=None)
+
+            self.assertTrue(
+                torch.equal(kv_bf16_dst[:, 2:6], kv_bf16_src[:, 1:5]),
+                "reversed-order mixed group BF16 restoration must be bit-identical",
+            )
+            self.assertTrue(
+                torch.equal(kv_tq35_dst[2:6], kv_tq35_src[1:5]),
+                "reversed-order mixed group packed_u8 restoration must be bit-identical",
+            )
         finally:
             c35.unregister_kv_caches()
+            c35_rev.unregister_kv_caches()
 
 
 if __name__ == "__main__":

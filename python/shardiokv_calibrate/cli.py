@@ -3,7 +3,7 @@
 
 Self-contained wheel entrypoint (no repository-relative imports). Captures a short
 disjoint calibration corpus through a Hugging Face Transformer, un-RoPEs Keys,
-computes exact per-layer PCA + DP bit allocation, and writes a compact `.skvcalib`
+computes exact per-layer PCA + greedy rate-distortion bit allocation, and writes a compact `.skvcalib`
 binary file consumed directly by the zero-Python Rust
 `shardiokv-daemon --codec kvtc --kvtc-calib <file>`.
 """
@@ -255,14 +255,14 @@ class KvtcPerLayerCalibrator:
                     order = torch.argsort(eigvals_g, descending=True)
                     eigvecs_g = eigvecs_g[:, order]
 
-                    # Per-layer variances along the shared basis directions, then joint cross-layer DP.
+                    # Per-layer variances along the shared basis directions, then joint cross-layer greedy allocation.
                     layer_vars = []
                     for centered in mats:
                         proj = centered @ eigvecs_g
                         lv = (proj * proj).mean(dim=0).clamp(min=1e-12)
                         layer_vars.append(lv)
                     stacked_vars = torch.cat(layer_vars, dim=0).cpu().numpy()
-                    # Reserve 1 bit on each layer's highest-variance component before joint DP
+                    # Reserve 1 bit on each layer's highest-variance component before joint greedy allocation
                     # so every layer has >= 1 active component without exceeding the group budget.
                     min_idxs = [
                         i * d_cat + int(torch.argmax(layer_vars[i]).item()) for i in range(g_len)
@@ -294,7 +294,7 @@ class KvtcPerLayerCalibrator:
                             )
                         )
                 elif g_len > 1:
-                    # Per-layer PCA bases with JOINT cross-layer DP bit allocation across the group!
+                    # Per-layer PCA bases with JOINT cross-layer greedy bit allocation across the group!
                     per_eigs = []
                     per_vecs = []
                     for centered in mats:
@@ -510,7 +510,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         "--group-size",
         type=int,
         default=1,
-        help="Adjacent layers grouped for joint cross-layer DP bit allocation (default 1 = independent)",
+        help="Adjacent layers grouped for joint cross-layer greedy rate-distortion bit allocation (default 1 = independent)",
     )
     parser.add_argument(
         "--shared-basis",

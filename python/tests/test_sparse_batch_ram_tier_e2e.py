@@ -380,6 +380,29 @@ class TestSparseBatchRamTierAndHints(unittest.TestCase):
                                 return "fenced"
                             raise
 
+                    # 1. Concurrent purge of an UNRELATED salt MUST NEVER abort an in-flight append!
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                        f_app = ex.submit(_do_append)
+                        for _ in range(3):
+                            time.sleep(0.015)
+                            purger.purge_salt(b"unrelated-salt")
+                        unrelated_outcome = f_app.result()
+                    self.assertEqual(
+                        unrelated_outcome,
+                        "committed",
+                        "unrelated salt purge must not invalidate an active sparse append",
+                    )
+                    resp_ok, _ = writer.query_and_load_blocks(
+                        session_id="race-sess",
+                        layer_id=0,
+                        query=q,
+                        max_blocks=8,
+                        cache_salt=b"victim-salt",
+                    )
+                    self.assertEqual(resp_ok["total_blocks"], 256)
+                    purger.purge_salt(b"victim-salt")
+
+                    # 2. Concurrent purge of the MATCHING salt MUST fence the in-flight append!
                     fenced_hits = 0
                     for delay_s in (0.015, 0.03, 0.05, 0.08, 0.005):
                         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
