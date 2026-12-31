@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 640" role="img" aria-labelledby="skv-title skv-desc">
-<title id="skv-title">Shardio KV v0.8.0 architecture</title>
+<title id="skv-title">Shardio KV v0.9.0 architecture</title>
 <desc id="skv-desc">Two separate paths. Standard external prefix caching: vLLM V1 (KVConnector), SGLang (HiCache L3) and llama.cpp (proxy or C-ABI) connect across a process boundary to the shardiokv daemon, written in Rust. Control uses AF_UNIX with JSON v1, peer UID checks and a 0600 token. Payload uses memfd passed with SCM_RIGHTS, or opt-in CUDA IPC with a host copy. The daemon performs scoped lookup, per-salt quotas and LRU eviction. Its channel-enforced codec router sends attention KV to TurboQuant35, KVTC, Fp8 or Passthrough, and stores RecurrentState (Mamba/GDN) and Sink verbatim through forced passthrough. Blocks live in L1 host DRAM with an optional 0600 L2 disk tier of .skv files. Separate vLLM V1 sparse path, with no cross-request prefix reuse: the vLLM CUSTOM backend keeps a bounded active GPU KV set of 64 sink tokens, 512 recent tokens and the top 48 retrieved blocks of 16 tokens. It exchanges blocks with a Super-Box / DC-Box index and 8-bank async prefetch, backed by cold FP8 .sseg files on local disk.</desc>
 <defs>
 <style>
@@ -14,7 +14,7 @@
 
 <!-- Header -->
 <text class="skv-h" x="32" y="40" font-size="20" font-weight="600" fill="#f2f4f7">Shardio KV</text>
-<text class="skv-m" x="146" y="40" font-size="13" fill="#8a93a6">v0.8.0</text>
+<text class="skv-m" x="146" y="40" font-size="13" fill="#8a93a6">v0.9.0</text>
 <path d="M32 56H1088" stroke="#232830"/>
 
 <!-- Path 1: standard external prefix caching -->

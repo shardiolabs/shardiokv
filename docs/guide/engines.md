@@ -24,22 +24,35 @@ Add `shardiokv proxy` in front of vLLM to automatically isolate tenants by API k
 shardiokv proxy --listen 127.0.0.1:8080 --upstream http://127.0.0.1:8000 --engine vllm --salt-from-bearer
 ```
 
+### Inline In-HBM TurboQuant Paged Attention (`shardiokv run --inline-kv`)
+
+To multiply active GPU HBM KV capacity (`3.37×`–`5.83×`) on frozen vLLM models without retraining or patching vLLM, pass `--inline-kv`:
+
+```bash
+shardiokv run --inline-kv turboquant35 -- vllm serve Qwen/Qwen3-0.6B --kv-cache-memory-bytes 2147483648
+```
+
+`shardiokv run --inline-kv` registers `ShardioTurboQuantAttentionBackend` on vLLM's `AttentionBackendEnum.CUSTOM` via `vllm.general_plugins`:
+- **`turboquant35` (recommended):** Stateless rotated `K6+V3` (`152 B/tok/head` at `D=128`, `3.37×` smaller GPU KV), single-launch fused Triton store + block-tiled GQA Split-K decode with `UNIFORM_SINGLE_TOKEN_DECODE` CUDA Graphs ON. Live-verified on RTX 4090 (`vLLM 0.36.0`, `Qwen/Qwen3-0.6B`, `2 GiB` KV pool): `18,688 → 63,040` GPU KV tokens and `8/8` batch recall (`179.3` agg tok/s).
+- **`turboquant25`:** Rotated `K3+V2` (`88 B/tok/head`, `5.83×` smaller GPU KV, `108,928` GPU KV tokens in `2 GiB`); trades recall on small models (`1/4` at `B=4` on 0.6B) for maximum HBM density.
+- Compatible with `ShardioKVConnector` external prefix caching (storing `packed_u8` blocks losslessly with format-distinct layout fingerprints and canonical `K_THEN_V_NHD` dense BF16 serialization for mixed boundary layers) and `--retention memory-only`. Mutually exclusive with `--sparse`.
+
 ### Constant-VRAM Sparse Offload (`shardiokv run --sparse`)
 
 For long contexts that would otherwise exhaust GPU VRAM (32K–128K+ tokens), pass `--sparse`:
 
 ```bash
-shardiokv run --sparse -- vllm serve Qwen/Qwen3-0.6B --max-model-len 40960
+shardiokv run --sparse --sparse-ram-mib 512 --sparse-cross-layer-hints -- vllm serve Qwen/Qwen3-0.6B --max-model-len 40960
 ```
 
-`shardiokv run --sparse` registers Shardio KV's vLLM attention plugin (`--attention-backend CUSTOM` via `vllm.general_plugins`), caps vLLM's internal KV pool to `--kv-cache-mib` (default `512 MiB`, accommodating both dense and hybrid Mamba/GDN states), spills full-attention cold KV blocks to `0600` packed NVMe segments (`Fp8E4m3` by default), keeps interleaved sliding-window layers in a rolling GPU window, and retrieves only the relevant cold blocks asynchronously on decode. Tunables: `--sparse-sink` (default `64`), `--sparse-recent` (default `512`), `--sparse-max-blocks` (default `48`), `--sparse-refresh` (default `8`), and `--kv-cache-mib` (default `512`).
+`shardiokv run --sparse` registers Shardio KV's vLLM attention plugin (`--attention-backend CUSTOM` via `vllm.general_plugins`), caps vLLM's internal KV pool to `--kv-cache-mib` (default `512 MiB`, accommodating both dense and hybrid Mamba/GDN states), keeps an optional L1-RAM-first compressed cold tier (`--sparse-ram-mib <N>`) before spilling full-attention cold KV blocks to `0600` packed NVMe segments (`Fp8E4m3` by default), keeps interleaved sliding-window layers in a rolling GPU window, and retrieves relevant cold blocks via batched `SparseQueryBlocksBatch` RPCs and 3-zone (`[sink | cold | recent]`) Triton GQA decode. Tunables: `--sparse-sink` (default `64`), `--sparse-recent` (default `512`), `--sparse-max-blocks` (default `48`), `--sparse-refresh` (default `8`), `--sparse-ram-mib` (default `0` = direct NVMe), `--sparse-cross-layer-hints`, and `--kv-cache-mib` (default `512`).
 
 > **Tradeoffs:** Use default `shardiokv run` when your active context fits comfortably in VRAM, on models with NoPE (`layer_rope_theta=0` / `rope_type=none` / `no_rope_layer_interval`) full-attention layers such as `Muse-Glimmer-1.5` (where standard `SupportsHMA` caching achieves `3.54×` compression and exact recall; `--sparse` now refuses NoPE models by default unless `--sparse-allow-nope` / `SHARDIOKV_SPARSE_ALLOW_NOPE=1` is explicitly passed for experimentation), or on models with custom native sparse attention layers such as `Qwen4-35B-A3B` QSA. Use `--sparse` on dense or RoPE hybrid models when long-context KV cache would otherwise exhaust VRAM; initial prefill and decode are slower than in-VRAM full KV, and sparse retrieval may miss some needles compared to full attention.
 
 *(Need explicit flags for an orchestrator or `systemd` service? Run `shardiokv run --dry-run -- vllm serve ...` to inspect the exact `--kv-transfer-config` JSON, or pass `--attach` to connect to an existing `shardiokv serve` daemon.)*
 
 Key features:
-- **Hybrid architectures (`Qwen3.5`, `Qwen4`, `Mamba`, `GDN`, `PLE`, `QSA`):** Full-attention layers use the configured codec; linear/recurrent/indexer layers automatically route to `Channel::RecurrentState` (lossless).
+- **Hybrid architectures (`Qwen3.5`, `Qwen4`, `Mamba`, `GDN`, `PLE`, `QSA`, `sink_len` SWA):** Full-attention layers use the configured codec; linear/recurrent/indexer layers automatically route to `Channel::RecurrentState` (lossless, batched over CUDA-pinned `memfd`); sliding-window groups with `sink_len` protect leading sink chunks under `SinkTailVerbatim` and fail closed on unaligned boundaries *(unit-tested; live `sink_len`-pinned SWA checkpoint qualification pending)*.
 - **Per-request `cache_salt`:** Pass `cache_salt` directly or let `shardiokv proxy --salt-from-bearer` derive it from `Authorization: Bearer <token>`; chunks from different salts never collide and can be revoked synchronously via `shardiokv purge --salt <salt>` (add `--propagate` when using a multi-node peer pool).
 - **Multi-rank tensor & pipeline parallelism (`TP >= 2`, `PP >= 2`):** Each worker keys chunks by `(tp_size, kv_rank, pp_size, pp_rank)` (failing fast if distributed rank resolution fails on a multi-rank worker rather than aliasing rank 0) and opens an isolated per-connection `memfd` pool. The vLLM V1 scheduler resolves PP stage layer ownership using vLLM's `get_pp_indices` (honoring `VLLM_PP_LAYER_PARTITION`), probes all `(tp_rank, pp_rank)` ranks across each stage's owned layers (and all SWA/recurrent/indexer groups simultaneously at the candidate boundary) in batched `BatchExists` RPCs, and reports failed `start_load_kv` transfers via `get_block_ids_with_load_errors()` on single-group models or `KVConnectorTransferResults.failed_recving` (async load) on multi-group hybrid models. *(Set `"kv_load_failure_policy": "recompute"` in vLLM's `--kv-transfer-config` if you want vLLM to recompute failed external loads instead of its default `"fail"` policy. Live two-host `TP=2` and `PP=2` GPU qualification passed on GB10 with `vLLM 0.35.0` and `Qwen/Qwen3-4B`; see [benchmarks.md](benchmarks.md).)*
 - **`cumem` sleep/wake:** Automatically unregisters pools before sleep and re-registers on wake without losing cached chunks.

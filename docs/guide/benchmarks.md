@@ -4,6 +4,34 @@
 
 ---
 
+## 0. `v0.9.0` Live GPU Benchmarks (Warm-Hit TTFT, Inline TurboQuant, Batched RAM-Tiered `--sparse`, Grouped KVTC v2 & Live ZDR)
+
+### 0-I. 16 GiB Discrete GPU (`RTX 4090 Laptop`): Warm-Hit TTFT, Grouped KVTC v2 & `--retention memory-only` ZDR (`vLLM 0.36.0`, `Qwen/Qwen3-0.6B`)
+
+Verified end-to-end over `/v1/chat/completions` (`chat_template_kwargs.enable_thinking=false`) on `a4721a1` with `--max-model-len 10240 --max-num-batched-tokens 8192 --no-enable-prefix-caching --enforce-eager` (`7,966` chat tokens). Receipt: [rtx4090-v090-qual.json](../../bench/e2e_before_after/results/rtx4090-v090-qual.json).
+
+| Setup | Boot RSS | Cold TTFT / Cross-Tenant Cold | Warm TTFT (Turn 2 / Turn 1) | Post-Engine Restart | 4×8K RSS / Stored Ratio | Recall & Notes |
+|---|---:|---:|---:|---:|---:|---|
+| **Stock vLLM `0.36.0`** | `0 MiB` | `0.301 s` / `0.243 s` | `0.242 s` / `0.242 s` | — | `0 MiB` / — | Exact bare code (`4/4`) |
+| **Shardio KV `Fp8E4m3`** (`cb=4`, compact `FP8M` GPU dequant + overlap) | **`4.14 MiB`** | **`0.312 s`** / **`0.281 s`** | **`0.176 s` / `0.148 s`** (**`1.63×`** vs stock) | **`0.186 s`** | **`2,473.0 MiB`** (`1.91×`) | Exact bare code (`5/5`), `2,604/2,604` hits, daemon `decode p50 = 444 µs` (vs `1,106 µs` in `v0.7.0`) |
+| **Shardio KV `Passthrough`** (`cb=4`, multi-layer batching + overlap) | **`3.95 MiB`** | **`0.310 s`** / **`0.285 s`** | **`0.153 s` / `0.153 s`** (**`1.58×`** vs stock) | **`0.182 s`** | `3,720.5 MiB` (`1.00×`) | Exact bare code (`5/5`), `2,604/2,604` hits, daemon `decode p50 = 660 µs` |
+| **Shardio KV `KvtcPerLayer` v2** (`--group-size 4 --shared-basis`, `15.35 MiB` calib) | `610.0 MiB` | `1.353 s` / `1.215 s` | `1.474 s` / `1.429 s` | `1.447 s` | `1,832.9 MiB` (**`11.14×`** stored: `3.50 GiB → 321.7 MiB`) | Exact bare code (`5/5`), `2,604/2,604` hits; `2.68×` smaller `.skvcalib` than v1 (`41.10 → 15.35 MiB`). Optimize for storage density rather than sub-200 ms TTFT on tiny models |
+
+- **Live `--retention memory-only` ZDR (`--max-ttl-secs 1800`, same receipt):**
+  - `Fp8E4m3` + `shardiokv proxy --engine vllm --salt-from-bearer` (`7,967` tokens): unsalted request bypassed (`0` B stored, `0` hits, `0.330 s`, exact passkey); `Bearer tenant-alpha` cold `0.327 s` (`910.2 MB` L1, `0` L2 bytes) → warm **`0.169 s`** (`868` hits, exact passkey); cross-tenant `Bearer tenant-beta` `0` additional hits; `shardiokv purge --all` cleared the arena to `0` raw bytes / `0` L1 bytes remaining.
+  - Combined `--retention memory-only --inline-kv turboquant35` (`2 GiB` KV pool, CUDA Graphs ON, `8,513` tokens): **`63,040` GPU KV tokens (`3.37×`)**, unsalted bypassed (`0` B stored), salted cold `0.921 s` (`287.6 MB` packed_u8) → warm **`0.724 s`** (`924` hits), `3/3` exact passkey recall.
+
+### 0-II. 16 GiB Discrete GPU (`RTX 4090 Laptop`): Inline TurboQuant (`--inline-kv`) & Batched RAM-Tiered `--sparse` (`vLLM 0.36.0`, `Qwen/Qwen3-0.6B`, `2 GiB` KV Pool)
+
+| Setup | GPU KV Tokens (`2 GiB` pool) | 4K Needle Recall | Concurrent Batch Recall & Throughput | Notes |
+|---|---:|---|---|---|
+| **Stock BF16** (CUDA Graphs ON) | `18,688` (`1.00×`) | `True` (`0.157 s`) | `B=8`: `8/8` (`850.4` agg tok/s) | Baseline |
+| **`--inline-kv turboquant35`** (stateless `K6+V3`, CUDA Graphs ON) | **`63,040` (`3.37×`)** | **`True`** | `B=8`: **`8/8`** (**`179.3` agg tok/s**, with `ShardioKVConnector` saves active) | Raw kernel microbenchmark (`B=8, T=8,192`): `0.451 ms` vs `1.181 ms` BF16 SDPA (`2.62×` faster) |
+| **`--inline-kv turboquant25`** (rotated `K3+V2`, `--enforce-eager`) | **`108,928` (`5.83×`)** | `True` | `B=4`: `1/4` exact recall | Expected accuracy tradeoff of aggressive 2.5-bit compression on 0.6B; use `turboquant35` for exact recall |
+| **`--sparse --sparse-ram-mib 512 --sparse-cross-layer-hints`** (batched 3-zone Triton decode) | Bounded active KV | **`True`** | `B=4`: **`4/4`** (`0` `.sseg` NVMe spills — 100% L1 RAM); `B=8`: **`8/8`** (`23.0` agg tok/s, spills overflow to `224` `.sseg` files) | Approximate retrieval; zero cross-request prefix caching |
+
+---
+
 ## 0. `v0.6.0`–`v0.7.0` Live GPU Benchmarks (Data Plane, Durable L2, Peer Pool, `TP=2`/`PP=2`, and LMCache Comparison)
 
 ### 0A. GB10 Unified Memory (`121 GiB`): `Muse-Glimmer-1.5-30B-fp8` (`vLLM 0.35.0`, `27,960`-Token Shared Prefix)
