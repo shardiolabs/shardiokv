@@ -319,6 +319,112 @@ class TestSparseBatchRamTierAndHints(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    def test_concurrent_salt_purge_fences_in_flight_sparse_append(self) -> None:
+        import concurrent.futures
+        from shardiokv_vllm.client import ShardioKvClient
+        from shardiokv_vllm.hisparse_adapter import ShardioSparseOffloadClient
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proc, sock, tok_hex = self._start_daemon(
+                root,
+                sparse_ram_mib=32,
+                codec="turboquant35",
+                extra_env={"RAYON_NUM_THREADS": "1"},
+            )
+            try:
+                writer = ShardioSparseOffloadClient(
+                    socket_path=sock,
+                    launch_token_hex=tok_hex,
+                    model_id="test-purge-fence",
+                    n_kv_heads=2,
+                    head_dim=64,
+                    tokens_per_block=16,
+                    max_staging_blocks=256,
+                    num_prefetch_banks=2,
+                    preferred_codec="TurboQuant35",
+                )
+                purger = ShardioKvClient(sock, tok_hex, timeout_s=10.0)
+                purger.hello(
+                    engine_id="test-purger",
+                    layout={
+                        "engine_kind": "vllm_hisparse",
+                        "dtype": "bf16",
+                        "layout_tag": "K_THEN_V_HTD",
+                        "tp_size": 1,
+                        "kv_rank": 0,
+                        "head_dim": 64,
+                        "n_kv_heads": 2,
+                    },
+                    preferred_codec="TurboQuant35",
+                )
+                try:
+                    torch.manual_seed(31)
+                    # Large batch (256 blocks) with TurboQuant35 under 1 Rayon thread takes ~100-300ms
+                    # to compress, giving client 2's salt purge a clean window to race mid-flight.
+                    kv_big = torch.randn((256, 2, 2, 16, 64), dtype=torch.bfloat16) * 0.2
+                    q = torch.randn((2, 64), dtype=torch.float32)
+
+                    def _do_append() -> str:
+                        try:
+                            writer.append_cold_blocks(
+                                session_id="race-sess",
+                                layer_id=0,
+                                kv_blocks=kv_big,
+                                base_token_offset=0,
+                                cache_salt=b"victim-salt",
+                            )
+                            return "committed"
+                        except RuntimeError as exc:
+                            if "[sparse_append_purged]" in str(exc):
+                                return "fenced"
+                            raise
+
+                    fenced_hits = 0
+                    for delay_s in (0.015, 0.03, 0.05, 0.08, 0.005):
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                            f_app = ex.submit(_do_append)
+                            time.sleep(delay_s)
+                            purger.purge_salt(b"victim-salt")
+                            outcome = f_app.result()
+                        if outcome == "fenced":
+                            fenced_hits += 1
+                            resp, _ = writer.query_and_load_blocks(
+                                session_id="race-sess",
+                                layer_id=0,
+                                query=q,
+                                max_blocks=8,
+                                cache_salt=b"victim-salt",
+                            )
+                            self.assertEqual(resp["total_blocks"], 0)
+                            break
+                        else:
+                            # If append finished before or started after purge, clean up and retry.
+                            purger.purge_salt(b"victim-salt")
+                            resp, _ = writer.query_and_load_blocks(
+                                session_id="race-sess",
+                                layer_id=0,
+                                query=q,
+                                max_blocks=8,
+                                cache_salt=b"victim-salt",
+                            )
+                            self.assertEqual(resp["total_blocks"], 0)
+                    self.assertGreaterEqual(
+                        fenced_hits,
+                        1,
+                        "expected at least one mid-flight sparse append to be fenced by concurrent purge_salt",
+                    )
+                finally:
+                    purger.close()
+                    writer.close()
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
 
 if __name__ == "__main__":
     unittest.main()

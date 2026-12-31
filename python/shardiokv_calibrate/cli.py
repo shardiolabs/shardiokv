@@ -98,8 +98,10 @@ def allocate_bits_dp(
     allowed_bits: Tuple[int, ...] = (0, 1, 2, 3, 4, 6, 8),
     min_active_indices: Optional[List[int]] = None,
 ) -> Any:
-    """Rate-distortion optimal bit allocation across PCA components via max-heap marginal gain.
+    """Greedy marginal-gain rate-distortion bit allocation across PCA components.
 
+    Uses a max-heap over `(distortion_drop / bit_cost)` upgrades (a fast heuristic rather than
+    exact knapsack dynamic programming; keeps the `allocate_bits_dp` symbol for compatibility).
     When `min_active_indices` is provided (e.g., component 0 of every layer in a cross-layer
     group), reserves the minimum non-zero bit width at each required index BEFORE running the
     greedy marginal-gain loop so every layer has at least one active component without ever
@@ -170,14 +172,14 @@ class LayerPcaCalib:
 
 
 class KvtcPerLayerCalibrator:
-    """Per-layer or cross-layer grouped PCA + DP bit allocation calibrator for `shardiokv-daemon --codec kvtc`.
+    """Per-layer or cross-layer grouped PCA + greedy rate-distortion bit allocator for `shardiokv-daemon --codec kvtc`.
 
-    - `group_size == 1`: independent per-layer PCA + per-layer DP bit allocation (`.skvcalib` v1).
-    - `group_size > 1, shared_basis=False`: per-layer PCA with **joint cross-layer DP bit allocation**
+    - `group_size == 1`: independent per-layer PCA + per-layer greedy marginal-gain bit allocation (`.skvcalib` v1).
+    - `group_size > 1, shared_basis=False`: per-layer PCA with **joint cross-layer greedy marginal-gain bit allocation**
       across each group of `group_size` adjacent layers (`.skvcalib` v1, reallocating bits from
       low-variance redundant layers to high-variance anchor layers).
     - `group_size > 1, shared_basis=True`: shared pooled PCA basis per group of `group_size` layers
-      with per-layer means/stds and joint DP bit allocation (`.skvcalib` v2, ~`group_size`x smaller
+      with per-layer means/stds and joint greedy marginal-gain bit allocation (`.skvcalib` v2, ~`group_size`x smaller
       calibration artifact).
     """
 

@@ -596,6 +596,129 @@ class TestSwaSinkLenConnector(unittest.TestCase):
         matched, _ = conn.get_num_new_matched_tokens(req, num_computed_tokens=64)
         self.assertEqual(matched, 7 * 64)
 
+    def test_mixed_bf16_and_packed_vllm_group_partitions_pools_and_keys(self) -> None:
+        try:
+            import torch
+            from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+            from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+        except Exception:
+            self.skipTest("vLLM 0.36+ KVCacheGroup API not installed")
+
+        import os
+        import tempfile
+        from pathlib import Path
+        import shardiokv_vllm.connector as cmod
+        from shardiokv_vllm.connector import ShardioKVConnectorMetadata, VllmReqTransfer
+        from shardiokv_vllm.turboquant_backend import ShardioTurboQuantAttentionBackend
+
+        def _make_mixed_conn(mode: str):
+            old_env = os.environ.get("SHARDIOKV_INLINE_KV")
+            orig_cls = cmod.ShardioKvClient
+            tmp_tok = tempfile.NamedTemporaryFile("w", delete=False)
+            tmp_tok.write("00" * 32)
+            tmp_tok.close()
+            try:
+                os.environ["SHARDIOKV_INLINE_KV"] = mode
+                bf16_spec = AttentionSpec(
+                    block_size=16, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
+                )
+                packed_spec = ShardioTurboQuantAttentionBackend.customize_spec(bf16_spec)
+                # Genuine vLLM 0.36 group mixing BF16 boundary layer 0 and packed interior layer 1!
+                mixed_grp = KVCacheGroup.from_layers(
+                    {
+                        "model.layers.0.self_attn": FullAttentionManager.layer_config(bf16_spec),
+                        "model.layers.1.self_attn": FullAttentionManager.layer_config(packed_spec),
+                    }
+                )
+                kv_cfg = SimpleNamespace(kv_cache_groups=[mixed_grp], prefix_cacheable_group_ids=(0,))
+                kv_tcfg = SimpleNamespace(
+                    kv_connector_extra_config={
+                        "socket_path": "/tmp/fake-vllm-mixed.sock",
+                        "token_file": tmp_tok.name,
+                        "codec": "Passthrough",
+                        "chunk_blocks": 4,
+                    }
+                )
+                hf = SimpleNamespace(
+                    num_hidden_layers=2,
+                    num_attention_heads=16,
+                    num_key_value_heads=8,
+                    head_dim=128,
+                    hidden_size=2048,
+                )
+                vcfg = SimpleNamespace(
+                    model_config=SimpleNamespace(
+                        model="test/mixed-vllm-model",
+                        hf_config=hf,
+                        hf_text_config=hf,
+                        dtype=torch.bfloat16,
+                    ),
+                    cache_config=SimpleNamespace(block_size=16, cache_dtype="auto"),
+                    parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+                    kv_transfer_config=kv_tcfg,
+                )
+                cmod.ShardioKvClient = lambda *a, **kw: _FakeClient()  # type: ignore[assignment]
+                conn = ShardioKVConnector.__new__(ShardioKVConnector)
+                conn._kv_transfer_config = kv_tcfg
+                conn.__init__(vllm_config=vcfg, role=1, kv_cache_config=kv_cfg)
+                return conn
+            finally:
+                cmod.ShardioKvClient = orig_cls
+                if old_env is None:
+                    os.environ.pop("SHARDIOKV_INLINE_KV", None)
+                else:
+                    os.environ["SHARDIOKV_INLINE_KV"] = old_env
+                Path(tmp_tok.name).unlink(missing_ok=True)
+
+        c35 = _make_mixed_conn("turboquant35")
+        c25 = _make_mixed_conn("turboquant25")
+
+        # Must partition into 2 AttnGroupSpecs both pointing to group_id=0 with distinct pools & slot_bytes!
+        self.assertEqual(len(c35._attn_groups), 2)
+        g_bf16 = c35._layer_to_group["model.layers.0.self_attn"]
+        g_tq35 = c35._layer_to_group["model.layers.1.self_attn"]
+        g_tq25 = c25._layer_to_group["model.layers.1.self_attn"]
+        self.assertEqual(g_bf16.group_id, 0)
+        self.assertEqual(g_tq35.group_id, 0)
+        self.assertNotEqual(g_bf16.pool_id, g_tq35.pool_id)
+        self.assertEqual(g_bf16.kv_dtype, "bf16")
+        self.assertEqual(g_tq35.kv_dtype, "packed_u8")
+        self.assertEqual(g_bf16.slot_bytes, 2 * 16 * 8 * 128 * 2)  # 65536
+        self.assertEqual(g_tq35.slot_bytes, 16 * 8 * 152)          # 19456
+        self.assertEqual(g_tq25.slot_bytes, 16 * 8 * 88)           # 11264
+
+        # Interior packed layer keys MUST differ between turboquant35 and turboquant25!
+        toks = list(range(1, 129))
+        k35 = c35._chunk_keys_hex_for_request(toks, cache_salt=b"s", layer_group_id=1, max_chunks=2, grp=g_tq35)
+        k25 = c25._chunk_keys_hex_for_request(toks, cache_salt=b"s", layer_group_id=1, max_chunks=2, grp=g_tq25)
+        self.assertNotEqual(k35, k25)
+
+        # Register real heterogeneous tensors and exercise save_kv_layer on BOTH layers with zero size error!
+        kv_bf16 = torch.zeros((8, 2, 16, 8, 128), dtype=torch.bfloat16)
+        kv_tq35 = torch.zeros((8, 8, 16, 152), dtype=torch.uint8)
+        c35.register_kv_caches(
+            {"model.layers.0.self_attn": kv_bf16, "model.layers.1.self_attn": kv_tq35}
+        )
+        try:
+            self.assertEqual(g_bf16.kv_dtype, "bf16")
+            self.assertEqual(g_tq35.kv_dtype, "packed_u8")
+            req = VllmReqTransfer(
+                req_id="mixed-1",
+                token_ids=toks,
+                group_block_ids=[[1, 2, 3, 4]],
+                cache_salt=b"s",
+                load_chunks=0,
+                store_start_chunk=0,
+                total_chunks=1,
+            )
+            c35._connector_metadata = ShardioKVConnectorMetadata(requests=[req])
+            c35.save_kv_layer("model.layers.0.self_attn", kv_bf16, None)
+            c35.save_kv_layer("model.layers.1.self_attn", kv_tq35, None)
+            fake: _FakeClient = c35.client  # type: ignore[assignment]
+            self.assertEqual(len(fake.stored), 2)
+        finally:
+            c35.unregister_kv_caches()
+
 
 if __name__ == "__main__":
     unittest.main()

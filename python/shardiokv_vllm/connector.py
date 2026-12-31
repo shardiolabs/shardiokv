@@ -549,52 +549,79 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     or getattr(grp, "sink_len", None)
                 )
                 sink_len = int(sink_raw) if (sink_raw is not None and int(sink_raw) > 0) else 0
-                is_mla = ("mla" in spec_name) or bool(getattr(spec, "use_mla", False))
-                is_draft = all(_is_draft_layer_name(ln) for ln in attn_only)
-                g_kvh = int(getattr(spec, "num_kv_heads", hf_n_kv_heads))
-                g_hd = int(getattr(spec, "head_size", hf_head_dim))
-                state_cb_raw = getattr(spec, "state_content_bytes", None)
-                state_cb = int(state_cb_raw) if (state_cb_raw is not None and int(state_cb_raw) > 0) else None
-                g_dtype = _normalize_dtype_tag(getattr(spec, "dtype", None), default_kv_dtype)
-                if "nvfp4" in cache_kv_dtype_cfg.lower() and sliding_window is None:
-                    g_dtype = "nvfp4"
-                if state_cb is not None and (
-                    g_dtype == "packed_u8"
-                    or "uint8" in str(getattr(spec, "dtype", "")).lower()
-                    or "turboquant" in cache_kv_dtype_cfg.lower()
-                    or "ultraquant" in cache_kv_dtype_cfg.lower()
-                ):
-                    g_dtype = "packed_u8"
-                    g_packed_format = _resolve_packed_format_tag(
-                        spec, cache_kv_dtype_cfg, state_cb, g_hd, block_size=bs
-                    )
-                    est_slot_bytes = bs * max(1, g_kvh) * state_cb
-                else:
-                    g_packed_format = None
-                    elem_b = 1 if g_dtype in ("fp8", "nvfp4") else (4 if g_dtype == "fp32" else 2)
-                    est_slot_bytes = (
-                        bs * g_hd * elem_b if is_mla else 2 * bs * max(1, g_kvh) * g_hd * elem_b
-                    )
-
-                ag = AttnGroupSpec(
-                    group_id=gid,
-                    block_size=bs,
-                    layer_names=attn_only,
-                    sliding_window=sliding_window,
-                    sink_len=sink_len,
-                    is_mla=is_mla,
-                    is_draft=is_draft,
-                    kv_dtype=g_dtype,
-                    packed_format=g_packed_format,
-                    n_kv_heads=g_kvh,
-                    head_dim=g_hd,
-                    slot_bytes=est_slot_bytes,
-                    pool_id=self._next_attn_pool_id,
-                )
-                self._next_attn_pool_id += 1
-                self._attn_groups.append(ag)
+                # Partition layers within this block-table group by their actual per-layer
+                # `KVCacheSpec` representation (dtype, packed_format, head shape, MLA, draft,
+                # slot_bytes) so heterogeneous groups (e.g., BF16 boundary layers sharing a
+                # block table with TurboQuant packed interior layers in vLLM 0.36+) each get
+                # their own accurate layout fingerprint and staging pool while referencing the
+                # same `group_id` block table.
+                specs_map = getattr(grp, "kv_cache_specs", None)
+                has_per_layer_specs = isinstance(specs_map, dict) and bool(specs_map)
+                part_order: List[Tuple[Any, ...]] = []
+                part_layers: Dict[Tuple[Any, ...], List[str]] = {}
+                part_meta: Dict[Tuple[Any, ...], Tuple[bool, bool, str, Optional[str], int, int, int]] = {}
                 for ln in attn_only:
-                    self._layer_to_group[ln] = ag
+                    l_spec = specs_map.get(ln, spec) if has_per_layer_specs else spec
+                    l_spec_name = type(l_spec).__name__.lower() if l_spec is not None else spec_name
+                    l_is_mla = ("mla" in l_spec_name) or bool(getattr(l_spec, "use_mla", False))
+                    l_is_draft = _is_draft_layer_name(ln)
+                    l_kvh = int(getattr(l_spec, "num_kv_heads", hf_n_kv_heads))
+                    l_hd = int(getattr(l_spec, "head_size", hf_head_dim))
+                    l_scb_raw = getattr(l_spec, "state_content_bytes", None)
+                    l_scb = int(l_scb_raw) if (l_scb_raw is not None and int(l_scb_raw) > 0) else None
+                    l_dtype = _normalize_dtype_tag(getattr(l_spec, "dtype", None), default_kv_dtype)
+                    if "nvfp4" in cache_kv_dtype_cfg.lower() and sliding_window is None:
+                        l_dtype = "nvfp4"
+                    if l_scb is not None and (
+                        l_dtype == "packed_u8"
+                        or "uint8" in str(getattr(l_spec, "dtype", "")).lower()
+                        or "turboquant" in cache_kv_dtype_cfg.lower()
+                        or "ultraquant" in cache_kv_dtype_cfg.lower()
+                    ):
+                        l_dtype = "packed_u8"
+                        l_packed_fmt = _resolve_packed_format_tag(
+                            l_spec, cache_kv_dtype_cfg, l_scb, l_hd, block_size=bs
+                        )
+                        l_slot_bytes = bs * max(1, l_kvh) * l_scb
+                    else:
+                        l_packed_fmt = None
+                        elem_b = 1 if l_dtype in ("fp8", "nvfp4") else (4 if l_dtype == "fp32" else 2)
+                        l_slot_bytes = (
+                            bs * l_hd * elem_b
+                            if l_is_mla
+                            else 2 * bs * max(1, l_kvh) * l_hd * elem_b
+                        )
+                    pkey = (l_is_mla, l_is_draft, l_dtype, l_packed_fmt, l_kvh, l_hd, l_slot_bytes)
+                    if pkey not in part_layers:
+                        part_order.append(pkey)
+                        part_layers[pkey] = []
+                        part_meta[pkey] = pkey
+                    part_layers[pkey].append(ln)
+
+                for pkey in part_order:
+                    l_is_mla, l_is_draft, l_dtype, l_packed_fmt, l_kvh, l_hd, l_slot_bytes = part_meta[pkey]
+                    p_lns = part_layers[pkey]
+                    ag = AttnGroupSpec(
+                        group_id=gid,
+                        block_size=bs,
+                        layer_names=p_lns,
+                        sliding_window=sliding_window,
+                        sink_len=sink_len,
+                        is_mla=l_is_mla,
+                        is_draft=l_is_draft,
+                        kv_dtype=l_dtype,
+                        packed_format=l_packed_fmt,
+                        n_kv_heads=l_kvh,
+                        head_dim=l_hd,
+                        slot_bytes=l_slot_bytes,
+                        pool_id=self._next_attn_pool_id,
+                    )
+                    self._next_attn_pool_id += 1
+                    self._attn_groups.append(ag)
+                    for ln in p_lns:
+                        self._layer_to_group[ln] = ag
+
+            self._is_multi_group = len(groups) > 1 or len(self._attn_groups) > 1
 
             # Choose the primary full-attention group (grows O(T), gets TurboQuant35/KVTC when BF16).
             full_target_groups = [g for g in self._attn_groups if g.sliding_window is None and not g.is_draft]
@@ -632,9 +659,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             self._chunk_blocks = max(1, self.chunk_tokens // self._attn_block_size)
             for g in self._attn_groups:
                 g.chunk_blocks = max(1, self.chunk_tokens // g.block_size)
-                # Compressed AttentionKv requires BF16 K+V matching negotiated (head_dim, n_kv_heads).
+                # Compressed AttentionKv requires BOTH the group AND the negotiated session
+                # dtype to be BF16 with matching (head_dim, n_kv_heads).
                 g.use_compressed = (
                     g.kv_dtype == "bf16"
+                    and dtype == "bf16"
                     and not g.is_mla
                     and not g.is_draft
                     and g.head_dim == int(head_dim)
@@ -1014,6 +1043,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             grp.is_mla = True
                         grp.use_compressed = (
                             grp.kv_dtype == "bf16"
+                            and self.dtype == "bf16"
                             and not grp.is_mla
                             and not grp.is_draft
                             and grp.head_dim == self.head_dim
@@ -1052,7 +1082,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     grp.pool = MemfdPool(
                         g_slots,
                         max(1, grp.slot_bytes),
-                        name=f"shardiokv_attn_tp{self.kv_rank}_g{grp.group_id}",
+                        name=f"shardiokv_attn_tp{self.kv_rank}_g{grp.group_id}_p{grp.pool_id}",
                     )
                     if has_cuda_kv:
                         grp.pool.pin_cuda()
@@ -1407,7 +1437,14 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             )
 
     def _build_layout(
-        self, kv_rank: int, pp_rank: int = 0, packed_format: Optional[str] = None
+        self,
+        kv_rank: int,
+        pp_rank: int = 0,
+        packed_format: Optional[str] = None,
+        *,
+        dtype_override: Optional[str] = None,
+        head_dim_override: Optional[int] = None,
+        n_kv_heads_override: Optional[int] = None,
     ) -> Dict[str, Any]:
         layout_tag = (
             "K_THEN_V_NHD"
@@ -1419,19 +1456,48 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             layout_tag = f"{layout_tag}:pf={eff_pf}"
         return {
             "engine_kind": "vllm",
-            "dtype": self.dtype,
+            "dtype": self.dtype if dtype_override is None else str(dtype_override),
             "layout_tag": layout_tag,
             "tp_size": self.tp_size,
             "kv_rank": int(kv_rank),
-            "head_dim": self.head_dim,
-            "n_kv_heads": self.n_kv_heads,
+            "head_dim": self.head_dim if head_dim_override is None else int(head_dim_override),
+            "n_kv_heads": self.n_kv_heads if n_kv_heads_override is None else int(n_kv_heads_override),
         }
 
     def _layout_digest_for_rank(
-        self, kv_rank: int, pp_rank: int = 0, packed_format: Optional[str] = None
+        self,
+        kv_rank: int,
+        pp_rank: int = 0,
+        packed_format: Optional[str] = None,
+        *,
+        grp: Optional[AttnGroupSpec] = None,
     ) -> bytes:
-        layout = self._build_layout(kv_rank, pp_rank, packed_format=packed_format)
+        if grp is not None:
+            layout = self._build_layout(
+                kv_rank,
+                pp_rank,
+                packed_format=grp.packed_format if grp.packed_format is not None else "",
+                dtype_override=grp.kv_dtype,
+                head_dim_override=grp.head_dim or self.head_dim,
+                n_kv_heads_override=grp.n_kv_heads or self.n_kv_heads,
+            )
+        else:
+            layout = self._build_layout(kv_rank, pp_rank, packed_format=packed_format)
         return hashlib.sha256(repr(sorted(layout.items())).encode("utf-8")).digest()
+
+    def _group_needs_custom_layout(self, grp: Optional[AttnGroupSpec]) -> bool:
+        if grp is None:
+            return False
+        self_pf = getattr(self, "packed_format", None)
+        self_dtype = getattr(self, "dtype", None)
+        self_hd = getattr(self, "head_dim", 0)
+        self_kvh = getattr(self, "n_kv_heads", 0)
+        return (
+            grp.packed_format != self_pf
+            or (self_dtype is not None and grp.kv_dtype != self_dtype)
+            or (grp.head_dim > 0 and self_hd > 0 and grp.head_dim != self_hd)
+            or (grp.n_kv_heads > 0 and self_kvh > 0 and grp.n_kv_heads != self_kvh)
+        )
 
     def _get_prefix_digests(
         self,
@@ -1470,10 +1536,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             n_full = min(n_full, max_chunks)
         if n_full <= 0:
             return []
-        self_pf = getattr(self, "packed_format", None)
         eff_layout_digest = (
-            self._layout_digest_for_rank(self.kv_rank, self.pp_rank, packed_format=grp.packed_format)
-            if (layout_digest is None and grp is not None and grp.packed_format != self_pf)
+            self._layout_digest_for_rank(self.kv_rank, self.pp_rank, grp=grp)
+            if (layout_digest is None and self._group_needs_custom_layout(grp))
             else (self.layout_digest if layout_digest is None else layout_digest)
         )
         digests = (
@@ -1519,10 +1584,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             n_full = min(n_full, max_chunks)
         if n_full <= 0:
             return []
-        self_pf = getattr(self, "packed_format", None)
         eff_layout_digest = (
-            self._layout_digest_for_rank(self.kv_rank, self.pp_rank, packed_format=grp.packed_format)
-            if (layout_digest is None and grp is not None and grp.packed_format != self_pf)
+            self._layout_digest_for_rank(self.kv_rank, self.pp_rank, grp=grp)
+            if (layout_digest is None and self._group_needs_custom_layout(grp))
             else (self.layout_digest if layout_digest is None else layout_digest)
         )
         digests = (
@@ -1630,11 +1694,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         hex_mode = self._use_hex_wire_keys() if use_hex is None else use_hex
         flat_keys: List[Any] = []
         n_series = 0
-        self_pf = getattr(self, "packed_format", None)
+        custom_grp = self._group_needs_custom_layout(grp)
         for pp_r, tp_r, ld in self._probe_rank_specs:
             eff_ld = (
-                self._layout_digest_for_rank(tp_r, pp_r, packed_format=grp.packed_format)
-                if (grp is not None and grp.packed_format != self_pf)
+                self._layout_digest_for_rank(tp_r, pp_r, grp=grp)
+                if custom_grp
                 else ld
             )
             lids = stage_layer_ids.get(pp_r, [])
@@ -3460,9 +3524,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             if req.total_chunks <= req.store_start_chunk or gid >= len(req.group_block_ids):
                 continue
 
-            # Build and cache (batch_cis, blk_idx) once per (req, group) instead of allocating
-            # and H2D-copying `torch.tensor(batch_blocks)` on every transformer layer.
-            save_plan = req._save_plans.get(gid)
+            # Build and cache (batch_cis, blk_idx) once per (req, pool_id) so heterogeneous
+            # partitions sharing a block-table `gid` keep independent bank_chunks save plans.
+            plan_key = grp.pool_id if grp is not None else gid
+            save_plan = req._save_plans.get(plan_key)
             if save_plan is None:
                 grp_blocks = req.group_block_ids[gid]
                 valid_cis: List[int] = []
@@ -3481,7 +3546,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         blk_idx_t = torch.tensor(batch_blocks, dtype=torch.long, device=kv_layer.device)
                     batch_specs.append((batch_cis, blk_idx_t))
                 save_plan = batch_specs
-                req._save_plans[gid] = save_plan
+                req._save_plans[plan_key] = save_plan
             if not save_plan:
                 continue
 

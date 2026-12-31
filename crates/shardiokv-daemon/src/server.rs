@@ -2081,9 +2081,10 @@ fn dispatch(
                     message: "sparse append requires at least one block".into(),
                 };
             }
-            // 1. Hold state mutex ONLY to gather raw block bytes from the registered pool.
-            let (blocks_raw, eff_head_dim, eff_n_kv_heads) = {
+            // 1. Hold state mutex ONLY to capture purge_gen fence and gather raw block bytes.
+            let (purge_gen_before, blocks_raw, eff_head_dim, eff_n_kv_heads) = {
                 let st = shared.state.lock().unwrap();
+                let pg = shared.purge_gen.load(Ordering::Acquire);
                 let default_slot_bytes = shared.cfg.slot_bytes;
                 let Some(reg) = st.pools.get(&(conn_id, pool_id)) else {
                     return WireResponse::Error {
@@ -2115,7 +2116,7 @@ fn dispatch(
                 } else {
                     def_kvh
                 };
-                (gathered, hd, kvh)
+                (pg, gathered, hd, kvh)
             };
 
             // 2. Run Rayon-parallel key extraction + codec compression OUTSIDE the state mutex
@@ -2139,8 +2140,17 @@ fn dispatch(
                 }
             };
 
-            // 3. Re-acquire state mutex briefly for validated admission and atomic commit.
+            // 3. Re-acquire state mutex, verify no concurrent Purge invalidated this append,
+            //    then atomically admit and commit.
             let mut st = shared.state.lock().unwrap();
+            if shared.purge_gen.load(Ordering::Acquire) != purge_gen_before
+                || shared.shutting_down.load(Ordering::Acquire)
+            {
+                return WireResponse::Error {
+                    code: "sparse_append_purged".into(),
+                    message: "concurrent purge invalidated in-flight sparse append".into(),
+                };
+            }
             match st.sparse.commit_prepared_blocks(
                 &session_id,
                 &cache_salt,

@@ -230,32 +230,72 @@ pub struct DcBoxIndex {
 }
 
 impl DcBoxIndex {
-    /// Conservative RAM byte delta for adding `add_blocks` leaf blocks (each of width `dim`)
-    /// onto an index that currently holds `current_blocks` leaves, covering both `DcBoxEntry`
-    /// (`bmin`/`bmax` `i8` buffers + struct/allocator overhead) and newly created Level-2
-    /// `SuperBoxEntry` (`smin`/`smax` `f32` buffers + struct/allocator overhead).
+    #[inline]
+    fn vec_cap_for_len(len: usize) -> usize {
+        if len == 0 {
+            0
+        } else {
+            len.next_power_of_two().max(4)
+        }
+    }
+
+    /// Exact conservative total heap RAM bytes for a single head's `DcBoxIndex` holding `len`
+    /// leaf blocks of width `dim`, modeling Rust `Vec` power-of-two capacity growth (initial
+    /// capacity 4), leaf `bmin`/`bmax` `i8` buffers, Level-2 `SuperBoxEntry` `smin`/`smax` `f32`
+    /// buffers, and per-allocation allocator header overhead.
+    #[must_use]
+    pub fn ram_bytes_for_len(dim: usize, len: usize) -> Option<u64> {
+        if len == 0 {
+            return Some(0);
+        }
+        let entry_cap = Self::vec_cap_for_len(len);
+        let entries_vec = entry_cap
+            .checked_mul(std::mem::size_of::<DcBoxEntry>())?
+            .checked_add(16)?;
+        let leaf_bufs = dim.checked_mul(2)?.checked_add(32)?.checked_mul(len)?;
+
+        let n_sb = len.div_ceil(SUPER_BOX_GROUP);
+        let sb_cap = Self::vec_cap_for_len(n_sb);
+        let sb_vec = sb_cap
+            .checked_mul(std::mem::size_of::<SuperBoxEntry>())?
+            .checked_add(16)?;
+        let sb_bufs = dim.checked_mul(8)?.checked_add(32)?.checked_mul(n_sb)?;
+
+        let total = entries_vec
+            .checked_add(leaf_bufs)?
+            .checked_add(sb_vec)?
+            .checked_add(sb_bufs)?;
+        u64::try_from(total).ok()
+    }
+
+    /// Exact conservative RAM byte delta for adding `add_blocks` leaf blocks (each of width `dim`)
+    /// onto an index that currently holds `current_blocks` leaves. Telescopes cleanly so the sum
+    /// of incremental deltas equals `ram_bytes_for_len(dim, final_len)`.
     #[must_use]
     pub fn block_ram_delta(dim: usize, current_blocks: usize, add_blocks: usize) -> Option<u64> {
-        // Charge 2x struct size to conservatively cover Vec doubling spare capacity alongside
-        // exact heap buffers (`bmin`/`bmax` i8 and `smin`/`smax` f32) + allocator headers.
-        let leaf_bytes = dim
-            .checked_mul(2)?
-            .checked_add(std::mem::size_of::<DcBoxEntry>().checked_mul(2)?)?
-            .checked_add(32)?;
-        let leaves_total = leaf_bytes.checked_mul(add_blocks)?;
+        let before = Self::ram_bytes_for_len(dim, current_blocks)?;
+        let new_len = current_blocks.checked_add(add_blocks)?;
+        let after = Self::ram_bytes_for_len(dim, new_len)?;
+        Some(after.saturating_sub(before))
+    }
 
-        let cur_sb = current_blocks.div_ceil(SUPER_BOX_GROUP);
-        let new_total = current_blocks.checked_add(add_blocks)?;
-        let new_sb = new_total.div_ceil(SUPER_BOX_GROUP);
-        let added_sb = new_sb.saturating_sub(cur_sb);
-        let sb_bytes = dim
-            .checked_mul(8)?
-            .checked_add(std::mem::size_of::<SuperBoxEntry>().checked_mul(2)?)?
-            .checked_add(32)?;
-        let sb_total = sb_bytes.checked_mul(added_sb)?;
-
-        let total = leaves_total.checked_add(sb_total)?;
-        u64::try_from(total).ok()
+    /// Actual resident heap bytes currently allocated by this `DcBoxIndex` (entries Vec capacity,
+    /// super_boxes Vec capacity, and all inner `bmin`/`bmax`/`smin`/`smax` buffers).
+    #[must_use]
+    pub fn actual_heap_bytes(&self) -> usize {
+        let entries_vec = self.entries.capacity() * std::mem::size_of::<DcBoxEntry>();
+        let leaf_bufs: usize = self
+            .entries
+            .iter()
+            .map(|e| e.bmin.capacity() + e.bmax.capacity())
+            .sum();
+        let sb_vec = self.super_boxes.capacity() * std::mem::size_of::<SuperBoxEntry>();
+        let sb_bufs: usize = self
+            .super_boxes
+            .iter()
+            .map(|s| (s.smin.capacity() + s.smax.capacity()) * std::mem::size_of::<f32>())
+            .sum();
+        entries_vec + leaf_bufs + sb_vec + sb_bufs
     }
 
     pub fn new(dim: usize, block_size: usize) -> Result<Self, DcBoxError> {

@@ -21,6 +21,15 @@ use crate::kvtc::KvtcPerLayerRustCodec;
 
 const MAX_SPARSE_CANDIDATES_PER_QUERY: usize = 512;
 
+#[inline]
+fn vec_cap_for_len(len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        len.next_power_of_two().max(4)
+    }
+}
+
 fn sparse_batch_index_ram_bytes(
     head_dim: usize,
     n_kv_heads: usize,
@@ -32,10 +41,21 @@ fn sparse_batch_index_ram_bytes(
     let heads_total = per_head
         .checked_mul(n_kv_heads as u64)
         .ok_or_else(|| CodecError::Backend("sparse index head RAM overflow".into()))?;
-    // 2x struct size conservatively covers Vec<StoredSparseBlock> doubling spare capacity.
+    let new_blocks = current_blocks
+        .checked_add(add_blocks)
+        .ok_or_else(|| CodecError::Backend("sparse block count overflow".into()))?;
+    let before_cap = vec_cap_for_len(current_blocks);
+    let after_cap = vec_cap_for_len(new_blocks);
+    let delta_cap = after_cap.saturating_sub(before_cap);
     let block_meta = (std::mem::size_of::<StoredSparseBlock>() as u64)
-        .checked_mul(2)
-        .and_then(|s| s.checked_mul(add_blocks as u64))
+        .checked_mul(delta_cap as u64)
+        .and_then(|b| {
+            if before_cap == 0 && after_cap > 0 {
+                b.checked_add(16)
+            } else {
+                Some(b)
+            }
+        })
         .ok_or_else(|| CodecError::Backend("sparse block metadata RAM overflow".into()))?;
     heads_total
         .checked_add(block_meta)
@@ -282,7 +302,7 @@ impl SparseSessionStore {
             default_head_dim: head_dim,
             default_n_kv_heads: n_kv_heads,
             l2_dir,
-            max_ram_bytes: max_ram_bytes.max(1024 * 1024),
+            max_ram_bytes,
             ram_tier_bytes: 0,
             max_disk_bytes,
             per_salt_quota_bytes,
@@ -1421,6 +1441,73 @@ mod tests {
                 .with_ram_tier_bytes(64 * 1024 * 1024);
         assert_eq!(clamped.max_ram_bytes, 2 * 1024 * 1024);
         assert_eq!(clamped.ram_tier_bytes, 2 * 1024 * 1024);
+
+        // Zero-byte RAM ceiling must be preserved verbatim (never silently raised to 1 MiB).
+        let zero_cap = SparseSessionStore::new(16, 2, Some(dir.clone()), 0, None, None);
+        assert_eq!(zero_cap.max_ram_bytes, 0);
+        let mut zero_cap = zero_cap;
+        assert!(
+            zero_cap
+                .append_blocks(
+                    "zero-s",
+                    b"t",
+                    [1; 32],
+                    0,
+                    16,
+                    2,
+                    std::slice::from_ref(&blk),
+                    0,
+                    4,
+                    CodecId::Passthrough,
+                    None,
+                )
+                .is_err()
+        );
+
+        // Actual resident index heap allocations across many disk-backed D=128 H=8 layers must
+        // stay strictly <= accounted `used_ram_bytes` <= configured 1 MiB ceiling.
+        let big_blk = make_block(8, 4, 128, 1.0);
+        let ram_limit = 1024 * 1024u64;
+        let mut many = SparseSessionStore::new(128, 8, Some(dir.clone()), ram_limit, None, None);
+        for i in 0..80u32 {
+            many.append_blocks(
+                &format!("layer-sess-{i}"),
+                b"t",
+                [2; 32],
+                0,
+                128,
+                8,
+                std::slice::from_ref(&big_blk),
+                0,
+                4,
+                CodecId::Passthrough,
+                None,
+            )
+            .unwrap();
+        }
+        let actual_index_heap: u64 = many
+            .layers
+            .values()
+            .map(|st| {
+                let idx_h: usize = st
+                    .head_indices
+                    .iter()
+                    .map(|ix| ix.actual_heap_bytes())
+                    .sum();
+                let blk_v = st.blocks.capacity() * std::mem::size_of::<StoredSparseBlock>();
+                (idx_h + blk_v) as u64
+            })
+            .sum();
+        assert!(
+            actual_index_heap <= many.used_ram_bytes,
+            "actual heap {actual_index_heap} exceeded accounted used_ram_bytes {}",
+            many.used_ram_bytes
+        );
+        assert!(
+            many.used_ram_bytes <= ram_limit,
+            "used_ram_bytes {} exceeded hard limit {ram_limit}",
+            many.used_ram_bytes
+        );
 
         // Empty append must be rejected without creating persistent layer state.
         let empty_res = store.append_blocks(
