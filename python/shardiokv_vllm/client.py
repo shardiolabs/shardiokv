@@ -370,6 +370,7 @@ class ShardioKvClient:
         self.sock.connect(self.socket_path)
         self._op_counter = 0
         self.supports_hex_keys = False
+        self.supports_raw_fp8_load = False
         self.retention_mode = "standard"
         self.max_ttl_secs: Optional[int] = None
 
@@ -433,6 +434,7 @@ class ShardioKvClient:
             }
         )
         self.supports_hex_keys = bool(resp.get("hex_keys", False))
+        self.supports_raw_fp8_load = bool(resp.get("raw_fp8_load", False))
         self.retention_mode = str(resp.get("retention") or "standard")
         ttl = resp.get("max_ttl_secs")
         self.max_ttl_secs = int(ttl) if ttl is not None else None

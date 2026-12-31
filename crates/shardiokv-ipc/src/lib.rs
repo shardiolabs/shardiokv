@@ -30,6 +30,7 @@ pub enum ShmError {
 pub struct MappedPool {
     ptr: NonNull<u8>,
     len: usize,
+    backing_id: (u64, u64),
     _fd: OwnedFd,
 }
 
@@ -78,9 +79,12 @@ impl MappedPool {
         }
         let ptr = NonNull::new(raw.cast::<u8>())
             .ok_or_else(|| ShmError::Mmap(io::Error::other("null mmap")))?;
+        #[allow(clippy::unnecessary_cast)]
+        let backing_id = (stat.st_dev as u64, stat.st_ino as u64);
         Ok(Self {
             ptr,
             len: byte_len,
+            backing_id,
             _fd: fd,
         })
     }
@@ -95,10 +99,17 @@ impl MappedPool {
         self.len == 0
     }
 
-    /// Unique base address of this mapping (for pairwise-disjoint range checks).
+    /// Unique base address of this mapping.
     #[must_use]
     pub fn base_addr(&self) -> usize {
         self.ptr.as_ptr() as usize
+    }
+
+    /// Backing file identity `(st_dev, st_ino)` for physical alias detection across duplicate
+    /// mappings of the same `memfd`.
+    #[must_use]
+    pub fn backing_id(&self) -> (u64, u64) {
+        self.backing_id
     }
 
     /// Validates all `slot_ids` are within bounds and returns `Some((start, end))` when they

@@ -393,6 +393,7 @@ impl DaemonBlobClient {
                     rope_offset: (ci as u32) * 1024,
                     cache_salt: salt.to_vec(),
                     model_digest: self.model_digest,
+                    raw_fp8_dst_offset: None,
                 });
             }
             let op_id = self.next_op_id;
@@ -432,6 +433,7 @@ impl DaemonBlobClient {
                 rope_offset: 0,
                 cache_salt: salt.to_vec(),
                 model_digest: self.model_digest,
+                raw_fp8_dst_offset: None,
             }],
         };
         Self::rpc(&self.stream, &load0, None)?;
@@ -471,6 +473,7 @@ impl DaemonBlobClient {
                     rope_offset: (ci as u32) * 1024,
                     cache_salt: salt.to_vec(),
                     model_digest: self.model_digest,
+                    raw_fp8_dst_offset: None,
                 });
             }
             let op_id = self.next_op_id;

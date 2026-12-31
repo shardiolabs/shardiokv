@@ -103,7 +103,8 @@ impl Drop for ZeroizeEncoded {
     }
 }
 use crate::codecs::{
-    decode_slice_into, decode_with_codec, encode_with_codec, encode_with_codec_owned,
+    Fp8E4m3RustCodec, decode_slice_into, decode_with_codec, encode_with_codec,
+    encode_with_codec_owned,
 };
 use crate::cuda_ipc::CudaIpcPool;
 use crate::kvtc::{KvtcCalibration, KvtcPerLayerRustCodec};
@@ -1067,6 +1068,7 @@ fn handle_connection(
                             l2_durable: shared.cfg.l2_durable,
                             calib_digest: shared.kvtc.as_ref().map(|k| k.calib_digest()),
                             hex_keys: true,
+                            raw_fp8_load: true,
                             retention: (shared.cfg.retention != RetentionMode::Standard)
                                 .then_some(shared.cfg.retention),
                             max_ttl_secs: shared.cfg.max_ttl.map(|d| d.as_secs().max(1)),
@@ -1210,6 +1212,12 @@ fn dispatch(
             WireResponse::ExistsResult { present }
         }
         WireRequest::StartSave { op_id, transfers } => {
+            if transfers.iter().any(|tr| tr.raw_fp8_dst_offset.is_some()) {
+                return WireResponse::Error {
+                    code: "invalid_request".into(),
+                    message: "raw_fp8_dst_offset is only valid on StartLoad".into(),
+                };
+            }
             if shared.cfg.retention == RetentionMode::MemoryOnly
                 && transfers.iter().any(|tr| tr.cache_salt.is_empty())
             {
@@ -1523,6 +1531,7 @@ fn dispatch(
             let mut expected_sizes: Vec<usize> = vec![0; transfers.len()];
             let mut direct_targets: Vec<Option<(Arc<MappedPool>, usize, usize)>> =
                 vec![None; transfers.len()];
+            let mut raw_fp8_pools: Vec<Option<Arc<MappedPool>>> = vec![None; transfers.len()];
             let mut missing_transfers: Vec<(usize, shardiokv_core::TransferSpec)> = Vec::new();
             let mut l2_jobs: Vec<(usize, shardiokv_core::TransferSpec, crate::arena::ReadPlan)> =
                 Vec::new();
@@ -1537,7 +1546,19 @@ fn dispatch(
                     };
                     let slot_bytes = reg.slot_bytes.unwrap_or(default_slot_bytes);
                     expected_sizes[idx] = tr.slot_ids.len().saturating_mul(slot_bytes);
-                    if let PoolBackend::Memfd(pool_arc) = &reg.pool {
+                    if tr.raw_fp8_dst_offset.is_some() {
+                        match &reg.pool {
+                            PoolBackend::Memfd(pool_arc) => {
+                                raw_fp8_pools[idx] = Some(Arc::clone(pool_arc));
+                            }
+                            PoolBackend::CudaIpc(_) => {
+                                return WireResponse::Error {
+                                    code: "scatter_failed".into(),
+                                    message: "raw_fp8_dst_offset requires a memfd pool".into(),
+                                };
+                            }
+                        }
+                    } else if let PoolBackend::Memfd(pool_arc) = &reg.pool {
                         match pool_arc.contiguous_slot_range(&tr.slot_ids, slot_bytes) {
                             Ok(Some((start, end))) => {
                                 direct_targets[idx] = Some((Arc::clone(pool_arc), start, end));
@@ -1693,14 +1714,79 @@ fn dispatch(
             }
 
             let mut fetched = Vec::with_capacity(slots.len());
-            for (idx, (item, target)) in slots.into_iter().zip(direct_targets).enumerate() {
+            let mut any_raw_fp8 = false;
+            for (idx, ((item, mut target), raw_pool)) in slots
+                .into_iter()
+                .zip(direct_targets)
+                .zip(raw_fp8_pools)
+                .enumerate()
+            {
                 let Some((tr, encoded)) = item else {
                     return WireResponse::Error {
                         code: "cache_miss".into(),
                         message: "chunk not found".into(),
                     };
                 };
-                if encoded.codec() == CodecId::KvtcPerLayer && shared.kvtc.is_none() {
+                if let Some(off) = tr.raw_fp8_dst_offset {
+                    any_raw_fp8 = true;
+                    if encoded.codec() != CodecId::Fp8E4m3 {
+                        return WireResponse::Error {
+                            code: "decode_failed".into(),
+                            message: format!(
+                                "raw_fp8_dst_offset requested for non-Fp8E4m3 chunk (got {:?})",
+                                encoded.codec()
+                            ),
+                        };
+                    }
+                    if encoded.raw_bytes() != expected_sizes[idx] {
+                        return WireResponse::Error {
+                            code: "decode_failed".into(),
+                            message: format!(
+                                "decoded byte length {} != expected slot size {}",
+                                encoded.raw_bytes(),
+                                expected_sizes[idx]
+                            ),
+                        };
+                    }
+                    if let Err(e) = Fp8E4m3RustCodec::validate_payload_with_dim(
+                        encoded.payload(),
+                        expected_sizes[idx],
+                        Some(head_dim),
+                    ) {
+                        return WireResponse::Error {
+                            code: "decode_failed".into(),
+                            message: e.to_string(),
+                        };
+                    }
+                    let Some(pool_arc) = raw_pool else {
+                        return WireResponse::Error {
+                            code: "scatter_failed".into(),
+                            message: "raw_fp8_dst_offset requires a memfd pool".into(),
+                        };
+                    };
+                    let Ok(start) = usize::try_from(off) else {
+                        return WireResponse::Error {
+                            code: "scatter_failed".into(),
+                            message: format!("raw_fp8_dst_offset {off} overflows usize"),
+                        };
+                    };
+                    let Some(end) = start.checked_add(encoded.payload().len()) else {
+                        return WireResponse::Error {
+                            code: "scatter_failed".into(),
+                            message: "raw_fp8_dst_offset end overflows usize".into(),
+                        };
+                    };
+                    if end > pool_arc.len() {
+                        return WireResponse::Error {
+                            code: "scatter_failed".into(),
+                            message: format!(
+                                "raw_fp8_dst_offset range [{start}..{end}) exceeds pool length {}",
+                                pool_arc.len()
+                            ),
+                        };
+                    }
+                    target = Some((pool_arc, start, end));
+                } else if encoded.codec() == CodecId::KvtcPerLayer && shared.kvtc.is_none() {
                     return WireResponse::Error {
                         code: "missing_calib".into(),
                         message: "KVTC chunk cannot decode without loaded .skvcalib".into(),
@@ -1710,18 +1796,23 @@ fn dispatch(
             }
 
             // Check whether every transfer targets a pairwise-disjoint contiguous Memfd range
-            // and uses a direct-into-slice codec (eliminating all per-chunk output Vec allocs!).
+            // and uses either raw-FP8 copy-out or a direct-into-slice codec (eliminating all
+            // per-chunk output Vec allocs!).
             let can_direct_memfd = !fetched.is_empty()
-                && fetched.iter().all(|(_, enc, exp_len, tgt)| {
-                    enc.codec() != CodecId::KvtcPerLayer
-                        && matches!(tgt, Some((_, s, e)) if e.saturating_sub(*s) == *exp_len)
+                && fetched.iter().all(|(tr, enc, exp_len, tgt)| {
+                    if tr.raw_fp8_dst_offset.is_some() {
+                        matches!(tgt, Some((_, s, e)) if e.saturating_sub(*s) == enc.payload().len())
+                    } else {
+                        enc.codec() != CodecId::KvtcPerLayer
+                            && matches!(tgt, Some((_, s, e)) if e.saturating_sub(*s) == *exp_len)
+                    }
                 })
                 && {
-                    let mut ranges: Vec<(usize, usize, usize)> = fetched
+                    let mut ranges: Vec<((u64, u64), usize, usize)> = fetched
                         .iter()
                         .map(|(_, _, _, tgt)| {
                             let (p, s, e) = tgt.as_ref().expect("checked");
-                            (p.base_addr(), *s, *e)
+                            (p.backing_id(), *s, *e)
                         })
                         .collect();
                     ranges.sort_unstable();
@@ -1734,10 +1825,11 @@ fn dispatch(
                 // Drain any in-flight async sparse prefetches before lock-free direct Memfd writes
                 // so a background sparse scatter cannot alias these slots.
                 shared.wait_all_prefetches();
-                // 2a. Zero-allocation parallel Rayon decode directly into disjoint Memfd slices!
+                // 2a. Zero-allocation parallel Rayon decode (or raw FP8M copy-out) directly into
+                //     pairwise-disjoint Memfd slices!
                 let decode_times_res: Result<Vec<u64>, String> = fetched
                     .into_par_iter()
-                    .map(|(_, encoded, exp_len, target)| {
+                    .map(|(tr, encoded, exp_len, target)| {
                         let (pool_arc, start, end) = target.expect("checked");
                         let t0 = Instant::now();
                         if encoded.raw_bytes() != exp_len {
@@ -1751,15 +1843,19 @@ fn dispatch(
                         // alive for the full duration of this Rayon task.
                         let dst = unsafe { pool_arc.disjoint_range_mut(start, end) }
                             .map_err(|e| e.to_string())?;
-                        decode_slice_into(
-                            encoded.codec(),
-                            encoded.payload(),
-                            exp_len,
-                            head_dim,
-                            n_kv_heads,
-                            dst,
-                        )
-                        .map_err(|e| e.to_string())?;
+                        if tr.raw_fp8_dst_offset.is_some() {
+                            dst.copy_from_slice(encoded.payload());
+                        } else {
+                            decode_slice_into(
+                                encoded.codec(),
+                                encoded.payload(),
+                                exp_len,
+                                head_dim,
+                                n_kv_heads,
+                                dst,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
                         Ok(t0.elapsed().as_micros() as u64)
                     })
                     .collect();
@@ -1789,6 +1885,13 @@ fn dispatch(
                     st.arena.record_decode_us(elapsed_us);
                 }
                 return WireResponse::Ok;
+            }
+
+            if any_raw_fp8 {
+                return WireResponse::Error {
+                    code: "scatter_failed".into(),
+                    message: "raw_fp8_dst_offset requires pairwise-disjoint memfd ranges".into(),
+                };
             }
 
             // 2b. Fallback path (CudaIpc, KvtcPerLayer, non-contiguous or overlapping slots).
@@ -2467,6 +2570,7 @@ mod tests {
                             rope_offset: 0,
                             cache_salt: b"tenant-alpha".to_vec(),
                             model_digest: [0x22; 32],
+                            raw_fp8_dst_offset: None,
                         },
                         TransferSpec {
                             key: key_gdn,
@@ -2477,6 +2581,7 @@ mod tests {
                             rope_offset: 0,
                             cache_salt: b"tenant-alpha".to_vec(),
                             model_digest: [0x22; 32],
+                            raw_fp8_dst_offset: None,
                         },
                     ],
                 },
@@ -2556,6 +2661,7 @@ mod tests {
                             rope_offset: 0,
                             cache_salt: vec![],
                             model_digest: [0u8; 32],
+                            raw_fp8_dst_offset: None,
                         },
                         TransferSpec {
                             key: key_gdn,
@@ -2566,6 +2672,7 @@ mod tests {
                             rope_offset: 0,
                             cache_salt: vec![],
                             model_digest: [0u8; 32],
+                            raw_fp8_dst_offset: None,
                         },
                     ],
                 },
@@ -2715,6 +2822,7 @@ mod tests {
                 rope_offset: (i * 64) as u32,
                 cache_salt: b"async-salt".to_vec(),
                 model_digest: [0x33; 32],
+                raw_fp8_dst_offset: None,
             })
             .collect();
 
@@ -2933,6 +3041,7 @@ mod tests {
                             rope_offset: 0,
                             cache_salt: b"tp-salt".to_vec(),
                             model_digest: [0x44; 32],
+                            raw_fp8_dst_offset: None,
                         }],
                     },
                     None,
@@ -2970,6 +3079,7 @@ mod tests {
                             rope_offset: 0,
                             cache_salt: vec![],
                             model_digest: [0u8; 32],
+                            raw_fp8_dst_offset: None,
                         }],
                     },
                     None,
@@ -3162,6 +3272,7 @@ mod tests {
                                 rope_offset: 0,
                                 cache_salt: b"tenant-durable".to_vec(),
                                 model_digest: [0x11; 32],
+                                raw_fp8_dst_offset: None,
                             },
                             TransferSpec {
                                 key: key_rec,
@@ -3172,6 +3283,7 @@ mod tests {
                                 rope_offset: 0,
                                 cache_salt: b"tenant-durable".to_vec(),
                                 model_digest: [0x11; 32],
+                                raw_fp8_dst_offset: None,
                             },
                         ],
                     },
@@ -3260,6 +3372,7 @@ mod tests {
                             rope_offset: 0,
                             cache_salt: b"tenant-durable".to_vec(),
                             model_digest: [0x11; 32],
+                            raw_fp8_dst_offset: None,
                         },
                         TransferSpec {
                             key: key_rec,
@@ -3270,6 +3383,7 @@ mod tests {
                             rope_offset: 0,
                             cache_salt: b"tenant-durable".to_vec(),
                             model_digest: [0x11; 32],
+                            raw_fp8_dst_offset: None,
                         },
                     ],
                 },
@@ -3432,6 +3546,7 @@ mod tests {
                             rope_offset: 0,
                             cache_salt: b"tenant-mesh".to_vec(),
                             model_digest: [0x22; 32],
+                            raw_fp8_dst_offset: None,
                         },
                         TransferSpec {
                             key: key_1,
@@ -3442,6 +3557,7 @@ mod tests {
                             rope_offset: 64,
                             cache_salt: b"tenant-mesh".to_vec(),
                             model_digest: [0x22; 32],
+                            raw_fp8_dst_offset: None,
                         },
                     ],
                 },
@@ -3570,6 +3686,7 @@ mod tests {
                             rope_offset: 0,
                             cache_salt: b"tenant-mesh".to_vec(),
                             model_digest: [0x22; 32],
+                            raw_fp8_dst_offset: None,
                         },
                         TransferSpec {
                             key: key_1,
@@ -3580,6 +3697,7 @@ mod tests {
                             rope_offset: 64,
                             cache_salt: b"tenant-mesh".to_vec(),
                             model_digest: [0x22; 32],
+                            raw_fp8_dst_offset: None,
                         },
                     ],
                 },
@@ -3766,6 +3884,7 @@ mod tests {
                         rope_offset: 0,
                         cache_salt: b"tenant-bh".to_vec(),
                         model_digest: [0x33; 32],
+                        raw_fp8_dst_offset: None,
                     }],
                 },
                 None,
@@ -3830,6 +3949,7 @@ mod tests {
                         rope_offset: 0,
                         cache_salt: b"tenant-bh".to_vec(),
                         model_digest: [0x33; 32],
+                        raw_fp8_dst_offset: None,
                     }],
                 },
                 None,
@@ -4130,6 +4250,7 @@ mod tests {
                         rope_offset: 0,
                         cache_salt: salt.clone(),
                         model_digest: md,
+                        raw_fp8_dst_offset: None,
                     }],
                 },
                 None,
@@ -4270,6 +4391,7 @@ mod tests {
                         rope_offset: 0,
                         cache_salt: salt.clone(),
                         model_digest: md,
+                        raw_fp8_dst_offset: None,
                     }],
                 },
                 None,
@@ -4432,6 +4554,7 @@ mod tests {
                     slot_ids: vec![0],
                     cache_salt: Vec::new(),
                     model_digest: [0x11; 32],
+                    raw_fp8_dst_offset: None,
                 }],
             },
             None,
@@ -4455,6 +4578,7 @@ mod tests {
                     slot_ids: vec![0],
                     cache_salt: b"tenant-zdr".to_vec(),
                     model_digest: [0x11; 32],
+                    raw_fp8_dst_offset: None,
                 }],
             },
             None,
@@ -4526,6 +4650,7 @@ mod tests {
                     slot_ids: vec![1],
                     cache_salt: Vec::new(),
                     model_digest: [0x11; 32],
+                    raw_fp8_dst_offset: None,
                 }],
             },
             None,
@@ -4549,6 +4674,7 @@ mod tests {
                     slot_ids: vec![1],
                     cache_salt: b"tenant-other".to_vec(),
                     model_digest: [0x11; 32],
+                    raw_fp8_dst_offset: None,
                 }],
             },
             None,
@@ -4572,6 +4698,7 @@ mod tests {
                     slot_ids: vec![1],
                     cache_salt: b"tenant-zdr".to_vec(),
                     model_digest: [0x11; 32],
+                    raw_fp8_dst_offset: None,
                 }],
             },
             None,
@@ -4588,6 +4715,484 @@ mod tests {
             panic!("expected ExistsResult");
         };
         assert_eq!(after, vec![false]);
+
+        srv.stop();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn raw_fp8_dst_offset_copies_compact_fp8m_and_fails_closed_on_invalid_requests() {
+        let tmp = std::env::temp_dir().join(format!(
+            "shardiokv_raw_fp8_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sock = tmp.join("skv.sock");
+        let token = "ee".repeat(32);
+        let head_dim = 128usize;
+        let slot_bytes = 2 * 16 * head_dim * 2; // 32 BF16 vectors of dim 128 = 8192 B
+        let n_vecs = slot_bytes / (2 * head_dim);
+        let fp8m_bytes = 10 + n_vecs * (2 + head_dim);
+        let mut cfg = base_cfg(sock.clone(), token.clone(), None, slot_bytes);
+        cfg.retention = RetentionMode::MemoryOnly;
+        cfg.max_ttl = Some(Duration::from_secs(60));
+        cfg.allow_swap = true;
+        cfg.codec = CodecId::Fp8E4m3;
+        cfg.head_dim = head_dim;
+        cfg.n_kv_heads = 4;
+        let mut srv = ShardioKvServer::start(cfg).unwrap();
+        let stream = UnixStream::connect(&sock).unwrap();
+
+        let layout = KvLayoutFingerprint {
+            engine_kind: "vllm".into(),
+            dtype: "bf16".into(),
+            layout_tag: "test".into(),
+            tp_size: 1,
+            kv_rank: 0,
+            head_dim: head_dim as u16,
+            n_kv_heads: 4,
+        };
+        let hello_ack = rpc(
+            &stream,
+            &WireRequest::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                launch_token_hex: token,
+                engine_id: "raw-fp8-test".into(),
+                layout,
+                preferred_codec: CodecId::Fp8E4m3,
+                calib_digest: [0u8; 32],
+            },
+            None,
+        );
+        assert!(matches!(
+            hello_ack,
+            WireResponse::HelloAck {
+                hex_keys: true,
+                raw_fp8_load: true,
+                retention: Some(RetentionMode::MemoryOnly),
+                ..
+            }
+        ));
+
+        let pool_bytes = 8 * slot_bytes;
+        let fd = create_memfd(pool_bytes);
+        let pool = MappedPool::from_fd(fd.try_clone().unwrap(), pool_bytes).unwrap();
+        assert!(matches!(
+            rpc(
+                &stream,
+                &WireRequest::RegisterPool {
+                    pool_id: 1,
+                    kind: PoolKind::Memfd,
+                    byte_len: pool_bytes as u64,
+                    ipc_handle: Vec::new(),
+                    slot_bytes: Some(slot_bytes as u32),
+                },
+                Some(fd.as_raw_fd()),
+            ),
+            WireResponse::Ok
+        ));
+
+        // Build deterministic BF16 inputs for chunk 0 (SinkTailVerbatim) and chunk 1 (AttentionKv Fp8E4m3).
+        let mut raw0 = vec![0u8; slot_bytes];
+        let mut raw1 = vec![0u8; slot_bytes];
+        for i in 0..(slot_bytes / 2) {
+            let v0 = (((i % 37) as f32) - 18.0) * 0.05;
+            let v1 = (((i % 53) as f32) - 26.0) * 0.07;
+            let b0 = ((v0.to_bits() + 0x7FFF) >> 16) as u16;
+            let b1 = ((v1.to_bits() + 0x7FFF) >> 16) as u16;
+            raw0[2 * i..2 * i + 2].copy_from_slice(&b0.to_le_bytes());
+            raw1[2 * i..2 * i + 2].copy_from_slice(&b1.to_le_bytes());
+        }
+        unsafe {
+            pool.scatter_slots_locked(&[0], slot_bytes, &raw0).unwrap();
+            pool.scatter_slots_locked(&[1], slot_bytes, &raw1).unwrap();
+        }
+        let k0 = ChunkKey([0xA0; 32]);
+        let k1 = ChunkKey([0xA1; 32]);
+        let salt = b"tenant-fp8".to_vec();
+
+        // StartSave MUST reject raw_fp8_dst_offset.
+        let bad_save = rpc(
+            &stream,
+            &WireRequest::StartSave {
+                op_id: 1,
+                transfers: vec![TransferSpec {
+                    key: k1,
+                    channel: ChannelKind::AttentionKv,
+                    layer_group_id: 0,
+                    rope_offset: 16,
+                    pool_id: 1,
+                    slot_ids: vec![1],
+                    cache_salt: salt.clone(),
+                    model_digest: [0x22; 32],
+                    raw_fp8_dst_offset: Some(0),
+                }],
+            },
+            None,
+        );
+        assert!(matches!(
+            bad_save,
+            WireResponse::Error { ref code, .. } if code == "invalid_request"
+        ));
+
+        // Save both chunks normally.
+        assert!(matches!(
+            rpc(
+                &stream,
+                &WireRequest::StartSave {
+                    op_id: 2,
+                    transfers: vec![
+                        TransferSpec {
+                            key: k0,
+                            channel: ChannelKind::SinkTailVerbatim,
+                            layer_group_id: 0,
+                            rope_offset: 0,
+                            pool_id: 1,
+                            slot_ids: vec![0],
+                            cache_salt: salt.clone(),
+                            model_digest: [0x22; 32],
+                            raw_fp8_dst_offset: None,
+                        },
+                        TransferSpec {
+                            key: k1,
+                            channel: ChannelKind::AttentionKv,
+                            layer_group_id: 0,
+                            rope_offset: 16,
+                            pool_id: 1,
+                            slot_ids: vec![1],
+                            cache_salt: salt.clone(),
+                            model_digest: [0x22; 32],
+                            raw_fp8_dst_offset: None,
+                        },
+                    ],
+                },
+                None,
+            ),
+            WireResponse::Ok
+        ));
+        assert!(matches!(
+            rpc(
+                &stream,
+                &WireRequest::WaitSave {
+                    op_id: 2,
+                    timeout_ms: 5000,
+                },
+                None,
+            ),
+            WireResponse::SaveComplete { .. }
+        ));
+
+        // Mixed StartLoad: chunk 0 verbatim into slot 2, chunk 1 compact FP8M at byte offset slot 3.
+        let fp8_off = 3 * slot_bytes;
+        assert!(matches!(
+            rpc(
+                &stream,
+                &WireRequest::StartLoad {
+                    op_id: 3,
+                    request_id: "mixed-raw-fp8".into(),
+                    transfers: vec![
+                        TransferSpec {
+                            key: k0,
+                            channel: ChannelKind::SinkTailVerbatim,
+                            layer_group_id: 0,
+                            rope_offset: 0,
+                            pool_id: 1,
+                            slot_ids: vec![2],
+                            cache_salt: salt.clone(),
+                            model_digest: [0x22; 32],
+                            raw_fp8_dst_offset: None,
+                        },
+                        TransferSpec {
+                            key: k1,
+                            channel: ChannelKind::AttentionKv,
+                            layer_group_id: 0,
+                            rope_offset: 16,
+                            pool_id: 1,
+                            slot_ids: vec![3],
+                            cache_salt: salt.clone(),
+                            model_digest: [0x22; 32],
+                            raw_fp8_dst_offset: Some(fp8_off as u64),
+                        },
+                    ],
+                },
+                None,
+            ),
+            WireResponse::Ok
+        ));
+
+        // Verify chunk 0 verbatim and chunk 1 compact FP8M bytes match CPU decode bit-for-bit.
+        assert_eq!(pool.gather_slots(&[2], slot_bytes).unwrap(), raw0);
+        let slot3 = pool.gather_slots(&[3], slot_bytes).unwrap();
+        let compact = &slot3[..fp8m_bytes];
+        assert_eq!(&compact[..4], b"FP8M");
+        Fp8E4m3RustCodec::validate_payload(compact, slot_bytes).unwrap();
+
+        // Compare compact decode against regular CPU-decoded StartLoad into slot 4.
+        assert!(matches!(
+            rpc(
+                &stream,
+                &WireRequest::StartLoad {
+                    op_id: 4,
+                    request_id: "cpu-fp8".into(),
+                    transfers: vec![TransferSpec {
+                        key: k1,
+                        channel: ChannelKind::AttentionKv,
+                        layer_group_id: 0,
+                        rope_offset: 16,
+                        pool_id: 1,
+                        slot_ids: vec![4],
+                        cache_salt: salt.clone(),
+                        model_digest: [0x22; 32],
+                        raw_fp8_dst_offset: None,
+                    }],
+                },
+                None,
+            ),
+            WireResponse::Ok
+        ));
+        let mut decoded_from_compact = vec![0u8; slot_bytes];
+        Fp8E4m3RustCodec::new(head_dim)
+            .unwrap()
+            .decode_slice_into(compact, slot_bytes, &mut decoded_from_compact)
+            .unwrap();
+        assert_eq!(
+            decoded_from_compact,
+            pool.gather_slots(&[4], slot_bytes).unwrap()
+        );
+
+        // Negative: requesting raw_fp8_dst_offset on Passthrough chunk 0 fails closed.
+        let non_fp8 = rpc(
+            &stream,
+            &WireRequest::StartLoad {
+                op_id: 5,
+                request_id: "bad-passthrough".into(),
+                transfers: vec![TransferSpec {
+                    key: k0,
+                    channel: ChannelKind::SinkTailVerbatim,
+                    layer_group_id: 0,
+                    rope_offset: 0,
+                    pool_id: 1,
+                    slot_ids: vec![5],
+                    cache_salt: salt.clone(),
+                    model_digest: [0x22; 32],
+                    raw_fp8_dst_offset: Some((5 * slot_bytes) as u64),
+                }],
+            },
+            None,
+        );
+        assert!(matches!(
+            non_fp8,
+            WireResponse::Error { ref code, .. } if code == "decode_failed"
+        ));
+
+        // Negative: overlapping raw_fp8_dst_offset ranges fail closed.
+        let overlap = rpc(
+            &stream,
+            &WireRequest::StartLoad {
+                op_id: 6,
+                request_id: "bad-overlap".into(),
+                transfers: vec![
+                    TransferSpec {
+                        key: k1,
+                        channel: ChannelKind::AttentionKv,
+                        layer_group_id: 0,
+                        rope_offset: 16,
+                        pool_id: 1,
+                        slot_ids: vec![5],
+                        cache_salt: salt.clone(),
+                        model_digest: [0x22; 32],
+                        raw_fp8_dst_offset: Some((5 * slot_bytes) as u64),
+                    },
+                    TransferSpec {
+                        key: k1,
+                        channel: ChannelKind::AttentionKv,
+                        layer_group_id: 0,
+                        rope_offset: 16,
+                        pool_id: 1,
+                        slot_ids: vec![6],
+                        cache_salt: salt.clone(),
+                        model_digest: [0x22; 32],
+                        raw_fp8_dst_offset: Some((5 * slot_bytes + 16) as u64),
+                    },
+                ],
+            },
+            None,
+        );
+        assert!(matches!(
+            overlap,
+            WireResponse::Error { ref code, .. } if code == "scatter_failed"
+        ));
+
+        // Negative: out-of-bounds offset fails closed.
+        let oob = rpc(
+            &stream,
+            &WireRequest::StartLoad {
+                op_id: 7,
+                request_id: "bad-oob".into(),
+                transfers: vec![TransferSpec {
+                    key: k1,
+                    channel: ChannelKind::AttentionKv,
+                    layer_group_id: 0,
+                    rope_offset: 16,
+                    pool_id: 1,
+                    slot_ids: vec![7],
+                    cache_salt: salt.clone(),
+                    model_digest: [0x22; 32],
+                    raw_fp8_dst_offset: Some((8 * slot_bytes - 4) as u64),
+                }],
+            },
+            None,
+        );
+        assert!(matches!(
+            oob,
+            WireResponse::Error { ref code, .. } if code == "scatter_failed"
+        ));
+
+        // Negative: wrong salt under MemoryOnly still fails closed with salt_mismatch.
+        let wrong_salt = rpc(
+            &stream,
+            &WireRequest::StartLoad {
+                op_id: 8,
+                request_id: "bad-salt".into(),
+                transfers: vec![TransferSpec {
+                    key: k1,
+                    channel: ChannelKind::AttentionKv,
+                    layer_group_id: 0,
+                    rope_offset: 16,
+                    pool_id: 1,
+                    slot_ids: vec![5],
+                    cache_salt: b"other-tenant".to_vec(),
+                    model_digest: [0x22; 32],
+                    raw_fp8_dst_offset: Some((5 * slot_bytes) as u64),
+                }],
+            },
+            None,
+        );
+        assert!(matches!(
+            wrong_salt,
+            WireResponse::Error { ref code, .. } if code == "salt_mismatch"
+        ));
+
+        // Negative: registering the SAME memfd fd under a second pool_id creates a distinct
+        // virtual mapping of the same backing file; overlapping byte offsets MUST fail closed!
+        assert!(matches!(
+            rpc(
+                &stream,
+                &WireRequest::RegisterPool {
+                    pool_id: 2,
+                    kind: PoolKind::Memfd,
+                    byte_len: pool_bytes as u64,
+                    ipc_handle: Vec::new(),
+                    slot_bytes: Some(slot_bytes as u32),
+                },
+                Some(fd.as_raw_fd()),
+            ),
+            WireResponse::Ok
+        ));
+        let aliased_overlap = rpc(
+            &stream,
+            &WireRequest::StartLoad {
+                op_id: 9,
+                request_id: "bad-aliased-memfd".into(),
+                transfers: vec![
+                    TransferSpec {
+                        key: k1,
+                        channel: ChannelKind::AttentionKv,
+                        layer_group_id: 0,
+                        rope_offset: 16,
+                        pool_id: 1,
+                        slot_ids: vec![5],
+                        cache_salt: salt.clone(),
+                        model_digest: [0x22; 32],
+                        raw_fp8_dst_offset: Some((5 * slot_bytes) as u64),
+                    },
+                    TransferSpec {
+                        key: k1,
+                        channel: ChannelKind::AttentionKv,
+                        layer_group_id: 0,
+                        rope_offset: 16,
+                        pool_id: 2,
+                        slot_ids: vec![5],
+                        cache_salt: salt.clone(),
+                        model_digest: [0x22; 32],
+                        raw_fp8_dst_offset: Some((5 * slot_bytes + 8) as u64),
+                    },
+                ],
+            },
+            None,
+        );
+        assert!(matches!(
+            aliased_overlap,
+            WireResponse::Error { ref code, .. } if code == "scatter_failed"
+        ));
+
+        // Negative: a client negotiating a different head_dim MUST NOT receive compact FP8M bytes
+        // encoded with head_dim=128 even though total raw_bytes match.
+        let stream_mismatch = UnixStream::connect(&sock).unwrap();
+        let mismatch_layout = KvLayoutFingerprint {
+            engine_kind: "vllm".into(),
+            dtype: "bf16".into(),
+            layout_tag: "test".into(),
+            tp_size: 1,
+            kv_rank: 0,
+            head_dim: 64,
+            n_kv_heads: 4,
+        };
+        assert!(matches!(
+            rpc(
+                &stream_mismatch,
+                &WireRequest::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    launch_token_hex: "ee".repeat(32),
+                    engine_id: "raw-fp8-dim-mismatch".into(),
+                    layout: mismatch_layout,
+                    preferred_codec: CodecId::Fp8E4m3,
+                    calib_digest: [0u8; 32],
+                },
+                None,
+            ),
+            WireResponse::HelloAck { .. }
+        ));
+        assert!(matches!(
+            rpc(
+                &stream_mismatch,
+                &WireRequest::RegisterPool {
+                    pool_id: 1,
+                    kind: PoolKind::Memfd,
+                    byte_len: pool_bytes as u64,
+                    ipc_handle: Vec::new(),
+                    slot_bytes: Some(slot_bytes as u32),
+                },
+                Some(fd.as_raw_fd()),
+            ),
+            WireResponse::Ok
+        ));
+        let dim_mismatch = rpc(
+            &stream_mismatch,
+            &WireRequest::StartLoad {
+                op_id: 1,
+                request_id: "bad-dim".into(),
+                transfers: vec![TransferSpec {
+                    key: k1,
+                    channel: ChannelKind::AttentionKv,
+                    layer_group_id: 0,
+                    rope_offset: 16,
+                    pool_id: 1,
+                    slot_ids: vec![5],
+                    cache_salt: salt,
+                    model_digest: [0x22; 32],
+                    raw_fp8_dst_offset: Some((5 * slot_bytes) as u64),
+                }],
+            },
+            None,
+        );
+        assert!(matches!(
+            dim_mismatch,
+            WireResponse::Error { ref code, .. } if code == "decode_failed"
+        ));
 
         srv.stop();
         let _ = fs::remove_dir_all(&tmp);

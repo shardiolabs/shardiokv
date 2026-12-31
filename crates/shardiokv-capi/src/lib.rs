@@ -332,6 +332,7 @@ pub unsafe extern "C" fn shardiokv_save_blob(
                 rope_offset: (ci as u32) * 1024,
                 cache_salt: salt_vec.clone(),
                 model_digest: h.model_digest,
+                raw_fp8_dst_offset: None,
             });
         }
         let op_id = h.next_op_id;
@@ -407,6 +408,7 @@ pub unsafe extern "C" fn shardiokv_load_blob(
             rope_offset: 0,
             cache_salt: salt_vec.clone(),
             model_digest: h.model_digest,
+            raw_fp8_dst_offset: None,
         }],
     };
     if !matches!(rpc(&h.stream, &load0, None), Ok(WireResponse::Ok)) {
@@ -455,6 +457,7 @@ pub unsafe extern "C" fn shardiokv_load_blob(
                 rope_offset: (ci as u32) * 1024,
                 cache_salt: salt_vec.clone(),
                 model_digest: h.model_digest,
+                raw_fp8_dst_offset: None,
             });
         }
         let op = h.next_op_id;
