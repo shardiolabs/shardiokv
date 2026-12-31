@@ -388,6 +388,35 @@ class TestKvtcGroupedCalib(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    def test_grouped_kvtc_respects_total_bit_budget_under_extreme_imbalance(self) -> None:
+        from shardiokv_calibrate.cli import KvtcPerLayerCalibrator
+
+        torch.manual_seed(77)
+        n_layers, n_kv_heads, seq_len, head_dim = 2, 1, 128, 32
+        d_cat = n_kv_heads * head_dim
+        kv = torch.zeros((n_layers, 2, n_kv_heads, seq_len, head_dim), dtype=torch.bfloat16)
+        # Layer 0 has massive variance; Layer 1 has near-zero variance.
+        kv[0] = torch.randn((2, n_kv_heads, seq_len, head_dim), dtype=torch.bfloat16) * 20.0
+        kv[1] = torch.randn((2, n_kv_heads, seq_len, head_dim), dtype=torch.bfloat16) * 1e-3
+
+        # target_ratio=16 -> target_avg_bits = 1.0 -> budget across 2 layers * 32 dims = 64 bits.
+        for shared in (False, True):
+            cal = KvtcPerLayerCalibrator(
+                target_ratio=16.0, use_unrope=False, group_size=2, shared_basis=shared
+            )
+            cal.calibrate(kv)
+            for store in (cal.calib_k, cal.calib_v):
+                per_layer = [int(c.bit_alloc.sum()) for c in store]
+                self.assertTrue(
+                    all(b >= 1 for b in per_layer),
+                    f"shared={shared}: every layer must keep >= 1 active bit, got {per_layer}",
+                )
+                self.assertLessEqual(
+                    sum(per_layer),
+                    n_layers * d_cat,
+                    f"shared={shared}: total bits {per_layer} exceeded budget {n_layers * d_cat}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

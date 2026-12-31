@@ -342,6 +342,161 @@ class TestSwaSinkLenConnector(unittest.TestCase):
         except ImportError:
             pass
 
+    def test_unaligned_trailing_swa_window_fails_closed(self) -> None:
+        # Reproduce Astra P1: sink_len=64, sliding_window=80, chunk_tokens=64, 512-token prefix (c=8).
+        # At c=8..3, evict_end = c*64 - 80 is NOT a multiple of 64 -> partial trailing window chunk!
+        conn = _build_lastkv_style_connector(sink_len=64, sliding_window=80)
+        donor, consumer = conn._attn_groups
+        fake: _FakeClient = conn.client  # type: ignore[assignment]
+        token_ids = list(range(1, 514))  # 8 chunks * 64 + 1
+        salt = b"tenant-unaligned-win"
+        donor_lid = conn._attn_layer_id(donor.layer_names[0], donor)
+        for k in conn._chunk_keys_hex_for_request(
+            token_ids, cache_salt=salt, layer_group_id=donor_lid, max_chunks=8, grp=donor
+        ):
+            fake.stored[k] = "AttentionKv"
+        for ln in consumer.layer_names:
+            lid = conn._attn_layer_id(ln, consumer)
+            ks = conn._chunk_keys_hex_for_request(
+                token_ids, cache_salt=salt, layer_group_id=lid, max_chunks=8, grp=consumer
+            )
+            for ci in range(8):
+                fake.stored[ks[ci]] = conn._chunk_channel_for_group(ci, consumer)
+        req = SimpleNamespace(
+            request_id="req-unaligned-win",
+            prompt_token_ids=token_ids,
+            all_token_ids=token_ids,
+            cache_salt=salt,
+        )
+        matched, _ = conn.get_num_new_matched_tokens(req, num_computed_tokens=0)
+        # c=8..3 must be rejected; c=2 (128 tokens) has evict_end = 128 - 80 = 48 <= sink_len=64
+        # (zero evicted blocks -> all blocks in chunks 0 and 1 are live).
+        self.assertEqual(matched, 2 * 64)
+
+    def test_genuine_vllm_kv_cache_group_packed_identity_and_swa_classification(self) -> None:
+        try:
+            import torch
+            from vllm.v1.core.single_type_kv_cache_manager import (
+                FullAttentionManager,
+                SlidingWindowManager,
+            )
+            from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+        except Exception:
+            self.skipTest("vLLM 0.36+ KVCacheGroup API not installed")
+
+        import os
+        import tempfile
+        from pathlib import Path
+        import shardiokv_vllm.connector as cmod
+        from shardiokv_vllm.turboquant_backend import ShardioTurboQuantAttentionBackend
+
+        def _make_real_vllm_conn(mode: str, role: int, *, with_swa: bool = False):
+            old_env = os.environ.get("SHARDIOKV_INLINE_KV")
+            orig_cls = cmod.ShardioKvClient
+            tmp_tok = tempfile.NamedTemporaryFile("w", delete=False)
+            tmp_tok.write("00" * 32)
+            tmp_tok.close()
+            try:
+                os.environ["SHARDIOKV_INLINE_KV"] = mode
+                base_spec = AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=8,
+                    head_size=128,
+                    dtype=torch.bfloat16,
+                )
+                packed_spec = ShardioTurboQuantAttentionBackend.customize_spec(base_spec)
+                full_grp = KVCacheGroup.from_layers(
+                    {"model.layers.0.self_attn": FullAttentionManager.layer_config(packed_spec)}
+                )
+                groups = [full_grp]
+                if with_swa:
+                    swa_grp = KVCacheGroup.from_layers(
+                        {
+                            "model.layers.1.self_attn": SlidingWindowManager.layer_config(
+                                base_spec, sliding_window=128
+                            )
+                        }
+                    )
+                    groups.append(swa_grp)
+                kv_cfg = SimpleNamespace(
+                    kv_cache_groups=groups,
+                    prefix_cacheable_group_ids=tuple(range(len(groups))),
+                )
+                kv_tcfg = SimpleNamespace(
+                    kv_connector_extra_config={
+                        "socket_path": "/tmp/fake-vllm-real.sock",
+                        "token_file": tmp_tok.name,
+                        "codec": "Passthrough",
+                        "chunk_blocks": 4,
+                    }
+                )
+                hf = SimpleNamespace(
+                    num_hidden_layers=2 if with_swa else 1,
+                    num_attention_heads=16,
+                    num_key_value_heads=8,
+                    head_dim=128,
+                    hidden_size=2048,
+                )
+                vcfg = SimpleNamespace(
+                    model_config=SimpleNamespace(
+                        model="test/real-vllm-model",
+                        hf_config=hf,
+                        hf_text_config=hf,
+                        dtype=torch.bfloat16,
+                    ),
+                    cache_config=SimpleNamespace(block_size=16, cache_dtype="auto"),
+                    parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+                    kv_transfer_config=kv_tcfg,
+                )
+                cmod.ShardioKvClient = lambda *a, **kw: _FakeClient()  # type: ignore[assignment]
+                conn = ShardioKVConnector.__new__(ShardioKVConnector)
+                conn._kv_transfer_config = kv_tcfg
+                conn.__init__(vllm_config=vcfg, role=role, kv_cache_config=kv_cfg)
+                return conn
+            finally:
+                cmod.ShardioKvClient = orig_cls
+                if old_env is None:
+                    os.environ.pop("SHARDIOKV_INLINE_KV", None)
+                else:
+                    os.environ["SHARDIOKV_INLINE_KV"] = old_env
+                Path(tmp_tok.name).unlink(missing_ok=True)
+
+        sched_35 = _make_real_vllm_conn("turboquant35", role=0)
+        sched_25 = _make_real_vllm_conn("turboquant25", role=0)
+        worker_35 = _make_real_vllm_conn("turboquant35", role=1)
+        swa_conn = _make_real_vllm_conn("turboquant35", role=0, with_swa=True)
+
+        # 1. Genuine vLLM KVCacheGroup resolves packed_u8 + distinct layout_digests and keys!
+        self.assertEqual(sched_35.dtype, "packed_u8")
+        self.assertEqual(sched_25.dtype, "packed_u8")
+        self.assertNotEqual(sched_35.layout_digest, sched_25.layout_digest)
+
+        toks = list(range(1, 257))
+        k_s35 = sched_35._chunk_keys_hex_for_request(
+            toks, cache_salt=b"s", layer_group_id=0, max_chunks=2, grp=sched_35._attn_groups[0]
+        )
+        k_s25 = sched_25._chunk_keys_hex_for_request(
+            toks, cache_salt=b"s", layer_group_id=0, max_chunks=2, grp=sched_25._attn_groups[0]
+        )
+        self.assertNotEqual(k_s35, k_s25)
+
+        # 2. Worker register_kv_caches preserves packed_u8 and produces IDENTICAL chunk keys as scheduler!
+        kv_t = torch.zeros((8, 8, 16, 152), dtype=torch.uint8)
+        worker_35.register_kv_caches({"model.layers.0.self_attn": kv_t})
+        try:
+            self.assertEqual(worker_35._attn_groups[0].kv_dtype, "packed_u8")
+            k_w35 = worker_35._chunk_keys_hex_for_request(
+                toks, cache_salt=b"s", layer_group_id=0, max_chunks=2, grp=worker_35._attn_groups[0]
+            )
+            self.assertEqual(k_s35, k_w35)
+        finally:
+            worker_35.unregister_kv_caches()
+
+        # 3. Genuine vLLM SlidingWindowManager group is classified as SWA (NOT full attention)!
+        self.assertEqual(len(swa_conn._attn_groups), 2)
+        self.assertIsNone(swa_conn._attn_groups[0].sliding_window)
+        self.assertEqual(swa_conn._attn_groups[1].sliding_window, 128)
+
 
 if __name__ == "__main__":
     unittest.main()

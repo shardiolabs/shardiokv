@@ -19,6 +19,27 @@ use shardiokv_core::{
 use crate::codecs::{decode_with_codec, encode_with_codec};
 use crate::kvtc::KvtcPerLayerRustCodec;
 
+const MAX_SPARSE_CANDIDATES_PER_QUERY: usize = 512;
+
+fn sparse_batch_index_ram_bytes(
+    head_dim: usize,
+    n_kv_heads: usize,
+    current_blocks: usize,
+    add_blocks: usize,
+) -> Result<u64, CodecError> {
+    let per_head = DcBoxIndex::block_ram_delta(head_dim, current_blocks, add_blocks)
+        .ok_or_else(|| CodecError::Backend("sparse index RAM size overflow".into()))?;
+    let heads_total = per_head
+        .checked_mul(n_kv_heads as u64)
+        .ok_or_else(|| CodecError::Backend("sparse index head RAM overflow".into()))?;
+    let block_meta = (std::mem::size_of::<StoredSparseBlock>() as u64)
+        .checked_mul(add_blocks as u64)
+        .ok_or_else(|| CodecError::Backend("sparse block metadata RAM overflow".into()))?;
+    heads_total
+        .checked_add(block_meta)
+        .ok_or_else(|| CodecError::Backend("sparse index RAM total overflow".into()))
+}
+
 struct PreparedSparseBlock {
     tok_off: u32,
     per_head_keys: Vec<Vec<f32>>,
@@ -247,7 +268,6 @@ impl SparseSessionStore {
         } else {
             self.default_n_kv_heads
         };
-        let dim = eff_head_dim * eff_n_kv_heads;
 
         // Parallelize per-head Key extraction + codec compression across all blocks in the batch.
         let prepared: Result<Vec<PreparedSparseBlock>, CodecError> = blocks_raw
@@ -289,50 +309,25 @@ impl SparseSessionStore {
                 acc.checked_add(p.encoded.payload.len() as u64)
             })
             .ok_or_else(|| CodecError::Backend("sparse batch size overflow".into()))?;
-        let per_blk_index = (2usize
-            .checked_mul(dim)
-            .and_then(|v| {
-                32usize
-                    .checked_mul(eff_n_kv_heads)
-                    .and_then(|h| v.checked_add(h))
-            })
-            .ok_or_else(|| CodecError::Backend("sparse index size overflow".into()))?)
-            as u64;
-        let index_overhead_bytes: u64 = (prepared.len() as u64)
-            .checked_mul(per_blk_index)
-            .ok_or_else(|| CodecError::Backend("sparse index overhead overflow".into()))?;
+        let existing_blocks = self.layers.get(&skey).map_or(0, |st| st.blocks.len());
+        let index_overhead_bytes = sparse_batch_index_ram_bytes(
+            eff_head_dim,
+            eff_n_kv_heads,
+            existing_blocks,
+            prepared.len(),
+        )?;
 
-        // Enforce per-salt quota first (strictly reject if only the current layer remains).
-        if let Some(quota) = self.per_salt_quota_bytes {
-            if batch_comp_bytes > quota {
-                return Err(CodecError::Backend(format!(
-                    "sparse batch {batch_comp_bytes} exceeds per-salt quota {quota}"
-                )));
-            }
-            while self
-                .salt_used_bytes
-                .get(&salt_hash)
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(batch_comp_bytes)
-                > quota
-            {
-                let Some(victim) = self.find_oldest_for_salt(salt_hash, &skey) else {
-                    return Err(CodecError::Backend(format!(
-                        "sparse session exceeds per-salt quota {quota}"
-                    )));
-                };
-                self.remove_layer(&victim);
-            }
-        }
+        // Plan tier placement + any required victim evictions READ-ONLY before mutating any
+        // store state so rejected admissions and failed disk writes never destroy unrelated sessions.
+        let (keep_in_ram, planned_victims) = self.plan_admission_evictions(
+            &skey,
+            salt_hash,
+            index_overhead_bytes,
+            batch_comp_bytes,
+        )?;
 
-        // Choose RAM vs L2 disk placement, evicting victims that release the constrained
-        // resource, recomputing placement after eviction, and rejecting admission if a hard
-        // limit would still be exceeded.
-        let keep_in_ram = self.admit_batch_tier(&skey, index_overhead_bytes, batch_comp_bytes)?;
-
-        // Stage the segment file creation and disk write BEFORE committing any metadata,
-        // index entries, or accounting counters so write failures leave state untouched.
+        // Stage the segment file creation and disk write BEFORE evicting victims or committing
+        // metadata, index entries, or accounting counters so write failures leave state untouched.
         let use_disk = !keep_in_ram && self.l2_dir.is_some();
         let existing_seg_file = self
             .layers
@@ -407,7 +402,11 @@ impl SparseSessionStore {
             }
         }
 
-        // Write succeeded (or RAM-only): now commit layer state, indices, blocks, and counters.
+        // Write succeeded (or RAM-only): now apply planned evictions and commit layer state.
+        for victim in &planned_victims {
+            self.remove_layer(victim);
+        }
+
         if !self.layers.contains_key(&skey) {
             let head_indices = (0..eff_n_kv_heads)
                 .map(|_| DcBoxIndex::new(eff_head_dim, t_blk).expect("non-zero head_dim/block"))
@@ -451,6 +450,10 @@ impl SparseSessionStore {
         let mut total_comp = 0u64;
         let mut indexed = 0u32;
 
+        // Account exact index RAM delta for the whole batch on the layer and store.
+        state.ram_bytes += index_overhead_bytes;
+        self.used_ram_bytes += index_overhead_bytes;
+
         for (
             idx_in_batch,
             PreparedSparseBlock {
@@ -477,11 +480,11 @@ impl SparseSessionStore {
                 (Some(Arc::<[u8]>::from(encoded.payload)), 0, 0)
             };
 
-            let blk_ram = per_blk_index + if payload.is_some() { comp_len } else { 0 };
+            let blk_payload_ram = if payload.is_some() { comp_len } else { 0 };
             let blk_disk = if use_disk { comp_len } else { 0 };
-            state.ram_bytes += blk_ram;
+            state.ram_bytes += blk_payload_ram;
             state.disk_bytes += blk_disk;
-            self.used_ram_bytes += blk_ram;
+            self.used_ram_bytes += blk_payload_ram;
             self.used_disk_bytes += blk_disk;
             *self.salt_used_bytes.entry(salt_hash).or_insert(0) += comp_len;
 
@@ -504,17 +507,74 @@ impl SparseSessionStore {
         Ok((indexed, total_raw, total_comp))
     }
 
-    fn admit_batch_tier(
-        &mut self,
+    /// Purely read-only admission planner: simulates per-salt quota, RAM, and disk victim
+    /// evictions without mutating `self`, returning `(keep_in_ram, victims_to_evict)` only when
+    /// all hard limits can be satisfied.
+    fn plan_admission_evictions(
+        &self,
         skey: &SparseLayerKey,
+        salt_hash: [u8; 32],
         index_overhead_bytes: u64,
         batch_comp_bytes: u64,
-    ) -> Result<bool, CodecError> {
+    ) -> Result<(bool, Vec<SparseLayerKey>), CodecError> {
         let full_ram_need = index_overhead_bytes
             .checked_add(batch_comp_bytes)
             .ok_or_else(|| CodecError::Backend("sparse RAM accounting overflow".into()))?;
 
-        // RAM-only mode (no L2 directory configured).
+        let mut sim_ram = self.used_ram_bytes;
+        let mut sim_disk = self.used_disk_bytes;
+        let mut sim_salt = self.salt_used_bytes.get(&salt_hash).copied().unwrap_or(0);
+        let mut victims: Vec<SparseLayerKey> = Vec::new();
+        let mut evicted: HashSet<SparseLayerKey> = HashSet::new();
+
+        let sim_evict = |k: SparseLayerKey,
+                         sim_ram: &mut u64,
+                         sim_disk: &mut u64,
+                         sim_salt: &mut u64,
+                         victims: &mut Vec<SparseLayerKey>,
+                         evicted: &mut HashSet<SparseLayerKey>| {
+            if let Some(st) = self.layers.get(&k) {
+                *sim_ram = sim_ram.saturating_sub(st.ram_bytes);
+                *sim_disk = sim_disk.saturating_sub(st.disk_bytes);
+                if k.salt_hash == salt_hash {
+                    let comp_freed: u64 = st.blocks.iter().map(|b| b.comp_bytes).sum();
+                    *sim_salt = sim_salt.saturating_sub(comp_freed);
+                }
+            }
+            evicted.insert(k.clone());
+            victims.push(k);
+        };
+
+        // 1. Per-salt quota check.
+        if let Some(quota) = self.per_salt_quota_bytes {
+            if batch_comp_bytes > quota {
+                return Err(CodecError::Backend(format!(
+                    "sparse batch {batch_comp_bytes} exceeds per-salt quota {quota}"
+                )));
+            }
+            while sim_salt.saturating_add(batch_comp_bytes) > quota {
+                let Some(v) = self
+                    .lru_order
+                    .iter()
+                    .find(|k| k.salt_hash == salt_hash && *k != skey && !evicted.contains(*k))
+                    .cloned()
+                else {
+                    return Err(CodecError::Backend(format!(
+                        "sparse session exceeds per-salt quota {quota}"
+                    )));
+                };
+                sim_evict(
+                    v,
+                    &mut sim_ram,
+                    &mut sim_disk,
+                    &mut sim_salt,
+                    &mut victims,
+                    &mut evicted,
+                );
+            }
+        }
+
+        // 2. RAM-only mode (no L2 directory configured).
         if self.l2_dir.is_none() {
             if full_ram_need > self.max_ram_bytes {
                 return Err(CodecError::Backend(format!(
@@ -522,71 +582,139 @@ impl SparseSessionStore {
                     self.max_ram_bytes
                 )));
             }
-            while self.used_ram_bytes.saturating_add(full_ram_need) > self.max_ram_bytes {
-                let Some(victim) = self.find_oldest_other_with_ram(skey) else {
+            while sim_ram.saturating_add(full_ram_need) > self.max_ram_bytes {
+                let Some(v) = self
+                    .lru_order
+                    .iter()
+                    .find(|k| {
+                        *k != skey
+                            && !evicted.contains(*k)
+                            && self.layers.get(*k).is_some_and(|st| st.ram_bytes > 0)
+                    })
+                    .cloned()
+                else {
                     return Err(CodecError::Backend(format!(
                         "sparse store exceeds max_ram_bytes {}",
                         self.max_ram_bytes
                     )));
                 };
-                self.remove_layer(&victim);
+                sim_evict(
+                    v,
+                    &mut sim_ram,
+                    &mut sim_disk,
+                    &mut sim_salt,
+                    &mut victims,
+                    &mut evicted,
+                );
             }
-            return Ok(true);
+            return Ok((true, victims));
         }
 
         let ram_cap = self.ram_tier_bytes.min(self.max_ram_bytes);
 
-        // Fast path: L1-RAM-first tier is enabled and already has headroom.
-        if ram_cap > 0 && self.used_ram_bytes.saturating_add(full_ram_need) <= ram_cap {
-            return Ok(true);
+        // 3. Fast path: L1-RAM-first tier is enabled and already has headroom.
+        if ram_cap > 0 && sim_ram.saturating_add(full_ram_need) <= ram_cap {
+            return Ok((true, victims));
         }
 
-        // Otherwise attempt L2 disk placement; first ensure index metadata fits in RAM.
+        // 4. Attempt L2 disk placement; first ensure index metadata fits in RAM.
         if index_overhead_bytes > self.max_ram_bytes {
             return Err(CodecError::Backend(format!(
                 "sparse index overhead {index_overhead_bytes} exceeds max_ram_bytes {}",
                 self.max_ram_bytes
             )));
         }
-        while self.used_ram_bytes.saturating_add(index_overhead_bytes) > self.max_ram_bytes {
-            let Some(victim) = self.find_oldest_other_with_ram(skey) else {
+        while sim_ram.saturating_add(index_overhead_bytes) > self.max_ram_bytes {
+            let Some(v) = self
+                .lru_order
+                .iter()
+                .find(|k| {
+                    *k != skey
+                        && !evicted.contains(*k)
+                        && self.layers.get(*k).is_some_and(|st| st.ram_bytes > 0)
+                })
+                .cloned()
+            else {
                 return Err(CodecError::Backend(format!(
                     "sparse store exceeds max_ram_bytes {}",
                     self.max_ram_bytes
                 )));
             };
-            self.remove_layer(&victim);
+            sim_evict(
+                v,
+                &mut sim_ram,
+                &mut sim_disk,
+                &mut sim_salt,
+                &mut victims,
+                &mut evicted,
+            );
         }
 
         // Recompute whether RAM placement became possible after RAM eviction.
-        if ram_cap > 0 && self.used_ram_bytes.saturating_add(full_ram_need) <= ram_cap {
-            return Ok(true);
+        if ram_cap > 0 && sim_ram.saturating_add(full_ram_need) <= ram_cap {
+            return Ok((true, victims));
         }
 
         if let Some(max_disk) = self.max_disk_bytes {
-            // Evict only disk-bearing victims to free disk space.
-            while self.used_disk_bytes.saturating_add(batch_comp_bytes) > max_disk {
-                let Some(victim) = self.find_oldest_other_with_disk(skey) else {
-                    break;
-                };
-                self.remove_layer(&victim);
-                // Recompute after each eviction: freeing a mixed-tier victim may open RAM headroom.
-                if ram_cap > 0 && self.used_ram_bytes.saturating_add(full_ram_need) <= ram_cap {
-                    return Ok(true);
+            let can_fit_ram_tier = ram_cap > 0 && full_ram_need <= ram_cap;
+            if batch_comp_bytes > max_disk && !can_fit_ram_tier {
+                return Err(CodecError::Backend(format!(
+                    "sparse batch {batch_comp_bytes} exceeds l2_max_bytes {max_disk}"
+                )));
+            }
+            if batch_comp_bytes <= max_disk {
+                while sim_disk.saturating_add(batch_comp_bytes) > max_disk {
+                    let Some(v) = self
+                        .lru_order
+                        .iter()
+                        .find(|k| {
+                            *k != skey
+                                && !evicted.contains(*k)
+                                && self.layers.get(*k).is_some_and(|st| st.disk_bytes > 0)
+                        })
+                        .cloned()
+                    else {
+                        break;
+                    };
+                    sim_evict(
+                        v,
+                        &mut sim_ram,
+                        &mut sim_disk,
+                        &mut sim_salt,
+                        &mut victims,
+                        &mut evicted,
+                    );
+                    if ram_cap > 0 && sim_ram.saturating_add(full_ram_need) <= ram_cap {
+                        return Ok((true, victims));
+                    }
                 }
             }
-            if self.used_disk_bytes.saturating_add(batch_comp_bytes) > max_disk {
-                // Disk cannot accommodate this batch; if the batch itself fits inside `ram_cap`,
-                // try evicting RAM-resident victims to place it in RAM instead of failing.
-                if ram_cap > 0 && full_ram_need <= ram_cap {
-                    while self.used_ram_bytes.saturating_add(full_ram_need) > ram_cap {
-                        let Some(victim) = self.find_oldest_other_with_ram(skey) else {
+            if sim_disk.saturating_add(batch_comp_bytes) > max_disk {
+                if can_fit_ram_tier {
+                    while sim_ram.saturating_add(full_ram_need) > ram_cap {
+                        let Some(v) = self
+                            .lru_order
+                            .iter()
+                            .find(|k| {
+                                *k != skey
+                                    && !evicted.contains(*k)
+                                    && self.layers.get(*k).is_some_and(|st| st.ram_bytes > 0)
+                            })
+                            .cloned()
+                        else {
                             break;
                         };
-                        self.remove_layer(&victim);
+                        sim_evict(
+                            v,
+                            &mut sim_ram,
+                            &mut sim_disk,
+                            &mut sim_salt,
+                            &mut victims,
+                            &mut evicted,
+                        );
                     }
-                    if self.used_ram_bytes.saturating_add(full_ram_need) <= ram_cap {
-                        return Ok(true);
+                    if sim_ram.saturating_add(full_ram_need) <= ram_cap {
+                        return Ok((true, victims));
                     }
                 }
                 return Err(CodecError::Backend(format!(
@@ -595,7 +723,7 @@ impl SparseSessionStore {
             }
         }
 
-        Ok(false)
+        Ok((false, victims))
     }
 
     /// Runs per-KV-head 2-level `Super-Box (B=64)` + `DC-Box (B=16)` scan + O(log N) cross-block
@@ -689,21 +817,26 @@ impl SparseSessionStore {
             });
         }
 
-        // Bound candidate budgets by the layer's actual block count so malformed callers
-        // cannot trigger oversized allocations or arithmetic overflow.
-        let eff_top_ub = top_ub.min(n_blocks);
-        let eff_top_mid = top_mid.min(n_blocks);
+        // Bound candidate budgets both by the layer's actual block count and by a hard
+        // per-query work cap proportional to `eff_max_blocks` so batched RPCs cannot trigger
+        // full-index candidate sorting while holding the shared daemon state mutex.
+        let cand_cap = eff_max_blocks
+            .saturating_mul(4)
+            .clamp(16, MAX_SPARSE_CANDIDATES_PER_QUERY)
+            .min(n_blocks);
+        let eff_top_ub = top_ub.min(cand_cap);
+        let eff_top_mid = top_mid.min(cand_cap);
         let per_head_ub = if eff_top_ub == 0 {
             0
         } else {
-            eff_top_ub.max(4).min(n_blocks)
+            eff_top_ub.max(4).min(cand_cap)
         };
         let per_head_mid = if eff_top_mid == 0 {
             0
         } else {
-            eff_top_mid.max(2).min(n_blocks)
+            eff_top_mid.max(2).min(cand_cap)
         };
-        let keep_cands = eff_top_ub.saturating_add(eff_top_mid).min(n_blocks);
+        let keep_cands = eff_top_ub.saturating_add(eff_top_mid).min(cand_cap);
 
         // Query each KV head independently and rank by each head's excess margin above its own
         // candidate floor (`UB_h(b) - floor_h`). Retrieval heads exhibit sharp positive spikes
@@ -870,31 +1003,6 @@ impl SparseSessionStore {
     pub fn purge_all(&mut self) -> u64 {
         let keys: Vec<SparseLayerKey> = self.layers.keys().cloned().collect();
         keys.iter().map(|k| self.remove_layer(k)).sum()
-    }
-
-    fn find_oldest_for_salt(
-        &self,
-        salt_hash: [u8; 32],
-        exclude: &SparseLayerKey,
-    ) -> Option<SparseLayerKey> {
-        self.lru_order
-            .iter()
-            .find(|k| k.salt_hash == salt_hash && *k != exclude)
-            .cloned()
-    }
-
-    fn find_oldest_other_with_ram(&self, exclude: &SparseLayerKey) -> Option<SparseLayerKey> {
-        self.lru_order
-            .iter()
-            .find(|k| *k != exclude && self.layers.get(*k).is_some_and(|st| st.ram_bytes > 0))
-            .cloned()
-    }
-
-    fn find_oldest_other_with_disk(&self, exclude: &SparseLayerKey) -> Option<SparseLayerKey> {
-        self.lru_order
-            .iter()
-            .find(|k| *k != exclude && self.layers.get(*k).is_some_and(|st| st.disk_bytes > 0))
-            .cloned()
     }
 
     fn remove_layer(&mut self, key: &SparseLayerKey) -> u64 {
@@ -1199,12 +1307,13 @@ mod tests {
         let blk = make_block(2, 4, 16, 1.0); // 512 bytes raw
         let blk_len = blk.len() as u64;
 
-        // Hard disk cap fits exactly 1 block (512B), RAM tier fits 1 block (~640B).
+        // Hard disk cap fits exactly 1 block (512B), RAM tier fits 1 block + full index/superbox RAM.
+        let one_blk_idx_ram = sparse_batch_index_ram_bytes(16, 2, 0, 1).unwrap();
         let mut store =
             SparseSessionStore::new(16, 2, Some(dir.clone()), 1024 * 1024, Some(blk_len), None)
-                .with_ram_tier_bytes(blk_len + 256);
+                .with_ram_tier_bytes(blk_len + one_blk_idx_ram + 64);
 
-        // Layer 0 lands in RAM tier.
+        // Layer 0 lands in RAM tier and accounts for both leaf DC-Box and FP32 Super-Box buffers.
         store
             .append_blocks(
                 "s-ram",
@@ -1221,6 +1330,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.used_disk_bytes, 0);
+        assert!(
+            store.used_ram_bytes >= blk_len + one_blk_idx_ram,
+            "RAM accounting must include leaf + FP32 super-box + block metadata overhead"
+        );
 
         // Layer 1 spills to disk (uses all of `max_disk_bytes`).
         store
@@ -1299,7 +1412,7 @@ mod tests {
             0,
             16,
             2,
-            &[blk],
+            std::slice::from_ref(&blk),
             4,
             4,
             CodecId::Passthrough,
@@ -1310,6 +1423,69 @@ mod tests {
             "growing single layer past max_disk_bytes must fail"
         );
         assert!(tight.used_disk_bytes <= blk_len);
+
+        // Rejected admission (oversized batch) must NEVER evict an unrelated existing session!
+        let mut iso =
+            SparseSessionStore::new(16, 2, Some(dir.clone()), 1024 * 1024, Some(blk_len), None);
+        iso.append_blocks(
+            "sess-a",
+            b"t",
+            [1; 32],
+            0,
+            16,
+            2,
+            std::slice::from_ref(&blk),
+            0,
+            4,
+            CodecId::Passthrough,
+            None,
+        )
+        .unwrap();
+        let rej_b = iso.append_blocks(
+            "sess-b",
+            b"t",
+            [1; 32],
+            0,
+            16,
+            2,
+            &[blk.clone(), blk.clone()],
+            0,
+            4,
+            CodecId::Passthrough,
+            None,
+        );
+        assert!(rej_b.is_err());
+        assert_eq!(
+            iso.query_blocks("sess-a", b"t", 0, &q, 2, 1, 0, 0, 2, None)
+                .unwrap()
+                .total_blocks,
+            1,
+            "rejected admission for sess-b must not evict sess-a"
+        );
+
+        // Failed segment write must ALSO preserve planned victims (sess-a stays intact)!
+        iso.fail_next_segment_write = true;
+        let fail_w = iso.append_blocks(
+            "sess-c",
+            b"t",
+            [1; 32],
+            0,
+            16,
+            2,
+            std::slice::from_ref(&blk),
+            0,
+            4,
+            CodecId::Passthrough,
+            None,
+        );
+        assert!(fail_w.is_err());
+        assert_eq!(
+            iso.query_blocks("sess-a", b"t", 0, &q, 2, 1, 0, 0, 2, None)
+                .unwrap()
+                .total_blocks,
+            1,
+            "failed segment write for sess-c must not evict sess-a"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -747,9 +747,25 @@ def tq_quantize_and_store_paged(
 ) -> None:
     """Rotate, TurboQuant-pack, and scatter `(key, value)` directly into vLLM's paged uint8 KV cache."""
     m = normalize_tq_mode(mode)
+    if key.ndim != 3:
+        raise ValueError(f"TurboQuant key must be 3D [N, H_kv, D], got {tuple(key.shape)}")
     n, h_kv, d = key.shape
     if value.shape != key.shape:
         raise ValueError(f"TurboQuant key shape {tuple(key.shape)} != value shape {tuple(value.shape)}")
+    if value.device != key.device or kv_cache.device != key.device:
+        raise ValueError(
+            f"TurboQuant tensors must share device: key={key.device}, value={value.device}, kv_cache={kv_cache.device}"
+        )
+    if slot_mapping.ndim != 1 or slot_mapping.shape[0] != n:
+        raise ValueError(
+            f"TurboQuant slot_mapping must be 1D of length {n}, got {tuple(slot_mapping.shape)}"
+        )
+    if slot_mapping.dtype not in (torch.int32, torch.int64):
+        raise ValueError(f"TurboQuant slot_mapping must be int32 or int64, got {slot_mapping.dtype}")
+    if slot_mapping.device != key.device:
+        raise ValueError(
+            f"TurboQuant slot_mapping device ({slot_mapping.device}) != key device ({key.device})"
+        )
     _validate_tq_kv_cache(kv_cache, d, h_kv, m, require_block_mult16=False)
     if n == 0:
         return
@@ -760,6 +776,7 @@ def tq_quantize_and_store_paged(
     if _HAS_TRITON and key.is_cuda:
         k_rot_c = k_rot.contiguous()
         v_rot_c = v_rot.contiguous()
+        slot_map_c = slot_mapping.contiguous()
         has_mean = k_mean_rot is not None
         km_2d = k_mean_rot[0].contiguous() if has_mean else k_rot_c[0]
         block_size = kv_cache.shape[1]
@@ -768,7 +785,7 @@ def tq_quantize_and_store_paged(
             v_rot_c,
             km_2d,
             kv_cache,
-            slot_mapping,
+            slot_map_c,
             k_rot_c.stride(0),
             k_rot_c.stride(1),
             v_rot_c.stride(0),
@@ -1061,7 +1078,10 @@ def tq_paged_prefill_with_history(
 
     q_rot = torch.matmul(query, r_t).to(torch.float32).transpose(0, 1).contiguous()  # [H_q, Q, D]
 
-    tile_tokens = max(block_size, (2048 // block_size) * block_size)
+    # Tile across BOTH history tokens and active query tokens so peak temporary logits/probs
+    # memory remains bounded O(1) even on large chunked prefills (e.g. Q=2048+).
+    tile_tokens = max(block_size, (512 // block_size) * block_size)
+    q_tile = 256
     hist_o_rot = torch.zeros((h_q, q_len, d), dtype=torch.float32, device=query.device)
     hist_lse = torch.full((h_q, q_len), float("-inf"), dtype=torch.float32, device=query.device)
 
@@ -1077,27 +1097,38 @@ def tq_paged_prefill_with_history(
         k_hat, v_hat = tq_dequantize_slots_rotated(packed_tile, d, m)
         k_h = k_hat.permute(1, 0, 2).repeat_interleave(gqa, dim=0)
         v_h = v_hat.permute(1, 0, 2).repeat_interleave(gqa, dim=0)
+        k_ht = k_h.transpose(1, 2)
+        ki = torch.arange(t_start, t_end, device=query.device)[None, :] if sw > 0 else None
 
-        logits = torch.bmm(q_rot, k_h.transpose(1, 2)) * float(scale)
+        for q_start in range(0, q_len, q_tile):
+            q_end = min(q_len, q_start + q_tile)
+            if sw > 0 and (past_len + q_start) - sw >= (t_end - 1):
+                # All remaining queries in [q_start, q_len) are past the sliding window for this tile.
+                break
+            logits = torch.bmm(q_rot[:, q_start:q_end, :], k_ht) * float(scale)
+            if sw > 0 and ki is not None:
+                qi = (past_len + torch.arange(q_start, q_end, device=query.device))[:, None]
+                logits = logits.masked_fill((ki <= qi - sw).unsqueeze(0), float("-inf"))
 
-        if sw > 0:
-            qi = (past_len + torch.arange(q_len, device=query.device))[:, None]
-            ki = torch.arange(t_start, t_end, device=query.device)[None, :]
-            logits = logits.masked_fill((ki <= qi - sw).unsqueeze(0), float("-inf"))
+            tile_lse = torch.logsumexp(logits, dim=-1)
+            tile_empty = torch.isneginf(tile_lse)
+            safe_lse = torch.where(tile_empty, torch.zeros_like(tile_lse), tile_lse)
+            probs = torch.where(
+                tile_empty.unsqueeze(-1),
+                torch.zeros_like(logits),
+                torch.exp(logits - safe_lse.unsqueeze(-1)),
+            )
+            tile_o = torch.bmm(probs, v_h)
 
-        tile_lse = torch.logsumexp(logits, dim=-1)
-        tile_empty = torch.isneginf(tile_lse)
-        safe_lse = torch.where(tile_empty, torch.zeros_like(tile_lse), tile_lse)
-        probs = torch.where(
-            tile_empty.unsqueeze(-1),
-            torch.zeros_like(logits),
-            torch.exp(logits - safe_lse.unsqueeze(-1)),
-        )
-        tile_o = torch.bmm(probs, v_h)
-
-        hist_o_rot, hist_lse = merge_lse_2way(
-            hist_o_rot, hist_lse, tile_o, tile_lse, return_lse=True
-        )
+            merged_o, merged_lse = merge_lse_2way(
+                hist_o_rot[:, q_start:q_end, :].contiguous(),
+                hist_lse[:, q_start:q_end].contiguous(),
+                tile_o,
+                tile_lse,
+                return_lse=True,
+            )
+            hist_o_rot[:, q_start:q_end, :] = merged_o
+            hist_lse[:, q_start:q_end] = merged_lse
 
     if k_mean_rot is not None:
         km_exp = k_mean_rot[0].repeat_interleave(gqa, dim=0)

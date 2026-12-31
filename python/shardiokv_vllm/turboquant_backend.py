@@ -186,7 +186,7 @@ class ShardioTurboQuantAttentionImpl(AttentionImpl):
             raise ValueError(
                 "ShardioTurboQuantAttentionBackend does not support kv_sharing_target_layer_name"
             )
-        if int(chunk_lookback) not in (-1, 0):
+        if int(chunk_lookback) != -1:
             raise ValueError("ShardioTurboQuantAttentionBackend does not support chunk_lookback")
         self.num_heads = int(num_heads)
         self.head_size = int(head_size)
@@ -346,7 +346,7 @@ class ShardioTurboQuantAttentionImpl(AttentionImpl):
 
 
 class ShardioTurboQuantAttentionBackend(AttentionBackend):
-    """vLLM V1 attention backend storing active HBM KV cache in packed TurboQuant (4.27x–5.82x)."""
+    """vLLM V1 attention backend storing active HBM KV cache in packed TurboQuant (3.37x–5.82x)."""
 
     accept_output_buffer: bool = True
     forward_includes_kv_cache_update: bool = True
@@ -366,7 +366,7 @@ class ShardioTurboQuantAttentionBackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: Any) -> Any:
-        """Override per-token-per-head HBM bytes to packed TurboQuant slot size (`4.27x`–`5.82x` smaller)."""
+        """Override per-token-per-head HBM bytes to packed TurboQuant slot size (`3.37x`–`5.82x` smaller)."""
         if getattr(spec, "state_content_bytes", None) is not None:
             return spec
         head_size = int(getattr(spec, "head_size", 128))

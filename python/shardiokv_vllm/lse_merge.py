@@ -419,36 +419,89 @@ def sdpa_with_lse(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute exact SDPA output `[B, H_q, Q, D]` and natural-log LSE `[B, H_q, Q]` for a single zone.
 
-    Avoids materializing `[sink | cold | recent]` concatenations during sparse decode (`Q=1`)
-    and small-chunk attention.
+    Uses bounded `(Q_TILE=256, K_TILE=512)` online-softmax tiling for large sequences so peak
+    temporary memory stays O(1) instead of quadratic `O(Q * S_k)`.
     """
     b, h_q, q_len, d = q.shape
     h_kv = k.shape[1]
-    if h_q != h_kv:
-        n_rep = h_q // h_kv
-        k = k[:, :, None, :, :].expand(b, h_kv, n_rep, k.shape[2], d).reshape(b, h_q, k.shape[2], d)
-        v = v[:, :, None, :, :].expand(b, h_kv, n_rep, v.shape[2], d).reshape(b, h_q, v.shape[2], d)
-
-    scores = torch.matmul(q.to(torch.float32), k.to(torch.float32).transpose(-1, -2)) * float(scale)
     s_k = k.shape[2]
     sw = int(sliding_window) if (sliding_window is not None and sliding_window > 0) else 0
-    if is_causal and (q_len > 1 or sw > 0):
-        qi = torch.arange(q_len, device=q.device)[:, None] + (s_k - q_len)
-        ki = torch.arange(s_k, device=q.device)[None, :]
-        mask = ki > qi
-        if sw > 0:
-            mask = mask | (ki <= qi - sw)
-        scores = scores.masked_fill(mask.unsqueeze(0).unsqueeze(0), float("-inf"))
-    lse = torch.logsumexp(scores, dim=-1)  # [B, H_q, Q] float32
-    empty_rows = torch.isneginf(lse)
-    safe_lse = torch.where(empty_rows, torch.zeros_like(lse), lse)
-    probs = torch.where(
-        empty_rows.unsqueeze(-1),
-        torch.zeros_like(scores),
-        torch.exp(scores - safe_lse.unsqueeze(-1)),
-    )
-    out = torch.matmul(probs, v.to(torch.float32)).to(q.dtype)
-    return out, lse
+    if h_q != h_kv:
+        n_rep = h_q // h_kv
+        k = k[:, :, None, :, :].expand(b, h_kv, n_rep, s_k, d).reshape(b, h_q, s_k, d)
+        v = v[:, :, None, :, :].expand(b, h_kv, n_rep, s_k, d).reshape(b, h_q, s_k, d)
+
+    q_tile = 256
+    k_tile = 512
+    if q_len * s_k <= q_tile * k_tile:
+        scores = torch.matmul(q.to(torch.float32), k.to(torch.float32).transpose(-1, -2)) * float(scale)
+        if is_causal and (q_len > 1 or sw > 0):
+            qi = torch.arange(q_len, device=q.device)[:, None] + (s_k - q_len)
+            ki = torch.arange(s_k, device=q.device)[None, :]
+            mask = ki > qi
+            if sw > 0:
+                mask = mask | (ki <= qi - sw)
+            scores = scores.masked_fill(mask.unsqueeze(0).unsqueeze(0), float("-inf"))
+        lse = torch.logsumexp(scores, dim=-1)  # [B, H_q, Q] float32
+        empty_rows = torch.isneginf(lse)
+        safe_lse = torch.where(empty_rows, torch.zeros_like(lse), lse)
+        probs = torch.where(
+            empty_rows.unsqueeze(-1),
+            torch.zeros_like(scores),
+            torch.exp(scores - safe_lse.unsqueeze(-1)),
+        )
+        out = torch.matmul(probs, v.to(torch.float32)).to(q.dtype)
+        return out, lse
+
+    # Memory-bounded tiled online softmax: peak scores/probs temp <= [B, H_q, 256, 512] fp32.
+    out = torch.empty((b, h_q, q_len, d), dtype=q.dtype, device=q.device)
+    lse_out = torch.full((b, h_q, q_len), float("-inf"), dtype=torch.float32, device=q.device)
+    q_shift = s_k - q_len
+    for q_start in range(0, q_len, q_tile):
+        q_end = min(q_len, q_start + q_tile)
+        q_blk = q[:, :, q_start:q_end, :].to(torch.float32)
+        m_i = torch.full((b, h_q, q_end - q_start), float("-inf"), dtype=torch.float32, device=q.device)
+        l_i = torch.zeros((b, h_q, q_end - q_start), dtype=torch.float32, device=q.device)
+        acc_o = torch.zeros((b, h_q, q_end - q_start, d), dtype=torch.float32, device=q.device)
+
+        k_lo = max(0, q_start + q_shift - sw + 1) if (is_causal and sw > 0) else 0
+        k_hi = min(s_k, q_end + q_shift) if is_causal else s_k
+        for k_start in range(k_lo, k_hi, k_tile):
+            k_end = min(k_hi, k_start + k_tile)
+            k_blk = k[:, :, k_start:k_end, :].to(torch.float32)
+            v_blk = v[:, :, k_start:k_end, :].to(torch.float32)
+            scores = torch.matmul(q_blk, k_blk.transpose(-1, -2)) * float(scale)
+            if is_causal:
+                qi = torch.arange(q_start, q_end, device=q.device)[:, None] + q_shift
+                ki = torch.arange(k_start, k_end, device=q.device)[None, :]
+                mask = ki > qi
+                if sw > 0:
+                    mask = mask | (ki <= qi - sw)
+                scores = scores.masked_fill(mask.unsqueeze(0).unsqueeze(0), float("-inf"))
+            tile_m = scores.amax(dim=-1)
+            m_new = torch.maximum(m_i, tile_m)
+            both_empty = torch.isneginf(m_new)
+            safe_m = torch.where(both_empty, torch.zeros_like(m_new), m_new)
+            alpha = torch.where(torch.isneginf(m_i), torch.zeros_like(m_i), torch.exp(m_i - safe_m))
+            p = torch.where(
+                torch.isneginf(scores),
+                torch.zeros_like(scores),
+                torch.exp(scores - safe_m.unsqueeze(-1)),
+            )
+            l_i = l_i * alpha + p.sum(dim=-1)
+            acc_o = acc_o * alpha.unsqueeze(-1) + torch.matmul(p, v_blk)
+            m_i = m_new
+
+        has_tok = l_i > 0.0
+        safe_l = torch.where(has_tok, l_i, torch.ones_like(l_i))
+        out[:, :, q_start:q_end, :] = torch.where(
+            has_tok.unsqueeze(-1), acc_o / safe_l.unsqueeze(-1), torch.zeros_like(acc_o)
+        ).to(q.dtype)
+        lse_out[:, :, q_start:q_end] = torch.where(
+            has_tok, m_i + torch.log(safe_l), torch.full_like(m_i, float("-inf"))
+        )
+
+    return out, lse_out
 
 
 def triton_sparse_batched_decode(
@@ -577,11 +630,13 @@ def triton_sparse_batched_decode(
         )
         i32_lens = torch.tensor([s_l, c_l, r_l], dtype=torch.int32, device=dev)
         q_c = query.contiguous()
+        need_out_copy = not out_buf.is_contiguous()
+        kernel_out = torch.empty((b, h_q, d), dtype=out_buf.dtype, device=dev) if need_out_copy else out_buf
         gqa = h_q // h_kv
         q_tile = max(16, triton.next_power_of_2(gqa))
         _sparse_batched_3zone_decode_kernel[(b * h_kv,)](
             q_c,
-            out_buf,
+            kernel_out,
             i64_meta[0],
             i64_meta[1],
             i32_lens[0],
@@ -596,8 +651,8 @@ def triton_sparse_batched_decode(
             i64_meta[8],
             q_c.stride(0),
             q_c.stride(1),
-            out_buf.stride(0),
-            out_buf.stride(1),
+            kernel_out.stride(0),
+            kernel_out.stride(1),
             float(scale),
             NUM_KV_HEADS=h_kv,
             GQA_GROUP=gqa,
@@ -605,6 +660,8 @@ def triton_sparse_batched_decode(
             BLOCK_N=16,
             HEAD_DIM=d,
         )
+        if need_out_copy:
+            out_buf.copy_(kernel_out)
         return out_buf
 
     # Fallback: per-request exact multi-zone LSE merge

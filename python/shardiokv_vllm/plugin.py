@@ -7,7 +7,7 @@ Supports two mutually exclusive modes on `AttentionBackendEnum.CUSTOM`:
 1. `SHARDIOKV_SPARSE=1` (`shardiokv run --sparse`): constant-VRAM (`O(1)`) sparse offload
    paired with `CircularBufferManager` (`1` physical block per active request).
 2. `SHARDIOKV_INLINE_KV=turboquant35|turboquant25` (`shardiokv run --inline-kv ...`):
-   inline in-HBM TurboQuant (`4.27x`–`5.82x` smaller active GPU KV cache) via vLLM V1's
+   inline in-HBM TurboQuant (`3.37x`–`5.82x` smaller active GPU KV cache) via vLLM V1's
    native `AttentionBackend.customize_spec` (`state_content_bytes`) + fused Triton decode.
 """
 

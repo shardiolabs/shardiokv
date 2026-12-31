@@ -236,6 +236,31 @@ def _normalize_dtype_tag(raw_dtype: Any, fallback: str = "bf16") -> str:
     return fallback
 
 
+def _extract_group_spec(grp: Any, layer_names: Sequence[str] = ()) -> Any:
+    """Resolve the representative `KVCacheSpec` from either vLLM 0.35 (`kv_cache_spec`) or
+    vLLM 0.36+ (`kv_cache_specs: dict[str, KVCacheSpec]`)."""
+    spec = getattr(grp, "kv_cache_spec", None)
+    if spec is not None:
+        return spec
+    specs_map = getattr(grp, "kv_cache_specs", None)
+    if isinstance(specs_map, dict) and specs_map:
+        for ln in layer_names:
+            if ln in specs_map and specs_map[ln] is not None:
+                return specs_map[ln]
+        return next(iter(specs_map.values()))
+    return None
+
+
+def _extract_group_layer_names(grp: Any) -> List[str]:
+    names = list(getattr(grp, "layer_names", None) or ())
+    if names:
+        return names
+    specs_map = getattr(grp, "kv_cache_specs", None)
+    if isinstance(specs_map, dict):
+        return list(specs_map.keys())
+    return []
+
+
 def _resolve_packed_format_tag(
     spec: Any,
     cache_kv_dtype_cfg: str,
@@ -435,18 +460,24 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             groups = getattr(kv_cache_config, "kv_cache_groups", None) or []
             self._is_multi_group = len(groups) > 1
             if os.environ.get("SHARDIOKV_DEBUG"):
-                g_summary = [
-                    (
-                        gid,
-                        type(getattr(g, "kv_cache_spec", None)).__name__,
-                        getattr(getattr(g, "kv_cache_spec", None), "block_size", None),
-                        getattr(getattr(g, "kv_cache_spec", None), "sliding_window", None),
-                        getattr(getattr(g, "kv_cache_spec", None), "head_size", None),
-                        getattr(getattr(g, "kv_cache_spec", None), "dtype", None),
-                        list(getattr(g, "layer_names", []) or [])[:2],
+                g_summary = []
+                for gid, g in enumerate(groups):
+                    glns = _extract_group_layer_names(g)
+                    gspec = _extract_group_spec(g, glns)
+                    gmgr = getattr(getattr(g, "manager_config", None), "params", None)
+                    g_summary.append(
+                        (
+                            gid,
+                            type(gspec).__name__,
+                            getattr(g, "block_size", getattr(gspec, "block_size", None)),
+                            getattr(gspec, "sliding_window", None)
+                            or getattr(gmgr, "sliding_window", None),
+                            getattr(gspec, "head_size", None),
+                            getattr(gspec, "dtype", None),
+                            getattr(gspec, "state_content_bytes", None),
+                            glns[:2],
+                        )
                     )
-                    for gid, g in enumerate(groups)
-                ]
                 print(
                     f"[SHARDIOKV_DBG groups] tp={resolved_kv_rank}/{resolved_tp_size} "
                     f"prefix_cacheable={getattr(kv_cache_config, 'prefix_cacheable_group_ids', None)} "
@@ -456,10 +487,20 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
             prefix_cacheable = getattr(kv_cache_config, "prefix_cacheable_group_ids", None)
             for gid, grp in enumerate(groups):
-                spec = getattr(grp, "kv_cache_spec", None)
+                if getattr(grp, "enable_kv_transfer", True) is False:
+                    continue
+                if getattr(grp, "prefix_cacheable", True) is False:
+                    continue
+                layer_names = _extract_group_layer_names(grp)
+                attn_only = [ln for ln in layer_names if "indexer" not in ln and "compressed_key" not in ln]
+                idx_only = [ln for ln in layer_names if "indexer" in ln or "compressed_key" in ln]
+                spec = _extract_group_spec(grp, attn_only or layer_names)
                 spec_name = type(spec).__name__.lower() if spec is not None else ""
-                layer_names = list(getattr(grp, "layer_names", []) or [])
-                bs = int(getattr(spec, "block_size", self._block_size))
+                bs = int(
+                    getattr(grp, "block_size", None)
+                    or getattr(spec, "block_size", None)
+                    or self._block_size
+                )
                 is_recurrent = (
                     any(k in spec_name for k in ("mamba", "linear", "delta", "ssm", "recurrent"))
                     or any(
@@ -480,18 +521,20 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     # Skip non-prefix-cacheable transient groups (e.g., QSA raw_key_cache).
                     continue
 
-                attn_only = [ln for ln in layer_names if "indexer" not in ln and "compressed_key" not in ln]
-                idx_only = [ln for ln in layer_names if "indexer" in ln or "compressed_key" in ln]
                 if idx_only:
                     self._indexer_group_id = gid
                     self._indexer_layer_names.extend(idx_only)
                 if not attn_only:
                     continue
 
-                sw_raw = getattr(spec, "sliding_window", None)
-                sliding_window = int(sw_raw) if (sw_raw is not None and int(sw_raw) > 0) else None
                 mgr_cfg = getattr(grp, "manager_config", None)
                 mgr_params = getattr(mgr_cfg, "params", None)
+                sw_raw = (
+                    getattr(spec, "sliding_window", None)
+                    or getattr(mgr_params, "sliding_window", None)
+                    or getattr(grp, "sliding_window", None)
+                )
+                sliding_window = int(sw_raw) if (sw_raw is not None and int(sw_raw) > 0) else None
                 sink_raw = (
                     getattr(spec, "sink_len", None)
                     or getattr(mgr_params, "sink_len", None)
@@ -1812,11 +1855,13 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         if swa_grp.sink_len > 0
                         else 0
                     )
-                    partial_sink_chunk = (
-                        swa_grp.sink_len > 0 and (swa_grp.sink_len % self.chunk_tokens) != 0
-                    )
                     hybrid_slices.append(
-                        ("swa", (win_chunks, sink_chunks, partial_sink_chunk), len(hybrid_keys), ns)
+                        (
+                            "swa",
+                            (win_chunks, sink_chunks, int(swa_grp.sliding_window), int(swa_grp.sink_len)),
+                            len(hybrid_keys),
+                            ns,
+                        )
                     )
                     hybrid_keys.extend(sk)
 
@@ -1852,7 +1897,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     hybrid_slices.append(("indexer", None, len(hybrid_keys), ns))
                     hybrid_keys.extend(ik)
 
-                swa_constraints: List[Tuple[int, int, bool, List[bool]]] = []
+                swa_constraints: List[Tuple[int, int, int, int, List[bool]]] = []
                 mamba_constraints: List[List[bool]] = []
                 indexer_present: Optional[List[bool]] = None
                 if hybrid_slices:
@@ -1866,8 +1911,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 for c in range(attn_matched)
                             ]
                         if kind == "swa":
-                            win_c, sink_c, partial_sink = meta_val
-                            swa_constraints.append((int(win_c), int(sink_c), bool(partial_sink), vec))
+                            win_c, sink_c, sw_toks, sink_toks = meta_val
+                            swa_constraints.append(
+                                (int(win_c), int(sink_c), int(sw_toks), int(sink_toks), vec)
+                            )
                         elif kind == "mamba":
                             mamba_constraints.append(vec)
                         elif kind == "indexer":
@@ -1880,13 +1927,28 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
             if swa_constraints or mamba_constraints or indexer_present is not None:
                 best_c = 0
+                ct = self.chunk_tokens
                 for c in range(attn_matched, local_chunks, -1):
                     if indexer_present is not None and not all(indexer_present[local_chunks:c]):
                         continue
                     if any(not mp[c - 1] for mp in mamba_constraints):
                         continue
                     swa_ok = True
-                    for win_c, sink_c, partial_sink, sp in swa_constraints:
+                    prefix_toks = c * ct
+                    for win_c, sink_c, sw_toks, sink_toks, sp in swa_constraints:
+                        # Evicted SWA token range is [evict_start, evict_end). Whenever eviction
+                        # splits a chunk that must be restored externally (>= local_chunks) at
+                        # either the sink boundary or the trailing window boundary, the worker
+                        # skips chunks containing null blocks; fail closed before advertising a hit.
+                        evict_start = sink_toks
+                        evict_end = prefix_toks - sw_toks
+                        if evict_end > evict_start:
+                            if (evict_start % ct) != 0 and (evict_start // ct) >= local_chunks:
+                                swa_ok = False
+                                break
+                            if (evict_end % ct) != 0 and (evict_end // ct) >= local_chunks:
+                                swa_ok = False
+                                break
                         # Only chunks >= local_chunks require external restore; leading chunks
                         # already covered by an aligned local prefix are locally satisfied.
                         ext_win_start = max(local_chunks, c - win_c)
@@ -1894,11 +1956,6 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             swa_ok = False
                             break
                         if sink_c > 0 and local_chunks < min(c, sink_c):
-                            # Fail closed if an unaligned sink chunk would mix live sink blocks
-                            # with null evicted SWA blocks on the worker (which skips partial chunks).
-                            if partial_sink and c > win_c:
-                                swa_ok = False
-                                break
                             if not all(sp[local_chunks : min(c, sink_c)]):
                                 swa_ok = False
                                 break

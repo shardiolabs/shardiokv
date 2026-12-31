@@ -614,6 +614,7 @@ class TestInlineTurboQuantKernels(unittest.TestCase):
             {"logits_soft_cap": 30.0},
             {"sinks": torch.zeros(8)},
             {"kv_sharing_target_layer_name": "model.layers.0.self_attn"},
+            {"chunk_lookback": 0},
             {"chunk_lookback": 1},
         ):
             with self.assertRaises(ValueError, msg=f"expected ValueError for {bad_kw}"):
@@ -669,6 +670,25 @@ class TestInlineTurboQuantKernels(unittest.TestCase):
             scale=scale,
         )[0, :, 0, :]
         self.assertLess((out_mm[0].float() - ref.float()).abs().max().item(), 2e-2)
+
+        # Strided `out` buffer (backing[..., ::2]): must NOT clobber outside view and must be exact!
+        backing = torch.full((1, h_q, d * 2), 99.0, device=device, dtype=torch.bfloat16)
+        out_strided = backing[..., ::2]
+        triton_sparse_batched_decode(
+            qd,
+            [(sk.to(device), sv.to(device), None, None, None, None)],
+            num_kv_heads=h_kv,
+            scale=scale,
+            out=out_strided,
+        )
+        self.assertTrue(torch.all(backing[..., 1::2] == 99.0).item())
+        ref_s = F.scaled_dot_product_attention(
+            qd.transpose(0, 1).unsqueeze(0),
+            sk.to(device).repeat_interleave(h_q // h_kv, dim=1),
+            sv.to(device).repeat_interleave(h_q // h_kv, dim=1),
+            scale=scale,
+        )[0, :, 0, :]
+        self.assertLess((out_strided[0].float() - ref_s.float()).abs().max().item(), 2e-2)
 
     def test_sparse_cache_single_kv_head_rolling_eviction_and_active_bytes(self) -> None:
         from shardiokv_vllm.sparse_cache import ShardioSparseCache
@@ -767,6 +787,55 @@ class TestInlineTurboQuantKernels(unittest.TestCase):
             graph_out = out_buf.clone()
             eager_out = impl.forward(None, q_buf, k_buf, v_buf, kv, meta)
             self.assertLess((graph_out.float() - eager_out.float()).abs().max().item(), 1e-3)
+
+    def test_strided_slot_mapping_and_bounded_chunked_prefill_memory(self) -> None:
+        from shardiokv_vllm.turboquant_kernels import (
+            tq_paged_prefill_with_history,
+            tq_quantize_and_store_paged,
+            tq_slot_bytes,
+        )
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        h_q, h_kv, d, bs = 16, 8, 64, 16
+        slot_b = tq_slot_bytes(d, "turboquant35")
+        kv = torch.zeros((2, bs, h_kv, slot_b), dtype=torch.uint8, device=device)
+
+        # Reproduce Astra P1: strided slot_mapping with logical slots [0, 1] (stride 2 over [0, 99, 1, 99]).
+        raw_slots = torch.tensor([0, 3, 1, 3], dtype=torch.int64, device=device)
+        strided_slots = raw_slots[::2]  # logical [0, 1], stride 2
+        k2 = torch.ones((2, h_kv, d), dtype=torch.bfloat16, device=device)
+        v2 = torch.ones((2, h_kv, d), dtype=torch.bfloat16, device=device)
+        tq_quantize_and_store_paged(k2, v2, kv, strided_slots, mode="turboquant35")
+        self.assertGreater(int(kv[0, 0].sum().item()), 0)
+        self.assertGreater(int(kv[0, 1].sum().item()), 0)
+        self.assertEqual(int(kv[0, 3].sum().item()), 0, "strided slot_mapping leaked write to slot 3")
+
+        # Invalid slot_mapping cardinality/dtype raises ValueError.
+        with self.assertRaises(ValueError):
+            tq_quantize_and_store_paged(k2, v2, kv, torch.tensor([0], dtype=torch.int64, device=device))
+        with self.assertRaises(ValueError):
+            tq_quantize_and_store_paged(k2, v2, kv, torch.tensor([0.0, 1.0], dtype=torch.float32, device=device))
+
+        # Bounded temporary CUDA memory on large chunked prefill (Q=2048, H_q=16, past_len=1).
+        if device == "cuda":
+            q_big = torch.randn((2048, h_q, d), dtype=torch.bfloat16, device="cuda")
+            k_big = torch.randn((2048, h_kv, d), dtype=torch.bfloat16, device="cuda")
+            v_big = torch.randn((2048, h_kv, d), dtype=torch.bfloat16, device="cuda")
+            bt = torch.tensor([0], dtype=torch.int32, device="cuda")
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            before = torch.cuda.memory_allocated()
+            out_big = tq_paged_prefill_with_history(
+                q_big, k_big, v_big, kv, bt, seq_len=2049, scale=1.0 / math.sqrt(d), mode="turboquant35"
+            )
+            torch.cuda.synchronize()
+            peak_delta_mib = (torch.cuda.max_memory_allocated() - before) / (1024 * 1024)
+            self.assertEqual(out_big.shape, (2048, h_q, d))
+            self.assertLess(
+                peak_delta_mib,
+                128.0,
+                f"chunked prefill temp CUDA memory {peak_delta_mib:.1f} MiB too large (expected bounded tiled < 128 MiB)",
+            )
 
 
 if __name__ == "__main__":

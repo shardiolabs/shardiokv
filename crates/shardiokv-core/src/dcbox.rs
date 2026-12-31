@@ -230,6 +230,32 @@ pub struct DcBoxIndex {
 }
 
 impl DcBoxIndex {
+    /// Conservative RAM byte delta for adding `add_blocks` leaf blocks (each of width `dim`)
+    /// onto an index that currently holds `current_blocks` leaves, covering both `DcBoxEntry`
+    /// (`bmin`/`bmax` `i8` buffers + struct/allocator overhead) and newly created Level-2
+    /// `SuperBoxEntry` (`smin`/`smax` `f32` buffers + struct/allocator overhead).
+    #[must_use]
+    pub fn block_ram_delta(dim: usize, current_blocks: usize, add_blocks: usize) -> Option<u64> {
+        let leaf_bytes = dim
+            .checked_mul(2)?
+            .checked_add(std::mem::size_of::<DcBoxEntry>())?
+            .checked_add(32)?;
+        let leaves_total = leaf_bytes.checked_mul(add_blocks)?;
+
+        let cur_sb = current_blocks.div_ceil(SUPER_BOX_GROUP);
+        let new_total = current_blocks.checked_add(add_blocks)?;
+        let new_sb = new_total.div_ceil(SUPER_BOX_GROUP);
+        let added_sb = new_sb.saturating_sub(cur_sb);
+        let sb_bytes = dim
+            .checked_mul(8)?
+            .checked_add(std::mem::size_of::<SuperBoxEntry>())?
+            .checked_add(32)?;
+        let sb_total = sb_bytes.checked_mul(added_sb)?;
+
+        let total = leaves_total.checked_add(sb_total)?;
+        u64::try_from(total).ok()
+    }
+
     pub fn new(dim: usize, block_size: usize) -> Result<Self, DcBoxError> {
         if dim == 0 || block_size == 0 {
             return Err(DcBoxError::ZeroDim);

@@ -96,8 +96,15 @@ def allocate_bits_dp(
     eigenvalues: Any,
     target_avg_bits: float,
     allowed_bits: Tuple[int, ...] = (0, 1, 2, 3, 4, 6, 8),
+    min_active_indices: Optional[List[int]] = None,
 ) -> Any:
-    """Rate-distortion optimal bit allocation across PCA components via max-heap marginal gain."""
+    """Rate-distortion optimal bit allocation across PCA components via max-heap marginal gain.
+
+    When `min_active_indices` is provided (e.g., component 0 of every layer in a cross-layer
+    group), reserves the minimum non-zero bit width at each required index BEFORE running the
+    greedy marginal-gain loop so every layer has at least one active component without ever
+    exceeding `total_budget`.
+    """
     import numpy as np
 
     d = len(eigenvalues)
@@ -107,16 +114,33 @@ def allocate_bits_dp(
 
     bits = np.zeros(d, dtype=np.int32)
     next_map = {allowed_bits[i]: allowed_bits[i + 1] for i in range(len(allowed_bits) - 1)}
+    first_nb = next_map[0]
+    spent = 0
+
+    reserved = set()
+    if min_active_indices:
+        for idx in min_active_indices:
+            if 0 <= idx < d and idx not in reserved:
+                reserved.add(idx)
+        if spent + len(reserved) * first_nb > total_budget:
+            raise ValueError(
+                f"bit budget {total_budget} too small to reserve {first_nb}b for {len(reserved)} layers"
+            )
+        for idx in reserved:
+            bits[idx] = first_nb
+            spent += first_nb
 
     heap: List[Tuple[float, int, int, int]] = []
-    first_nb = next_map[0]
     for j in range(d):
+        cur_b = int(bits[j])
+        if cur_b not in next_map:
+            continue
+        nb = next_map[cur_b]
         ev = float(eigenvalues[j])
-        gain = ev * (GAUSSIAN_MSE_DISTORTION[0] - GAUSSIAN_MSE_DISTORTION[first_nb]) / first_nb
+        gain = ev * (GAUSSIAN_MSE_DISTORTION[cur_b] - GAUSSIAN_MSE_DISTORTION[nb]) / (nb - cur_b)
         if gain > 0.0:
-            heapq.heappush(heap, (-gain, j, 0, first_nb))
+            heapq.heappush(heap, (-gain, j, cur_b, nb))
 
-    spent = 0
     while heap and spent < total_budget:
         _, j, cur_b, nb = heapq.heappop(heap)
         if bits[j] != cur_b:
@@ -236,7 +260,14 @@ class KvtcPerLayerCalibrator:
                         lv = (proj * proj).mean(dim=0).clamp(min=1e-12)
                         layer_vars.append(lv)
                     stacked_vars = torch.cat(layer_vars, dim=0).cpu().numpy()
-                    bits_joint = allocate_bits_dp(stacked_vars, self.target_avg_bits)
+                    # Reserve 1 bit on each layer's highest-variance component before joint DP
+                    # so every layer has >= 1 active component without exceeding the group budget.
+                    min_idxs = [
+                        i * d_cat + int(torch.argmax(layer_vars[i]).item()) for i in range(g_len)
+                    ]
+                    bits_joint = allocate_bits_dp(
+                        stacked_vars, self.target_avg_bits, min_active_indices=min_idxs
+                    )
                     layer_bits = [bits_joint[i * d_cat : (i + 1) * d_cat] for i in range(g_len)]
 
                     # Find max active component index across the group for compact shared basis.
@@ -250,8 +281,6 @@ class KvtcPerLayerCalibrator:
 
                     for i in range(g_len):
                         lb = layer_bits[i][:max_r].copy()
-                        if int((lb > 0).sum()) == 0:
-                            lb[0] = 2
                         stds_l = torch.sqrt(layer_vars[i][:max_r]).contiguous().to(device)
                         store.append(
                             LayerPcaCalib(
@@ -273,15 +302,14 @@ class KvtcPerLayerCalibrator:
                         per_eigs.append(ev[order].clamp(min=1e-12))
                         per_vecs.append(evec[:, order])
                     stacked_ev = torch.cat(per_eigs, dim=0).cpu().numpy()
-                    bits_joint = allocate_bits_dp(stacked_ev, self.target_avg_bits)
+                    min_idxs = [i * d_cat for i in range(g_len)]
+                    bits_joint = allocate_bits_dp(
+                        stacked_ev, self.target_avg_bits, min_active_indices=min_idxs
+                    )
                     for i in range(g_len):
                         bits_full = bits_joint[i * d_cat : (i + 1) * d_cat].copy()
                         kept = bits_full > 0
                         r = int(kept.sum())
-                        if r == 0:
-                            kept[0] = True
-                            bits_full[0] = 2
-                            r = 1
                         basis = per_vecs[i][:, :r].contiguous().to(device)
                         stds = torch.sqrt(per_eigs[i][:r]).contiguous().to(device)
                         store.append(
@@ -301,13 +329,11 @@ class KvtcPerLayerCalibrator:
                     eigvals = eigvals[idx].clamp(min=1e-12)
                     eigvecs = eigvecs[:, idx]
 
-                    bits_full = allocate_bits_dp(eigvals.cpu().numpy(), self.target_avg_bits)
+                    bits_full = allocate_bits_dp(
+                        eigvals.cpu().numpy(), self.target_avg_bits, min_active_indices=[0]
+                    )
                     kept = bits_full > 0
                     r = int(kept.sum())
-                    if r == 0:
-                        kept[0] = True
-                        bits_full[0] = 2
-                        r = 1
                     basis = eigvecs[:, :r].contiguous().to(device)
                     stds = torch.sqrt(eigvals[:r]).contiguous().to(device)
                     bit_alloc = bits_full[:r].astype(np.int32)

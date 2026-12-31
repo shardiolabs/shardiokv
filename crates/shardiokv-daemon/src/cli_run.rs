@@ -246,26 +246,31 @@ impl Default for SparseRunOpts {
     }
 }
 
-fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
-    let prefix = format!("{flag}=");
-    for (idx, arg) in argv.iter().enumerate() {
-        if arg == flag {
-            return argv.get(idx + 1).map(String::as_str);
-        }
-        if let Some(rest) = arg.strip_prefix(&prefix) {
-            return Some(rest);
-        }
-    }
-    None
-}
-
 fn validate_inline_kv_backend(argv: &[String]) -> Result<(), String> {
-    if let Some(val) = flag_value(argv, "--attention-backend")
-        && !val.eq_ignore_ascii_case("CUSTOM")
-    {
-        return Err(format!(
-            "--inline-kv requires --attention-backend CUSTOM, but command specifies --attention-backend {val}"
-        ));
+    let prefix = "--attention-backend=";
+    let mut idx = 0usize;
+    while idx < argv.len() {
+        let arg = &argv[idx];
+        if arg == "--attention-backend" {
+            let Some(val) = argv.get(idx + 1).map(String::as_str) else {
+                return Err("--attention-backend requires a value (CUSTOM for --inline-kv)".into());
+            };
+            if !val.eq_ignore_ascii_case("CUSTOM") {
+                return Err(format!(
+                    "--inline-kv requires --attention-backend CUSTOM, but command specifies --attention-backend {val}"
+                ));
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix(prefix)
+            && !val.eq_ignore_ascii_case("CUSTOM")
+        {
+            return Err(format!(
+                "--inline-kv requires --attention-backend CUSTOM, but command specifies --attention-backend {val}"
+            ));
+        }
+        idx += 1;
     }
     Ok(())
 }
@@ -1470,6 +1475,25 @@ mod tests {
                 "vllm".into(),
                 "serve".into(),
                 "--attention-backend=TRITON_ATTN".into(),
+            ])
+            .is_err()
+        );
+        // Conflicting repeated --attention-backend after CUSTOM must also be rejected!
+        assert!(
+            validate_inline_kv_backend(&[
+                "vllm".into(),
+                "serve".into(),
+                "--attention-backend".into(),
+                "CUSTOM".into(),
+                "--attention-backend=FLASH_ATTN".into(),
+            ])
+            .is_err()
+        );
+        assert!(
+            validate_inline_kv_backend(&[
+                "vllm".into(),
+                "serve".into(),
+                "--attention-backend".into(),
             ])
             .is_err()
         );
