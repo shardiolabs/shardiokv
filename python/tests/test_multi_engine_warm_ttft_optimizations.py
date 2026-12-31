@@ -898,16 +898,29 @@ class WarmHitTtftOptimizationTests(unittest.TestCase):
             self.assertEqual(len(rpc_records), n_layers)
             fp8_n_vecs = (chunk_blocks * grp.slot_bytes) // (2 * head_dim)
             fp8m_bytes = 10 + fp8_n_vecs * (2 + head_dim)
-            bank_bytes = grp.bank_slot_stride * grp.slot_bytes
             for batch_idx, trs in enumerate(rpc_records):
                 self.assertEqual(len(trs), num_chunks)
-                bank_start = (batch_idx % grp.num_banks) * bank_bytes
-                bank_end = bank_start + bank_bytes
+                bank_slot_start = (batch_idx % grp.num_banks) * grp.bank_slot_stride
+                bank_slot_end = bank_slot_start + grp.bank_slot_stride
+                bank_start = bank_slot_start * grp.slot_bytes
+                bank_end = bank_slot_end * grp.slot_bytes
+                compact_count = 0
+                verbatim_count = 0
                 for tr in trs:
                     if "raw_fp8_dst_offset" in tr:
+                        compact_count += 1
                         off = tr["raw_fp8_dst_offset"]
                         self.assertGreaterEqual(off, bank_start)
                         self.assertLessEqual(off + fp8m_bytes, bank_end)
+                    else:
+                        verbatim_count += 1
+                        slot_ids = tr["slot_ids"]
+                        self.assertEqual(len(slot_ids), chunk_blocks)
+                        for sid in slot_ids:
+                            self.assertGreaterEqual(sid, bank_slot_start)
+                            self.assertLess(sid, bank_slot_end)
+                self.assertEqual(compact_count, num_chunks - 1)
+                self.assertEqual(verbatim_count, 1)
 
             for ln in lnames:
                 self.assertTrue(
