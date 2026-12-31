@@ -88,6 +88,7 @@ pub(crate) fn run_usage() -> &'static str {
      Examples:\n\
        shardiokv run -- vllm serve Qwen/Qwen3-8B\n\
        shardiokv run --sparse -- vllm serve Qwen/Qwen3-8B --max-model-len 131072\n\
+       shardiokv run --inline-kv turboquant35 -- vllm serve Qwen/Qwen3-8B --max-model-len 131072\n\
        shardiokv run --codec fp8 --l1-mib 4096 -- python3 -m sglang.launch_server --model-path Qwen/Qwen3-8B\n\
        shardiokv run --attach -- vllm serve Qwen/Qwen3-8B\n\
        shardiokv run --dry-run -- vllm serve Qwen/Qwen3-8B\n\
@@ -99,6 +100,9 @@ pub(crate) fn run_usage() -> &'static str {
        --sparse-max-blocks <N>       Max retrieved cold blocks per layer in --sparse mode (default: 48)\n\
        --sparse-refresh <N>          Async NVMe refresh cadence in decode steps (default: 8)\n\
        --sparse-allow-nope           Override the fail-closed NoPE guard in --sparse mode (experimental)\n\
+       --sparse-cross-layer-hints    Reuse adjacent scout-layer sparse block hits across layers in --sparse mode\n\
+       --sparse-ram-mib <N>          Keep up to N MiB of compressed --sparse cold blocks in L1 host RAM before spilling to NVMe (default: 0)\n\
+       --inline-kv <mode>            Enable inline in-HBM TurboQuant paged attention (turboquant35 | turboquant25, vLLM)\n\
        --kv-cache-mib <N>            vLLM --kv-cache-memory-bytes pool size in --sparse mode (default: 512)\n\
        --codec <name>                passthrough | fp8 | turboquant35 | turboquant25 | kvtc (default: turboquant35; fp8 with --sparse)\n\
        --l1-mib <N>                  L1 DRAM capacity in MiB (default: 1024)\n\
@@ -188,6 +192,29 @@ pub(crate) struct InjectionPlan {
     pub(crate) notes: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlineKvMode {
+    TurboQuant35,
+    TurboQuant25,
+}
+
+impl InlineKvMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::TurboQuant35 => "turboquant35",
+            Self::TurboQuant25 => "turboquant25",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "turboquant35" | "tq35" | "3.5" | "35" => Some(Self::TurboQuant35),
+            "turboquant25" | "tq25" | "2.5" | "25" => Some(Self::TurboQuant25),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SparseRunOpts {
     pub(crate) enabled: bool,
@@ -197,6 +224,9 @@ pub(crate) struct SparseRunOpts {
     pub(crate) refresh_interval: usize,
     pub(crate) kv_cache_mib: u64,
     pub(crate) allow_nope: bool,
+    pub(crate) cross_layer_hints: bool,
+    pub(crate) ram_mib: u64,
+    pub(crate) inline_kv: Option<InlineKvMode>,
 }
 
 impl Default for SparseRunOpts {
@@ -209,8 +239,40 @@ impl Default for SparseRunOpts {
             refresh_interval: 8,
             kv_cache_mib: 512,
             allow_nope: false,
+            cross_layer_hints: false,
+            ram_mib: 0,
+            inline_kv: None,
         }
     }
+}
+
+fn validate_inline_kv_backend(argv: &[String]) -> Result<(), String> {
+    let prefix = "--attention-backend=";
+    let mut idx = 0usize;
+    while idx < argv.len() {
+        let arg = &argv[idx];
+        if arg == "--attention-backend" {
+            let Some(val) = argv.get(idx + 1).map(String::as_str) else {
+                return Err("--attention-backend requires a value (CUSTOM for --inline-kv)".into());
+            };
+            if !val.eq_ignore_ascii_case("CUSTOM") {
+                return Err(format!(
+                    "--inline-kv requires --attention-backend CUSTOM, but command specifies --attention-backend {val}"
+                ));
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix(prefix)
+            && !val.eq_ignore_ascii_case("CUSTOM")
+        {
+            return Err(format!(
+                "--inline-kv requires --attention-backend CUSTOM, but command specifies --attention-backend {val}"
+            ));
+        }
+        idx += 1;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -268,8 +330,26 @@ pub(crate) fn build_injection_plan(
             if sparse.allow_nope {
                 extra_env.push(("SHARDIOKV_SPARSE_ALLOW_NOPE".to_owned(), "1".to_owned()));
             }
+            if sparse.cross_layer_hints {
+                extra_env.push((
+                    "SHARDIOKV_SPARSE_CROSS_LAYER_HINTS".to_owned(),
+                    "1".to_owned(),
+                ));
+            }
         }
         EngineKind::Vllm => {
+            if let Some(inline_mode) = sparse.inline_kv {
+                if has_flag(&argv, "--attention-backend") {
+                    notes.push("keeping existing --attention-backend from command line".to_owned());
+                } else {
+                    argv.push("--attention-backend".to_owned());
+                    argv.push("CUSTOM".to_owned());
+                }
+                extra_env.push((
+                    "SHARDIOKV_INLINE_KV".to_owned(),
+                    inline_mode.as_str().to_owned(),
+                ));
+            }
             if has_flag(&argv, "--kv-transfer-config") {
                 notes.push("keeping existing --kv-transfer-config from command line".to_owned());
             } else {
@@ -419,10 +499,14 @@ fn run_python_preflight(
     engine: EngineKind,
     cmd0: &str,
     sparse_enabled: bool,
+    inline_kv_enabled: bool,
 ) -> Result<(), String> {
     let module = match engine {
         EngineKind::Vllm if sparse_enabled => {
             "shardiokv_vllm.plugin, shardiokv_vllm.sparse_backend"
+        }
+        EngineKind::Vllm if inline_kv_enabled => {
+            "shardiokv_vllm.plugin, shardiokv_vllm.turboquant_backend, shardiokv_vllm.connector"
         }
         EngineKind::Vllm => "shardiokv_vllm.connector",
         EngineKind::Sglang => "shardiokv_sglang.hicache",
@@ -472,6 +556,7 @@ pub(crate) fn run_wrapper(args: &[String]) {
     let mut codec_explicit = false;
     let mut codec = CodecId::TurboQuant35;
     let mut sparse = SparseRunOpts::default();
+    let mut sparse_ram_mib_explicit = false;
     let mut l1_mib: u64 = 1024;
     let mut per_salt_mib: Option<u64> = None;
     let mut l2_dir: Option<PathBuf> = None;
@@ -542,6 +627,42 @@ pub(crate) fn run_wrapper(args: &[String]) {
                     .unwrap_or(8);
             }
             "--sparse-allow-nope" => sparse.allow_nope = true,
+            "--sparse-cross-layer-hints" => sparse.cross_layer_hints = true,
+            "--sparse-ram-mib" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!(
+                        "shardiokv run: --sparse-ram-mib requires a non-negative integer MiB value"
+                    );
+                    std::process::exit(2);
+                };
+                let parsed: u64 = raw.parse().unwrap_or_else(|_| {
+                    eprintln!("shardiokv run: invalid --sparse-ram-mib value {raw:?}");
+                    std::process::exit(2);
+                });
+                if parsed.checked_mul(1024 * 1024).is_none() {
+                    eprintln!("shardiokv run: --sparse-ram-mib value {parsed} overflows bytes");
+                    std::process::exit(2);
+                }
+                sparse.ram_mib = parsed;
+                sparse_ram_mib_explicit = true;
+            }
+            "--inline-kv" => {
+                i += 1;
+                let Some(raw) = args.get(i).map(String::as_str) else {
+                    eprintln!("--inline-kv requires a mode (turboquant35 | turboquant25)");
+                    std::process::exit(2);
+                };
+                sparse.inline_kv = match InlineKvMode::parse(raw) {
+                    Some(mode) => Some(mode),
+                    None => {
+                        eprintln!(
+                            "unsupported --inline-kv mode {raw:?}; expected turboquant35 or turboquant25"
+                        );
+                        std::process::exit(2);
+                    }
+                };
+            }
             "--kv-cache-mib" => {
                 i += 1;
                 sparse.kv_cache_mib = args
@@ -823,6 +944,37 @@ pub(crate) fn run_wrapper(args: &[String]) {
         eprintln!("shardiokv run: --sparse-allow-nope requires --sparse");
         std::process::exit(2);
     }
+    if sparse.cross_layer_hints && !sparse.enabled {
+        eprintln!("shardiokv run: --sparse-cross-layer-hints requires --sparse");
+        std::process::exit(2);
+    }
+    if sparse_ram_mib_explicit && !sparse.enabled {
+        eprintln!("shardiokv run: --sparse-ram-mib requires --sparse");
+        std::process::exit(2);
+    }
+    if sparse_ram_mib_explicit && attach {
+        eprintln!(
+            "shardiokv run: --sparse-ram-mib configures the managed daemon and cannot be used with --attach"
+        );
+        std::process::exit(2);
+    }
+    if sparse.enabled && sparse.inline_kv.is_some() {
+        eprintln!("shardiokv run: --sparse and --inline-kv are mutually exclusive");
+        std::process::exit(2);
+    }
+    if sparse.inline_kv.is_some() {
+        if engine != EngineKind::Vllm {
+            eprintln!(
+                "shardiokv run: --inline-kv is currently supported for vLLM (detected engine: {})",
+                engine.as_str()
+            );
+            std::process::exit(2);
+        }
+        if let Err(e) = validate_inline_kv_backend(child_cmd) {
+            eprintln!("shardiokv run: {e}");
+            std::process::exit(2);
+        }
+    }
     if sparse.enabled && engine != EngineKind::Vllm {
         eprintln!(
             "shardiokv run: --sparse is currently supported for vLLM (detected engine: {})",
@@ -923,7 +1075,14 @@ pub(crate) fn run_wrapper(args: &[String]) {
         return;
     }
 
-    if !no_preflight && let Err(e) = run_python_preflight(engine, &child_cmd[0], sparse.enabled) {
+    if !no_preflight
+        && let Err(e) = run_python_preflight(
+            engine,
+            &child_cmd[0],
+            sparse.enabled,
+            sparse.inline_kv.is_some(),
+        )
+    {
         eprintln!("shardiokv run: {e}");
         std::process::exit(1);
     }
@@ -1001,6 +1160,13 @@ pub(crate) fn run_wrapper(args: &[String]) {
             l2_dir,
             l2_max_bytes: l2_max_mib.map(|m| m * 1024 * 1024),
             l2_durable,
+            sparse_ram_tier_bytes: sparse.ram_mib.checked_mul(1024 * 1024).unwrap_or_else(|| {
+                eprintln!(
+                    "shardiokv run: --sparse-ram-mib value {} overflows bytes",
+                    sparse.ram_mib
+                );
+                std::process::exit(2);
+            }),
             retention,
             max_ttl: effective_max_ttl,
             allow_swap,
@@ -1257,6 +1423,79 @@ mod tests {
             sp.extra_env
                 .iter()
                 .any(|(k, v)| k == "SHARDIOKV_SPARSE" && v == "1")
+        );
+
+        let tq = build_injection_plan(
+            EngineKind::Vllm,
+            &["vllm".into(), "serve".into(), "Qwen/Qwen3-0.6B".into()],
+            sock,
+            tok,
+            CodecId::Passthrough,
+            4,
+            None,
+            SparseRunOpts {
+                inline_kv: Some(InlineKvMode::TurboQuant35),
+                ..SparseRunOpts::default()
+            },
+        );
+        assert!(
+            tq.argv
+                .windows(2)
+                .any(|w| w == ["--attention-backend", "CUSTOM"])
+        );
+        assert!(tq.argv.iter().any(|a| a == "--kv-transfer-config"));
+        assert!(
+            tq.extra_env
+                .iter()
+                .any(|(k, v)| k == "SHARDIOKV_INLINE_KV" && v == "turboquant35")
+        );
+
+        // Conflicting --attention-backend with --inline-kv is rejected; CUSTOM is accepted.
+        assert!(validate_inline_kv_backend(&["vllm".into(), "serve".into(), "m".into()]).is_ok());
+        assert!(
+            validate_inline_kv_backend(&[
+                "vllm".into(),
+                "serve".into(),
+                "--attention-backend".into(),
+                "CUSTOM".into(),
+            ])
+            .is_ok()
+        );
+        assert!(
+            validate_inline_kv_backend(&[
+                "vllm".into(),
+                "serve".into(),
+                "--attention-backend".into(),
+                "FLASH_ATTN".into(),
+            ])
+            .is_err()
+        );
+        assert!(
+            validate_inline_kv_backend(&[
+                "vllm".into(),
+                "serve".into(),
+                "--attention-backend=TRITON_ATTN".into(),
+            ])
+            .is_err()
+        );
+        // Conflicting repeated --attention-backend after CUSTOM must also be rejected!
+        assert!(
+            validate_inline_kv_backend(&[
+                "vllm".into(),
+                "serve".into(),
+                "--attention-backend".into(),
+                "CUSTOM".into(),
+                "--attention-backend=FLASH_ATTN".into(),
+            ])
+            .is_err()
+        );
+        assert!(
+            validate_inline_kv_backend(&[
+                "vllm".into(),
+                "serve".into(),
+                "--attention-backend".into(),
+            ])
+            .is_err()
         );
     }
 }

@@ -132,6 +132,14 @@ pub enum WireRequest {
         dst_slot_ids: Vec<u32>,
         #[serde(default)]
         cache_salt: Vec<u8>,
+        /// Optional cross-layer scout block-ID hints unioned into this layer's retrieved blocks.
+        #[serde(default)]
+        hint_blocks: Vec<u32>,
+    },
+    /// Batched multi-request sparse query: plans all queries under one lock and executes Rayon
+    /// parallel decode across the entire batch in a single UDS round-trip.
+    SparseQueryBlocksBatch {
+        queries: Vec<SparseBatchQueryItem>,
     },
     /// Phase 2 async double-buffered NVMe prefetch: returns `Ok` immediately while a background
     /// Rayon worker runs 2-level Super-Box scan + parallel NVMe pread + parallel codec decode
@@ -149,6 +157,9 @@ pub enum WireRequest {
         dst_slot_ids: Vec<u32>,
         #[serde(default)]
         cache_salt: Vec<u8>,
+        /// Optional cross-layer scout block-ID hints unioned into this layer's retrieved blocks.
+        #[serde(default)]
+        hint_blocks: Vec<u32>,
     },
     /// Waits for a previously issued `SparsePrefetchStart` and returns `SparseQueryResult`.
     SparsePrefetchWait {
@@ -156,6 +167,34 @@ pub enum WireRequest {
         timeout_ms: u32,
     },
     Metrics,
+}
+
+/// Single query item inside [`WireRequest::SparseQueryBlocksBatch`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SparseBatchQueryItem {
+    pub session_id: String,
+    pub layer_id: u16,
+    pub query: Vec<f32>,
+    pub top_ub: usize,
+    pub top_mid: usize,
+    pub expand_lo: i32,
+    pub expand_hi: i32,
+    pub pool_id: u32,
+    pub dst_slot_ids: Vec<u32>,
+    #[serde(default)]
+    pub cache_salt: Vec<u8>,
+    #[serde(default)]
+    pub hint_blocks: Vec<u32>,
+}
+
+/// Per-query result inside [`WireResponse::SparseQueryBlocksBatchAck`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SparseBatchQueryResult {
+    pub total_blocks: u32,
+    pub selected_blocks: Vec<u32>,
+    pub token_spans: Vec<(u32, u32)>,
+    pub prune_ratio: f32,
+    pub bytes_loaded: u64,
 }
 
 /// Per-node prefix match summary returned by `WireRequest::Locate`.
@@ -265,6 +304,9 @@ pub enum WireResponse {
         token_spans: Vec<(u32, u32)>,
         prune_ratio: f32,
         bytes_loaded: u64,
+    },
+    SparseQueryBlocksBatchAck {
+        results: Vec<SparseBatchQueryResult>,
     },
     Metrics(ShardioKvMetrics),
     Error {

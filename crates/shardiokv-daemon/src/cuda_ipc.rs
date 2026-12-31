@@ -70,6 +70,16 @@ unsafe impl Send for CudaIpcPool {}
 unsafe impl Sync for CudaIpcPool {}
 
 impl CudaIpcPool {
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     /// Opens a remote process's GPU allocation from a 64-byte `cudaIpcMemHandle_t`
     /// (or 72 bytes = `[64B handle || 8B LE byte_offset]` for sub-allocations such as
     /// PyTorch caching allocator slices).

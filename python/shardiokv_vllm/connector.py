@@ -141,9 +141,11 @@ class AttnGroupSpec:
     block_size: int
     layer_names: List[str]
     sliding_window: Optional[int] = None
+    sink_len: int = 0
     is_mla: bool = False
     is_draft: bool = False
     kv_dtype: str = "bf16"
+    packed_format: Optional[str] = None
     n_kv_heads: int = 0
     head_dim: int = 0
     slot_bytes: int = 0
@@ -151,6 +153,7 @@ class AttnGroupSpec:
     pool: Optional[Any] = None
     chunk_blocks: int = 1
     use_compressed: bool = True
+    use_canonical_ktv: bool = True
     num_banks: int = 1
     bank_chunks: int = 1
     bank_slot_stride: int = 0
@@ -216,6 +219,8 @@ def _normalize_dtype_tag(raw_dtype: Any, fallback: str = "bf16") -> str:
     if raw_dtype is None:
         return fallback
     s = str(raw_dtype).lower()
+    if "turboquant" in s or "ultraquant" in s or "octave" in s:
+        return "packed_u8"
     if "nvfp4" in s or "fp4" in s:
         return "nvfp4"
     if "fp8" in s or "float8" in s or "e4m3" in s or "e5m2" in s:
@@ -230,6 +235,66 @@ def _normalize_dtype_tag(raw_dtype: Any, fallback: str = "bf16") -> str:
     if "float32" in s or "fp32" in s:
         return "fp32"
     return fallback
+
+
+def _extract_group_spec(grp: Any, layer_names: Sequence[str] = ()) -> Any:
+    """Resolve the representative `KVCacheSpec` from either vLLM 0.35 (`kv_cache_spec`) or
+    vLLM 0.36+ (`kv_cache_specs: dict[str, KVCacheSpec]`)."""
+    spec = getattr(grp, "kv_cache_spec", None)
+    if spec is not None:
+        return spec
+    specs_map = getattr(grp, "kv_cache_specs", None)
+    if isinstance(specs_map, dict) and specs_map:
+        for ln in layer_names:
+            if ln in specs_map and specs_map[ln] is not None:
+                return specs_map[ln]
+        return next(iter(specs_map.values()))
+    return None
+
+
+def _extract_group_layer_names(grp: Any) -> List[str]:
+    names = list(getattr(grp, "layer_names", None) or ())
+    if names:
+        return names
+    specs_map = getattr(grp, "kv_cache_specs", None)
+    if isinstance(specs_map, dict):
+        return list(specs_map.keys())
+    return []
+
+
+def _resolve_packed_format_tag(
+    spec: Any,
+    cache_kv_dtype_cfg: str,
+    state_cb: Optional[int],
+    head_dim: int,
+    block_size: int = 16,
+) -> Optional[str]:
+    """Build an unambiguous packed-KV format identity for scheduler/worker layout fingerprints.
+
+    Includes the block size and head-major flag because raw packed serialization is block-major,
+    so two configurations with the same `chunk_tokens` but different `(block_size, chunk_blocks)`
+    have incompatible byte orderings and must never share chunk keys.
+    """
+    if state_cb is None:
+        return None
+    bs = int(block_size)
+    hm = 1 if bool(getattr(spec, "kv_head_major_slots", False)) else 0
+    explicit = getattr(spec, "packed_format", None)
+    if explicit:
+        return f"{explicit}:sb{state_cb}:bs{bs}:hm{hm}"
+    inline_env = os.environ.get("SHARDIOKV_INLINE_KV", "").strip()
+    if inline_env:
+        try:
+            from .turboquant_kernels import normalize_tq_mode, tq_slot_bytes
+
+            tq_mode = normalize_tq_mode(inline_env)
+            if tq_slot_bytes(head_dim, tq_mode) == state_cb:
+                return f"inline_tq:{tq_mode}:v2:sb{state_cb}:bs{bs}:hm{hm}:center=none"
+        except Exception:
+            pass
+    spec_cls = type(spec).__name__ if spec is not None else "unknown"
+    quant_mode = getattr(spec, "kv_quant_mode", None) or cache_kv_dtype_cfg or "auto"
+    return f"packed_u8:{str(quant_mode).lower()}:{spec_cls}:sb{state_cb}:bs{bs}:hm{hm}"
 
 
 def _is_draft_layer_name(layer_name: str) -> bool:
@@ -404,18 +469,24 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             groups = getattr(kv_cache_config, "kv_cache_groups", None) or []
             self._is_multi_group = len(groups) > 1
             if os.environ.get("SHARDIOKV_DEBUG"):
-                g_summary = [
-                    (
-                        gid,
-                        type(getattr(g, "kv_cache_spec", None)).__name__,
-                        getattr(getattr(g, "kv_cache_spec", None), "block_size", None),
-                        getattr(getattr(g, "kv_cache_spec", None), "sliding_window", None),
-                        getattr(getattr(g, "kv_cache_spec", None), "head_size", None),
-                        getattr(getattr(g, "kv_cache_spec", None), "dtype", None),
-                        list(getattr(g, "layer_names", []) or [])[:2],
+                g_summary = []
+                for gid, g in enumerate(groups):
+                    glns = _extract_group_layer_names(g)
+                    gspec = _extract_group_spec(g, glns)
+                    gmgr = getattr(getattr(g, "manager_config", None), "params", None)
+                    g_summary.append(
+                        (
+                            gid,
+                            type(gspec).__name__,
+                            getattr(g, "block_size", getattr(gspec, "block_size", None)),
+                            getattr(gspec, "sliding_window", None)
+                            or getattr(gmgr, "sliding_window", None),
+                            getattr(gspec, "head_size", None),
+                            getattr(gspec, "dtype", None),
+                            getattr(gspec, "state_content_bytes", None),
+                            glns[:2],
+                        )
                     )
-                    for gid, g in enumerate(groups)
-                ]
                 print(
                     f"[SHARDIOKV_DBG groups] tp={resolved_kv_rank}/{resolved_tp_size} "
                     f"prefix_cacheable={getattr(kv_cache_config, 'prefix_cacheable_group_ids', None)} "
@@ -425,10 +496,20 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
             prefix_cacheable = getattr(kv_cache_config, "prefix_cacheable_group_ids", None)
             for gid, grp in enumerate(groups):
-                spec = getattr(grp, "kv_cache_spec", None)
+                if getattr(grp, "enable_kv_transfer", True) is False:
+                    continue
+                if getattr(grp, "prefix_cacheable", True) is False:
+                    continue
+                layer_names = _extract_group_layer_names(grp)
+                attn_only = [ln for ln in layer_names if "indexer" not in ln and "compressed_key" not in ln]
+                idx_only = [ln for ln in layer_names if "indexer" in ln or "compressed_key" in ln]
+                spec = _extract_group_spec(grp, attn_only or layer_names)
                 spec_name = type(spec).__name__.lower() if spec is not None else ""
-                layer_names = list(getattr(grp, "layer_names", []) or [])
-                bs = int(getattr(spec, "block_size", self._block_size))
+                bs = int(
+                    getattr(grp, "block_size", None)
+                    or getattr(spec, "block_size", None)
+                    or self._block_size
+                )
                 is_recurrent = (
                     any(k in spec_name for k in ("mamba", "linear", "delta", "ssm", "recurrent"))
                     or any(
@@ -449,52 +530,117 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     # Skip non-prefix-cacheable transient groups (e.g., QSA raw_key_cache).
                     continue
 
-                attn_only = [ln for ln in layer_names if "indexer" not in ln and "compressed_key" not in ln]
-                idx_only = [ln for ln in layer_names if "indexer" in ln or "compressed_key" in ln]
                 if idx_only:
                     self._indexer_group_id = gid
                     self._indexer_layer_names.extend(idx_only)
                 if not attn_only:
                     continue
 
-                sw_raw = getattr(spec, "sliding_window", None)
+                mgr_cfg = getattr(grp, "manager_config", None)
+                mgr_params = getattr(mgr_cfg, "params", None)
+                sw_raw = (
+                    getattr(spec, "sliding_window", None)
+                    or getattr(mgr_params, "sliding_window", None)
+                    or getattr(grp, "sliding_window", None)
+                )
                 sliding_window = int(sw_raw) if (sw_raw is not None and int(sw_raw) > 0) else None
-                is_mla = ("mla" in spec_name) or bool(getattr(spec, "use_mla", False))
-                is_draft = all(_is_draft_layer_name(ln) for ln in attn_only)
-                g_kvh = int(getattr(spec, "num_kv_heads", hf_n_kv_heads))
-                g_hd = int(getattr(spec, "head_size", hf_head_dim))
-                g_dtype = _normalize_dtype_tag(getattr(spec, "dtype", None), default_kv_dtype)
-                if "nvfp4" in cache_kv_dtype_cfg.lower() and sliding_window is None:
-                    g_dtype = "nvfp4"
-                elem_b = 1 if g_dtype in ("fp8", "nvfp4") else (4 if g_dtype == "fp32" else 2)
-                est_slot_bytes = (
-                    bs * g_hd * elem_b if is_mla else 2 * bs * max(1, g_kvh) * g_hd * elem_b
+                sink_raw = (
+                    getattr(spec, "sink_len", None)
+                    or getattr(mgr_params, "sink_len", None)
+                    or getattr(grp, "sink_len", None)
                 )
-
-                ag = AttnGroupSpec(
-                    group_id=gid,
-                    block_size=bs,
-                    layer_names=attn_only,
-                    sliding_window=sliding_window,
-                    is_mla=is_mla,
-                    is_draft=is_draft,
-                    kv_dtype=g_dtype,
-                    n_kv_heads=g_kvh,
-                    head_dim=g_hd,
-                    slot_bytes=est_slot_bytes,
-                    pool_id=self._next_attn_pool_id,
-                )
-                self._next_attn_pool_id += 1
-                self._attn_groups.append(ag)
+                sink_len = int(sink_raw) if (sink_raw is not None and int(sink_raw) > 0) else 0
+                # Partition layers within this block-table group by their actual per-layer
+                # `KVCacheSpec` representation (dtype, packed_format, head shape, MLA, draft,
+                # slot_bytes) so heterogeneous groups (e.g., BF16 boundary layers sharing a
+                # block table with TurboQuant packed interior layers in vLLM 0.36+) each get
+                # their own accurate layout fingerprint and staging pool while referencing the
+                # same `group_id` block table.
+                specs_map = getattr(grp, "kv_cache_specs", None)
+                has_per_layer_specs = isinstance(specs_map, dict) and bool(specs_map)
+                part_order: List[Tuple[Any, ...]] = []
+                part_layers: Dict[Tuple[Any, ...], List[str]] = {}
+                part_meta: Dict[Tuple[Any, ...], Tuple[bool, bool, str, Optional[str], int, int, int]] = {}
                 for ln in attn_only:
-                    self._layer_to_group[ln] = ag
+                    l_spec = specs_map.get(ln, spec) if has_per_layer_specs else spec
+                    l_spec_name = type(l_spec).__name__.lower() if l_spec is not None else spec_name
+                    l_is_mla = ("mla" in l_spec_name) or bool(getattr(l_spec, "use_mla", False))
+                    l_is_draft = _is_draft_layer_name(ln)
+                    l_kvh = int(getattr(l_spec, "num_kv_heads", hf_n_kv_heads))
+                    l_hd = int(getattr(l_spec, "head_size", hf_head_dim))
+                    l_scb_raw = getattr(l_spec, "state_content_bytes", None)
+                    l_scb = int(l_scb_raw) if (l_scb_raw is not None and int(l_scb_raw) > 0) else None
+                    l_dtype = _normalize_dtype_tag(getattr(l_spec, "dtype", None), default_kv_dtype)
+                    if "nvfp4" in cache_kv_dtype_cfg.lower() and sliding_window is None:
+                        l_dtype = "nvfp4"
+                    if l_scb is not None and (
+                        l_dtype == "packed_u8"
+                        or "uint8" in str(getattr(l_spec, "dtype", "")).lower()
+                        or "turboquant" in cache_kv_dtype_cfg.lower()
+                        or "ultraquant" in cache_kv_dtype_cfg.lower()
+                    ):
+                        l_dtype = "packed_u8"
+                        l_packed_fmt = _resolve_packed_format_tag(
+                            l_spec, cache_kv_dtype_cfg, l_scb, l_hd, block_size=bs
+                        )
+                        l_slot_bytes = bs * max(1, l_kvh) * l_scb
+                    else:
+                        l_packed_fmt = None
+                        elem_b = 1 if l_dtype in ("fp8", "nvfp4") else (4 if l_dtype == "fp32" else 2)
+                        l_slot_bytes = (
+                            bs * l_hd * elem_b
+                            if l_is_mla
+                            else 2 * bs * max(1, l_kvh) * l_hd * elem_b
+                        )
+                    pkey = (l_is_mla, l_is_draft, l_dtype, l_packed_fmt, l_kvh, l_hd, l_slot_bytes)
+                    if pkey not in part_layers:
+                        part_order.append(pkey)
+                        part_layers[pkey] = []
+                        part_meta[pkey] = pkey
+                    part_layers[pkey].append(ln)
 
-            # Choose the primary full-attention group (grows O(T), gets TurboQuant35/KVTC when BF16).
+                for pkey in part_order:
+                    l_is_mla, l_is_draft, l_dtype, l_packed_fmt, l_kvh, l_hd, l_slot_bytes = part_meta[pkey]
+                    p_lns = part_layers[pkey]
+                    ag = AttnGroupSpec(
+                        group_id=gid,
+                        block_size=bs,
+                        layer_names=p_lns,
+                        sliding_window=sliding_window,
+                        sink_len=sink_len,
+                        is_mla=l_is_mla,
+                        is_draft=l_is_draft,
+                        kv_dtype=l_dtype,
+                        packed_format=l_packed_fmt,
+                        n_kv_heads=l_kvh,
+                        head_dim=l_hd,
+                        slot_bytes=l_slot_bytes,
+                        pool_id=self._next_attn_pool_id,
+                    )
+                    self._next_attn_pool_id += 1
+                    self._attn_groups.append(ag)
+                    for ln in p_lns:
+                        self._layer_to_group[ln] = ag
+
+            self._is_multi_group = len(groups) > 1 or len(self._attn_groups) > 1
+
+            # Choose the primary full-attention group deterministically (independent of layer
+            # dict insertion order so reversed-order heterogeneous KVCacheGroups negotiate
+            # identical primary dtype and wire serialization).
+            def _primary_rank(g: AttnGroupSpec) -> Tuple[int, int, int, str, int]:
+                return (
+                    int(g.group_id),
+                    len(g.layer_names),
+                    1 if g.kv_dtype == "bf16" else 0,
+                    g.packed_format or "",
+                    int(g.slot_bytes),
+                )
+
             full_target_groups = [g for g in self._attn_groups if g.sliding_window is None and not g.is_draft]
             if full_target_groups:
-                self._primary_attn_group = full_target_groups[-1]
+                self._primary_attn_group = max(full_target_groups, key=_primary_rank)
             elif self._attn_groups:
-                self._primary_attn_group = self._attn_groups[-1]
+                self._primary_attn_group = max(self._attn_groups, key=_primary_rank)
 
             if self._primary_attn_group is not None:
                 pg = self._primary_attn_group
@@ -525,11 +671,19 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             self._chunk_blocks = max(1, self.chunk_tokens // self._attn_block_size)
             for g in self._attn_groups:
                 g.chunk_blocks = max(1, self.chunk_tokens // g.block_size)
-                # Compressed AttentionKv requires BF16 K+V matching negotiated (head_dim, n_kv_heads).
-                g.use_compressed = (
+                # Canonical `K_THEN_V_NHD` wire packing applies to ALL dense BF16 attention
+                # layers (4D NHD/HND and 5D), independent of whether the daemon session
+                # compresses them (`AttentionKv`) or stores them verbatim (`SinkTailVerbatim`).
+                g.use_canonical_ktv = (
                     g.kv_dtype == "bf16"
                     and not g.is_mla
                     and not g.is_draft
+                )
+                # Compressed AttentionKv requires BOTH the group AND the negotiated session
+                # dtype to be BF16 with matching (head_dim, n_kv_heads).
+                g.use_compressed = (
+                    g.use_canonical_ktv
+                    and dtype == "bf16"
                     and g.head_dim == int(head_dim)
                     and g.n_kv_heads == int(n_kv_heads)
                 )
@@ -571,6 +725,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self.n_kv_heads = int(n_kv_heads)
         self.head_dim = int(head_dim)
         self.dtype = str(dtype)
+        self.packed_format: Optional[str] = (
+            self._primary_attn_group.packed_format if self._primary_attn_group is not None else None
+        )
         self.slot_bytes = int(slot_bytes)
         self.preferred_codec = str(preferred_codec)
         self.tp_size = resolved_tp_size
@@ -589,8 +746,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 f"pp_stage_probe_layers length {len(self._pp_stage_probe_layers)} != pp_size={self.pp_size}"
             )
 
-        self.layout = self._build_layout(self.kv_rank, self.pp_rank)
-        self.layout_digest = self._layout_digest_for_rank(self.kv_rank, self.pp_rank)
+        self.layout = self._build_layout(self.kv_rank, self.pp_rank, grp=self._primary_attn_group)
+        self.layout_digest = self._layout_digest_for_rank(
+            self.kv_rank, self.pp_rank, grp=self._primary_attn_group
+        )
 
         # On TP >= 2 or PP >= 2, the Scheduler must intersect chunk availability across EVERY
         # (pp_rank, tp_rank) pair so a partial-rank eviction or missing peer never triggers a worker cache_miss.
@@ -602,7 +761,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             )
         if self._probe_all_ranks:
             self._probe_rank_specs: List[Tuple[int, int, bytes]] = [
-                (p, r, self._layout_digest_for_rank(r, p))
+                (p, r, self._layout_digest_for_rank(r, p, grp=self._primary_attn_group))
                 for p in range(self.pp_size)
                 for r in range(self.tp_size)
             ]
@@ -898,17 +1057,24 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     if sb > 0:
                         grp.slot_bytes = sb
                         if det_dtype is not None:
-                            if grp.kv_dtype != "nvfp4":
+                            if grp.kv_dtype not in ("nvfp4", "packed_u8"):
                                 grp.kv_dtype = det_dtype
                         if is_mla:
                             grp.is_mla = True
-                        grp.use_compressed = (
+                        grp.use_canonical_ktv = (
                             grp.kv_dtype == "bf16"
                             and not grp.is_mla
                             and not grp.is_draft
+                            and (
+                                layer.ndim == 4
+                                or (layer.ndim == 5 and (layer.shape[0] == 2 or layer.shape[1] == 2))
+                            )
+                        )
+                        grp.use_compressed = (
+                            grp.use_canonical_ktv
+                            and self.dtype == "bf16"
                             and grp.head_dim == self.head_dim
                             and grp.n_kv_heads == self.n_kv_heads
-                            and layer.ndim in (4, 5)
                         )
                         break
                 # Target ~128 MiB total staging (4 x 32 MiB banks) so multiple 8K-16K layers
@@ -942,7 +1108,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     grp.pool = MemfdPool(
                         g_slots,
                         max(1, grp.slot_bytes),
-                        name=f"shardiokv_attn_tp{self.kv_rank}_g{grp.group_id}",
+                        name=f"shardiokv_attn_tp{self.kv_rank}_g{grp.group_id}_p{grp.pool_id}",
                     )
                     if has_cuda_kv:
                         grp.pool.pin_cuda()
@@ -1270,11 +1436,16 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         return salt.encode("utf-8") if isinstance(salt, str) else bytes(salt)
 
     def _chunk_channel_for_group(self, chunk_idx: int, grp: Optional[AttnGroupSpec] = None) -> str:
-        """Keep chunk 0 verbatim (`SinkTailVerbatim`), and force lossless verbatim for FP8/NVFP4/MLA/SWA-mismatch."""
+        """Keep sink chunks verbatim (`SinkTailVerbatim`), and force lossless verbatim for FP8/NVFP4/MLA/SWA-mismatch."""
         if grp is not None and not grp.use_compressed:
             return "SinkTailVerbatim"
-        if not self._standalone and chunk_idx == 0:
-            return "SinkTailVerbatim"
+        if not self._standalone:
+            if chunk_idx == 0:
+                return "SinkTailVerbatim"
+            if grp is not None and grp.sink_len > 0 and self.chunk_tokens > 0:
+                sink_chunks = math.ceil(grp.sink_len / self.chunk_tokens)
+                if chunk_idx < sink_chunks:
+                    return "SinkTailVerbatim"
         return "AttentionKv"
 
     def _chunk_channel(self, chunk_idx: int) -> str:
@@ -1291,25 +1462,87 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 flush=True,
             )
 
-    def _build_layout(self, kv_rank: int, pp_rank: int = 0) -> Dict[str, Any]:
+    def _build_layout(
+        self,
+        kv_rank: int,
+        pp_rank: int = 0,
+        packed_format: Optional[str] = None,
+        *,
+        dtype_override: Optional[str] = None,
+        head_dim_override: Optional[int] = None,
+        n_kv_heads_override: Optional[int] = None,
+        grp: Optional[AttnGroupSpec] = None,
+    ) -> Dict[str, Any]:
         layout_tag = (
             "K_THEN_V_NHD"
             if self.pp_size <= 1
             else f"K_THEN_V_NHD:pp{int(pp_rank)}of{self.pp_size}"
         )
+        if grp is not None:
+            eff_pf = grp.packed_format if grp.packed_format is not None else ""
+            if dtype_override is None:
+                dtype_override = grp.kv_dtype
+            if head_dim_override is None and grp.head_dim > 0:
+                head_dim_override = grp.head_dim
+            if n_kv_heads_override is None and grp.n_kv_heads > 0:
+                n_kv_heads_override = grp.n_kv_heads
+        else:
+            eff_pf = getattr(self, "packed_format", None) if packed_format is None else packed_format
+        if eff_pf:
+            layout_tag = f"{layout_tag}:pf={eff_pf}"
+        elif grp is not None and not grp.use_canonical_ktv:
+            # Distinguish raw-slot wire serialization (`_pack_tensor_raw`) from canonical
+            # `K_THEN_V_NHD` serialization (`_pack_tensor_k_then_v`) so non-canonical raw
+            # groups (FP8/NVFP4/MLA/draft) can never collide with canonical K-then-V bytes.
+            layout_tag = f"{layout_tag}:wire=raw:bs{int(grp.block_size)}"
         return {
             "engine_kind": "vllm",
-            "dtype": self.dtype,
+            "dtype": self.dtype if dtype_override is None else str(dtype_override),
             "layout_tag": layout_tag,
             "tp_size": self.tp_size,
             "kv_rank": int(kv_rank),
-            "head_dim": self.head_dim,
-            "n_kv_heads": self.n_kv_heads,
+            "head_dim": self.head_dim if head_dim_override is None else int(head_dim_override),
+            "n_kv_heads": self.n_kv_heads if n_kv_heads_override is None else int(n_kv_heads_override),
         }
 
-    def _layout_digest_for_rank(self, kv_rank: int, pp_rank: int = 0) -> bytes:
-        layout = self._build_layout(kv_rank, pp_rank)
+    def _layout_digest_for_rank(
+        self,
+        kv_rank: int,
+        pp_rank: int = 0,
+        packed_format: Optional[str] = None,
+        *,
+        grp: Optional[AttnGroupSpec] = None,
+    ) -> bytes:
+        layout = self._build_layout(
+            kv_rank,
+            pp_rank,
+            packed_format=packed_format,
+            grp=grp,
+        )
         return hashlib.sha256(repr(sorted(layout.items())).encode("utf-8")).digest()
+
+    def _group_needs_custom_layout(self, grp: Optional[AttnGroupSpec]) -> bool:
+        if grp is None:
+            return False
+        self_pf = getattr(self, "packed_format", None)
+        self_dtype = getattr(self, "dtype", None)
+        self_hd = getattr(self, "head_dim", 0)
+        self_kvh = getattr(self, "n_kv_heads", 0)
+        primary_grp = getattr(self, "_primary_attn_group", None)
+        self_use_ktv = (
+            primary_grp.use_canonical_ktv
+            if primary_grp is not None
+            else (self_dtype == "bf16" if self_dtype is not None else grp.use_canonical_ktv)
+        )
+        self_bs = getattr(self, "_attn_block_size", 0)
+        return (
+            grp.packed_format != self_pf
+            or (self_dtype is not None and grp.kv_dtype != self_dtype)
+            or (grp.use_canonical_ktv != self_use_ktv)
+            or (not grp.use_canonical_ktv and not grp.packed_format and self_bs > 0 and grp.block_size != self_bs)
+            or (grp.head_dim > 0 and self_hd > 0 and grp.head_dim != self_hd)
+            or (grp.n_kv_heads > 0 and self_kvh > 0 and grp.n_kv_heads != self_kvh)
+        )
 
     def _get_prefix_digests(
         self,
@@ -1348,7 +1581,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             n_full = min(n_full, max_chunks)
         if n_full <= 0:
             return []
-        eff_layout_digest = self.layout_digest if layout_digest is None else layout_digest
+        eff_layout_digest = (
+            self._layout_digest_for_rank(self.kv_rank, self.pp_rank, grp=grp)
+            if (layout_digest is None and self._group_needs_custom_layout(grp))
+            else (self.layout_digest if layout_digest is None else layout_digest)
+        )
         digests = (
             prefix_digests
             if (prefix_digests is not None and len(prefix_digests) >= n_full)
@@ -1392,7 +1629,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             n_full = min(n_full, max_chunks)
         if n_full <= 0:
             return []
-        eff_layout_digest = self.layout_digest if layout_digest is None else layout_digest
+        eff_layout_digest = (
+            self._layout_digest_for_rank(self.kv_rank, self.pp_rank, grp=grp)
+            if (layout_digest is None and self._group_needs_custom_layout(grp))
+            else (self.layout_digest if layout_digest is None else layout_digest)
+        )
         digests = (
             prefix_digests[:n_full]
             if (prefix_digests is not None and len(prefix_digests) >= n_full)
@@ -1498,7 +1739,13 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         hex_mode = self._use_hex_wire_keys() if use_hex is None else use_hex
         flat_keys: List[Any] = []
         n_series = 0
-        for pp_r, _tp_r, ld in self._probe_rank_specs:
+        custom_grp = self._group_needs_custom_layout(grp)
+        for pp_r, tp_r, ld in self._probe_rank_specs:
+            eff_ld = (
+                self._layout_digest_for_rank(tp_r, pp_r, grp=grp)
+                if custom_grp
+                else ld
+            )
             lids = stage_layer_ids.get(pp_r, [])
             for lid in lids:
                 keys: Sequence[Any] = (
@@ -1509,7 +1756,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         channel=channel,
                         max_chunks=n_chunks,
                         grp=grp,
-                        layout_digest=ld,
+                        layout_digest=eff_ld,
                         prefix_digests=digests,
                     )
                     if hex_mode
@@ -1520,7 +1767,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         channel=channel,
                         max_chunks=n_chunks,
                         grp=grp,
-                        layout_digest=ld,
+                        layout_digest=eff_ld,
                         prefix_digests=digests,
                     )
                 )
@@ -1691,8 +1938,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             self._warn_fail_open("get_num_new_matched_tokens", exc)
             return 0, False
 
-        attn_matched = 0
-        for hit in present:
+        # Only chunks at or after `local_chunks` need to be present externally; leading
+        # chunks already covered by an aligned local GPU prefix cache are locally satisfied.
+        attn_matched = local_chunks
+        for hit in present[local_chunks:]:
             if hit:
                 attn_matched += 1
             else:
@@ -1722,7 +1971,19 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         use_hex=use_hex,
                     )
                     win_chunks = max(1, math.ceil(swa_grp.sliding_window / self.chunk_tokens))
-                    hybrid_slices.append(("swa", win_chunks, len(hybrid_keys), ns))
+                    sink_chunks = (
+                        math.ceil(swa_grp.sink_len / self.chunk_tokens)
+                        if swa_grp.sink_len > 0
+                        else 0
+                    )
+                    hybrid_slices.append(
+                        (
+                            "swa",
+                            (win_chunks, sink_chunks, int(swa_grp.sliding_window), int(swa_grp.sink_len)),
+                            len(hybrid_keys),
+                            ns,
+                        )
+                    )
                     hybrid_keys.extend(sk)
 
                 for _m_gid, _m_bs, m_lnames in self._mamba_groups:
@@ -1757,7 +2018,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     hybrid_slices.append(("indexer", None, len(hybrid_keys), ns))
                     hybrid_keys.extend(ik)
 
-                swa_constraints: List[Tuple[int, List[bool]]] = []
+                swa_constraints: List[Tuple[int, int, int, int, List[bool]]] = []
                 mamba_constraints: List[List[bool]] = []
                 indexer_present: Optional[List[bool]] = None
                 if hybrid_slices:
@@ -1771,7 +2032,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 for c in range(attn_matched)
                             ]
                         if kind == "swa":
-                            swa_constraints.append((int(meta_val), vec))
+                            win_c, sink_c, sw_toks, sink_toks = meta_val
+                            swa_constraints.append(
+                                (int(win_c), int(sink_c), int(sw_toks), int(sink_toks), vec)
+                            )
                         elif kind == "mamba":
                             mamba_constraints.append(vec)
                         elif kind == "indexer":
@@ -1784,15 +2048,39 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
             if swa_constraints or mamba_constraints or indexer_present is not None:
                 best_c = 0
-                for c in range(attn_matched, 0, -1):
-                    if indexer_present is not None and not all(indexer_present[:c]):
+                ct = self.chunk_tokens
+                for c in range(attn_matched, local_chunks, -1):
+                    if indexer_present is not None and not all(indexer_present[local_chunks:c]):
                         continue
                     if any(not mp[c - 1] for mp in mamba_constraints):
                         continue
-                    if any(
-                        not all(sp[max(0, c - win_c) : c])
-                        for win_c, sp in swa_constraints
-                    ):
+                    swa_ok = True
+                    prefix_toks = c * ct
+                    for win_c, sink_c, sw_toks, sink_toks, sp in swa_constraints:
+                        # Evicted SWA token range is [evict_start, evict_end). Whenever eviction
+                        # splits a chunk that must be restored externally (>= local_chunks) at
+                        # either the sink boundary or the trailing window boundary, the worker
+                        # skips chunks containing null blocks; fail closed before advertising a hit.
+                        evict_start = sink_toks
+                        evict_end = prefix_toks - sw_toks
+                        if evict_end > evict_start:
+                            if (evict_start % ct) != 0 and (evict_start // ct) >= local_chunks:
+                                swa_ok = False
+                                break
+                            if (evict_end % ct) != 0 and (evict_end // ct) >= local_chunks:
+                                swa_ok = False
+                                break
+                        # Only chunks >= local_chunks require external restore; leading chunks
+                        # already covered by an aligned local prefix are locally satisfied.
+                        ext_win_start = max(local_chunks, c - win_c)
+                        if not all(sp[ext_win_start:c]):
+                            swa_ok = False
+                            break
+                        if sink_c > 0 and local_chunks < min(c, sink_c):
+                            if not all(sp[local_chunks : min(c, sink_c)]):
+                                swa_ok = False
+                                break
+                    if not swa_ok:
                         continue
                     best_c = c
                     break
@@ -2145,7 +2433,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
     # Worker-side tensor packing (BF16 K-then-V + lossless raw FP8/NVFP4/MLA)
     # ------------------------------------------------------------------
     def _pack_tensor_k_then_v(
-        self, kv_t: Any, n_chunks: int, cb: int, grp: Optional[AttnGroupSpec] = None
+        self,
+        kv_t: Any,
+        n_chunks: int,
+        cb: int,
+        grp: Optional[AttnGroupSpec] = None,
+        kv_axis: Optional[int] = None,
     ) -> Any:
         """Pack [n_chunks * cb, ...] tensor (GPU or CPU) into flat contiguous uint8 [2, H, cb, N, D]."""
         block_sz = grp.block_size if grp is not None else self._attn_block_size
@@ -2158,10 +2451,16 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             else:
                 t = kv_t.reshape(n_chunks, cb, dim1, dim2, 2, d).permute(0, 4, 2, 1, 3, 5).contiguous()
             return t.view(torch.uint8).reshape(-1)
-        if kv_t.ndim == 5 and kv_t.shape[0] == 2:
-            _, _, n, h, d = kv_t.shape
-            t = kv_t.reshape(2, n_chunks, cb, n, h, d).permute(1, 0, 4, 2, 3, 5).contiguous()
-            return t.view(torch.uint8).reshape(-1)
+        if kv_t.ndim == 5:
+            eff_kv_axis = kv_axis if kv_axis is not None else (0 if kv_t.shape[0] == 2 else 1)
+            if eff_kv_axis == 0 and kv_t.shape[0] == 2:
+                _, _, n, h, d = kv_t.shape
+                t = kv_t.reshape(2, n_chunks, cb, n, h, d).permute(1, 0, 4, 2, 3, 5).contiguous()
+                return t.view(torch.uint8).reshape(-1)
+            if eff_kv_axis == 1 and kv_t.shape[1] == 2:
+                _, _, n, h, d = kv_t.shape
+                t = kv_t.reshape(n_chunks, cb, 2, n, h, d).permute(0, 2, 4, 1, 3, 5).contiguous()
+                return t.view(torch.uint8).reshape(-1)
         raise ValueError(f"Unsupported attention KV cache tensor shape: {tuple(kv_t.shape)}")
 
     def _unpack_tensor_k_then_v(
@@ -2190,12 +2489,19 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             _, _, n, h, d = layer_shape
             t = flat_u8.view(dtype).reshape(n_chunks, 2, h, cb, n, d)
             return t.permute(1, 0, 3, 4, 2, 5).reshape(2, n_chunks * cb, n, h, d).contiguous()
+        if len(layer_shape) == 5 and layer_shape[1] == 2:
+            _, _, n, h, d = layer_shape
+            t = flat_u8.view(dtype).reshape(n_chunks, 2, h, cb, n, d)
+            return t.permute(0, 3, 1, 4, 2, 5).reshape(n_chunks * cb, 2, n, h, d).contiguous()
         raise ValueError(f"Unsupported attention KV cache tensor shape: {layer_shape}")
 
     @staticmethod
-    def _pack_tensor_raw(kv_t: Any, n_chunks: int, cb: int) -> Any:
+    def _pack_tensor_raw(
+        kv_t: Any, n_chunks: int, cb: int, kv_axis: Optional[int] = None
+    ) -> Any:
         """Bit-exact layout-agnostic tensor packing (GPU or CPU) into flat contiguous uint8."""
-        if kv_t.ndim == 5 and kv_t.shape[0] == 2:
+        eff_kv_axis = kv_axis if kv_axis is not None else (0 if (kv_t.ndim == 5 and kv_t.shape[0] == 2) else 1)
+        if kv_t.ndim == 5 and eff_kv_axis == 0 and kv_t.shape[0] == 2:
             _, _, n, h, d = kv_t.shape
             t = kv_t.reshape(2, n_chunks, cb, n, h, d).permute(1, 0, 2, 3, 4, 5).contiguous()
             return t.view(torch.uint8).reshape(-1)
@@ -2368,6 +2674,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 pool=self._pool,
                 chunk_blocks=self._chunk_blocks,
                 use_compressed=(self.dtype == "bf16"),
+                use_canonical_ktv=(self.dtype == "bf16"),
                 io_registered=False,
             )
             self._configure_group_banks(fallback_grp)
@@ -2654,7 +2961,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                     self._unpack_tensor_k_then_v(
                                         gpu_u8, raw_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, grp=grp
                                     )
-                                    if grp.use_compressed
+                                    if grp.use_canonical_ktv
                                     else self._unpack_tensor_raw(
                                         gpu_u8, raw_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype
                                     )
@@ -2681,7 +2988,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                         self._unpack_tensor_k_then_v(
                                             gpu_u8, raw_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, grp=grp
                                         )
-                                        if grp.use_compressed
+                                        if grp.use_canonical_ktv
                                         else self._unpack_tensor_raw(
                                             gpu_u8, raw_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype
                                         )
@@ -2718,7 +3025,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 self._unpack_tensor_k_then_v(
                                     host_u8, raw_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, grp=grp
                                 )
-                                if grp.use_compressed
+                                if grp.use_canonical_ktv
                                 else self._unpack_tensor_raw(
                                     host_u8, raw_n, cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype
                                 )
@@ -3245,7 +3552,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         gid = grp.group_id if grp is not None else self._attn_group_id
         cb = grp.chunk_blocks if grp is not None else self._chunk_blocks
         slot_bytes = grp.slot_bytes if (grp is not None and grp.slot_bytes > 0) else self.slot_bytes
-        use_compressed = grp.use_compressed if grp is not None else (self.dtype == "bf16")
+        use_canonical_ktv = grp.use_canonical_ktv if grp is not None else (self.dtype == "bf16")
         lid = self._attn_layer_id(layer_name, grp)
         num_banks = max(1, grp.num_banks) if (grp is not None and grp.bank_slot_stride > 0) else 1
         bank_chunks = (
@@ -3281,9 +3588,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             if req.total_chunks <= req.store_start_chunk or gid >= len(req.group_block_ids):
                 continue
 
-            # Build and cache (batch_cis, blk_idx) once per (req, group) instead of allocating
-            # and H2D-copying `torch.tensor(batch_blocks)` on every transformer layer.
-            save_plan = req._save_plans.get(gid)
+            # Build and cache (batch_cis, blk_idx) once per (req, pool_id) so heterogeneous
+            # partitions sharing a block-table `gid` keep independent bank_chunks save plans.
+            plan_key = grp.pool_id if grp is not None else gid
+            save_plan = req._save_plans.get(plan_key)
             if save_plan is None:
                 grp_blocks = req.group_block_ids[gid]
                 valid_cis: List[int] = []
@@ -3302,7 +3610,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         blk_idx_t = torch.tensor(batch_blocks, dtype=torch.long, device=kv_layer.device)
                     batch_specs.append((batch_cis, blk_idx_t))
                 save_plan = batch_specs
-                req._save_plans[gid] = save_plan
+                req._save_plans[plan_key] = save_plan
             if not save_plan:
                 continue
 
@@ -3330,6 +3638,13 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             )
             salt_list = list(req.cache_salt)
             pool_u8 = pool.as_torch_u8()
+            # Resolve K/V axis from the un-gathered layer tensor so gathering 2 blocks from an
+            # `(num_blocks, 2, B, H, D)` tensor (`shape == (2, 2, ...)`) never swaps K and V!
+            kv_axis = (
+                0
+                if (kv_layer.ndim == 5 and kv_layer.shape[0] == 2)
+                else (1 if (kv_layer.ndim == 5 and kv_layer.shape[1] == 2) else None)
+            )
 
             for batch_cis, blk_idx in save_plan:
                 batch_n = len(batch_cis)
@@ -3370,15 +3685,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         cur_stream = torch.cuda.current_stream(kv_layer.device)
                         copy_stream.wait_stream(cur_stream)
                         with torch.cuda.stream(copy_stream):
-                            kv_gpu = (
-                                kv_layer[:, blk_idx]
-                                if (kv_layer.ndim == 5 and kv_layer.shape[0] == 2)
-                                else kv_layer[blk_idx]
-                            )
+                            kv_gpu = kv_layer[:, blk_idx] if kv_axis == 0 else kv_layer[blk_idx]
                             packed_u8 = (
-                                self._pack_tensor_k_then_v(kv_gpu, batch_n, cb, grp=grp)
-                                if use_compressed
-                                else self._pack_tensor_raw(kv_gpu, batch_n, cb)
+                                self._pack_tensor_k_then_v(kv_gpu, batch_n, cb, grp=grp, kv_axis=kv_axis)
+                                if use_canonical_ktv
+                                else self._pack_tensor_raw(kv_gpu, batch_n, cb, kv_axis=kv_axis)
                             )
                             packed_u8.record_stream(copy_stream)
                             pool_u8[byte_off : byte_off + nbytes].copy_(packed_u8, non_blocking=True)
@@ -3402,15 +3713,11 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 prev_load_ev.synchronize()
                             grp.bank_load_events[0] = None
                     with gpu_sync_allowed():
-                        kv_sel = (
-                            kv_layer[:, blk_idx]
-                            if (kv_layer.ndim == 5 and kv_layer.shape[0] == 2)
-                            else kv_layer[blk_idx]
-                        )
+                        kv_sel = kv_layer[:, blk_idx] if kv_axis == 0 else kv_layer[blk_idx]
                         packed_u8 = (
-                            self._pack_tensor_k_then_v(kv_sel, batch_n, cb, grp=grp)
-                            if use_compressed
-                            else self._pack_tensor_raw(kv_sel, batch_n, cb)
+                            self._pack_tensor_k_then_v(kv_sel, batch_n, cb, grp=grp, kv_axis=kv_axis)
+                            if use_canonical_ktv
+                            else self._pack_tensor_raw(kv_sel, batch_n, cb, kv_axis=kv_axis)
                         )
                         pool_u8[:nbytes].copy_(packed_u8, non_blocking=False)
                         if is_cuda_layer and isinstance(pool, CudaIpcPool):

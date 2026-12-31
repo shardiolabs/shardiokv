@@ -112,7 +112,7 @@ use crate::peer::{
     PeerHandler, PeerPool, PeerServer, PeerTlsConfig, VerifiedPeerChunk, validate_peer_token,
 };
 use crate::shm::{MappedPool, ShmError, recv_frame_with_fd, send_frame_with_fd, verify_peer_uid};
-use crate::sparse::{SparseSessionStore, execute_sparse_decode_plan};
+use crate::sparse::{SparseSessionStore, execute_sparse_decode_plan, prepare_sparse_blocks};
 
 /// Maximum control frame size (16 MiB).
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -138,6 +138,8 @@ pub struct DaemonConfig {
     pub l2_max_bytes: Option<u64>,
     /// Persist L2 `.skv` files + atomic manifest across restarts (requires `l2_dir.is_some()`).
     pub l2_durable: bool,
+    /// Optional L1-RAM-first compressed cold tier for `--sparse` (0 = direct NVMe when `l2_dir` is set).
+    pub sparse_ram_tier_bytes: u64,
     pub retention: RetentionMode,
     /// Optional maximum chunk lifetime. Defaults to 1800s under `RetentionMode::MemoryOnly`.
     pub max_ttl: Option<Duration>,
@@ -172,6 +174,13 @@ enum PoolBackend {
 }
 
 impl PoolBackend {
+    fn len(&self) -> usize {
+        match self {
+            Self::Memfd(p) => p.len(),
+            Self::CudaIpc(p) => p.len(),
+        }
+    }
+
     fn gather_slots(&self, slot_ids: &[u32], slot_bytes: usize) -> Result<Vec<u8>, ShmError> {
         match self {
             Self::Memfd(p) => p.gather_slots(slot_ids, slot_bytes),
@@ -270,6 +279,62 @@ impl PrefetchTracker {
     }
 }
 
+type SparseLayerQueueKey = (String, [u8; 32], u16);
+
+struct InFlightSparseAppend {
+    cache_salt: Vec<u8>,
+    model_digest: Digest32,
+    invalidated: bool,
+}
+
+struct SparseAppendFenceGuard<'a> {
+    shared: &'a SharedDaemon,
+    append_id: u64,
+    layer_qkey: SparseLayerQueueKey,
+    active: bool,
+}
+
+impl SparseAppendFenceGuard<'_> {
+    fn remove_from_layer_queue(st: &mut DaemonState, qkey: &SparseLayerQueueKey, append_id: u64) {
+        if let Some(q) = st.sparse_layer_queues.get_mut(qkey) {
+            if q.front().copied() == Some(append_id) {
+                q.pop_front();
+            } else {
+                q.retain(|&id| id != append_id);
+            }
+            if q.is_empty() {
+                st.sparse_layer_queues.remove(qkey);
+            }
+        }
+    }
+
+    fn is_invalidated(&self, st: &DaemonState) -> bool {
+        st.in_flight_sparse_appends
+            .get(&self.append_id)
+            .map(|entry| entry.invalidated)
+            .unwrap_or(true)
+    }
+
+    fn finish(mut self, st: &mut DaemonState) {
+        self.active = false;
+        st.in_flight_sparse_appends.remove(&self.append_id);
+        Self::remove_from_layer_queue(st, &self.layer_qkey, self.append_id);
+        self.shared.sparse_commit_cvar.notify_all();
+    }
+}
+
+impl Drop for SparseAppendFenceGuard<'_> {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(mut st) = self.shared.state.lock()
+        {
+            st.in_flight_sparse_appends.remove(&self.append_id);
+            Self::remove_from_layer_queue(&mut st, &self.layer_qkey, self.append_id);
+            self.shared.sparse_commit_cvar.notify_all();
+        }
+    }
+}
+
 struct DaemonState {
     arena: KvArena,
     sparse: SparseSessionStore,
@@ -279,6 +344,12 @@ struct DaemonState {
     /// Until this deadline, remote peer promotions are suppressed so in-flight cross-peer
     /// fetches cannot repopulate a scope while a propagated purge converges across the mesh.
     promote_blocked_until: Option<Instant>,
+    /// Active lock-free Rayon sparse appends fenced by exact `PurgeScope` (salt/model/all).
+    next_sparse_append_id: u64,
+    in_flight_sparse_appends: HashMap<u64, InFlightSparseAppend>,
+    /// Per-layer FIFO commit queues ensuring concurrent same-layer appends commit strictly
+    /// in submission order after lock-free Rayon preparation completes.
+    sparse_layer_queues: HashMap<SparseLayerQueueKey, std::collections::VecDeque<u64>>,
 }
 
 struct SharedDaemon {
@@ -291,6 +362,7 @@ struct SharedDaemon {
     purge_gen: AtomicU64,
     dispatches: (Mutex<usize>, Condvar),
     state: Mutex<DaemonState>,
+    sparse_commit_cvar: Condvar,
     saves: (Mutex<SaveTracker>, Condvar),
     prefetches: (Mutex<PrefetchTracker>, Condvar),
 }
@@ -327,6 +399,7 @@ impl SharedDaemon {
         let (lock, cvar) = &self.dispatches;
         let mut count = lock.lock().unwrap();
         self.shutting_down.store(true, Ordering::Release);
+        self.sparse_commit_cvar.notify_all();
         while *count > 0 {
             count = cvar.wait(count).unwrap();
         }
@@ -342,6 +415,19 @@ impl SharedDaemon {
             PurgeScope::Model(md) => st.sparse.purge_model(*md),
             PurgeScope::All => st.sparse.purge_all(),
         };
+        // Scope-aware invalidation of any lock-free Rayon sparse appends currently in flight:
+        // only appends whose (cache_salt, model_digest) fall within `scope` are fenced, so
+        // unrelated tenants/slots recycling salts never abort active offloads.
+        for entry in st.in_flight_sparse_appends.values_mut() {
+            let matches = match scope {
+                PurgeScope::All => true,
+                PurgeScope::Salt(salt) => entry.cache_salt == *salt,
+                PurgeScope::Model(md) => entry.model_digest == *md,
+            };
+            if matches {
+                entry.invalidated = true;
+            }
+        }
         // Advance purge generation and extend the remote-promotion suppression fence while
         // holding state lock so no in-flight cross-peer load can resurrect revoked chunks.
         self.purge_gen.fetch_add(1, Ordering::AcqRel);
@@ -767,7 +853,8 @@ impl ShardioKvServer {
             cfg.l1_capacity_bytes,
             cfg.l2_max_bytes,
             cfg.per_salt_quota_bytes,
-        );
+        )
+        .with_ram_tier_bytes(cfg.sparse_ram_tier_bytes);
         let peer_listen_opt = cfg.peer_listen.clone();
         let shared = Arc::new(SharedDaemon {
             cfg,
@@ -783,7 +870,11 @@ impl ShardioKvServer {
                 sparse,
                 pools: HashMap::new(),
                 promote_blocked_until: None,
+                next_sparse_append_id: 1,
+                in_flight_sparse_appends: HashMap::new(),
+                sparse_layer_queues: HashMap::new(),
             }),
+            sparse_commit_cvar: Condvar::new(),
             saves: (Mutex::new(SaveTracker::default()), Condvar::new()),
             prefetches: (Mutex::new(PrefetchTracker::default()), Condvar::new()),
         });
@@ -2065,46 +2156,128 @@ fn dispatch(
                     message: "retention: memory-only forbids sparse KV RPCs".into(),
                 };
             }
-            let mut st = shared.state.lock().unwrap();
-            let default_slot_bytes = shared.cfg.slot_bytes;
-            let codec_id = conn_codec;
-            let mut blocks_raw = Vec::with_capacity(slot_ids.len());
-            for &sid in &slot_ids {
-                let raw = match st.pools.get(&(conn_id, pool_id)) {
-                    Some(reg) => {
-                        let slot_bytes = reg.slot_bytes.unwrap_or(default_slot_bytes);
-                        match reg.pool.gather_slots(&[sid], slot_bytes) {
-                            Ok(b) => b,
-                            Err(e) => {
-                                return WireResponse::Error {
-                                    code: "gather_failed".into(),
-                                    message: e.to_string(),
-                                };
-                            }
+            if slot_ids.is_empty() {
+                return WireResponse::Error {
+                    code: "sparse_append_failed".into(),
+                    message: "sparse append requires at least one block".into(),
+                };
+            }
+            // 1. Hold state mutex ONLY to gather raw block bytes and register a scope-aware
+            //    in-flight append fence so only matching PurgeScopes (salt/model/all) cancel it.
+            let (fence_guard, blocks_raw, eff_head_dim, eff_n_kv_heads) = {
+                let mut st = shared.state.lock().unwrap();
+                let default_slot_bytes = shared.cfg.slot_bytes;
+                let Some(reg) = st.pools.get(&(conn_id, pool_id)) else {
+                    return WireResponse::Error {
+                        code: "unknown_pool".into(),
+                        message: format!("pool {pool_id} not registered"),
+                    };
+                };
+                let slot_bytes = reg.slot_bytes.unwrap_or(default_slot_bytes);
+                let mut gathered = Vec::with_capacity(slot_ids.len());
+                for &sid in &slot_ids {
+                    match reg.pool.gather_slots(&[sid], slot_bytes) {
+                        Ok(b) => gathered.push(b),
+                        Err(e) => {
+                            return WireResponse::Error {
+                                code: "gather_failed".into(),
+                                message: e.to_string(),
+                            };
                         }
                     }
-                    None => {
-                        return WireResponse::Error {
-                            code: "unknown_pool".into(),
-                            message: format!("pool {pool_id} not registered"),
-                        };
-                    }
+                }
+                let (def_hd, def_kvh) = st.sparse.default_dims();
+                let hd = if conn_head_dim > 0 {
+                    conn_head_dim
+                } else {
+                    def_hd
                 };
-                blocks_raw.push(raw);
+                let kvh = if conn_n_kv_heads > 0 {
+                    conn_n_kv_heads
+                } else {
+                    def_kvh
+                };
+                let append_id = st.next_sparse_append_id;
+                st.next_sparse_append_id = st.next_sparse_append_id.wrapping_add(1);
+                let salt_hash = *blake3::hash(&cache_salt).as_bytes();
+                let layer_qkey = (session_id.clone(), salt_hash, layer_id);
+                st.in_flight_sparse_appends.insert(
+                    append_id,
+                    InFlightSparseAppend {
+                        cache_salt: cache_salt.clone(),
+                        model_digest,
+                        invalidated: false,
+                    },
+                );
+                st.sparse_layer_queues
+                    .entry(layer_qkey.clone())
+                    .or_default()
+                    .push_back(append_id);
+                let guard = SparseAppendFenceGuard {
+                    shared,
+                    append_id,
+                    layer_qkey,
+                    active: true,
+                };
+                (guard, gathered, hd, kvh)
+            };
+
+            // 2. Run Rayon-parallel key extraction + codec compression OUTSIDE the state mutex
+            //    so concurrent async prefetch workers can never deadlock waiting for the mutex.
+            let prepared = match prepare_sparse_blocks(
+                &blocks_raw,
+                layer_id,
+                eff_head_dim,
+                eff_n_kv_heads,
+                token_offset,
+                tokens_per_block,
+                conn_codec,
+                shared.kvtc.as_ref(),
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    return WireResponse::Error {
+                        code: "sparse_append_failed".into(),
+                        message: e.to_string(),
+                    };
+                }
+            };
+
+            // 3. Re-acquire state mutex, wait for any earlier same-layer append to commit so
+            //    chronological block order is preserved, verify no matching PurgeScope invalidated
+            //    this append, then atomically admit and commit.
+            let mut st = shared.state.lock().unwrap();
+            while st
+                .sparse_layer_queues
+                .get(&fence_guard.layer_qkey)
+                .and_then(|q| q.front().copied())
+                != Some(fence_guard.append_id)
+            {
+                if shared.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                st = shared.sparse_commit_cvar.wait(st).unwrap();
             }
-            match st.sparse.append_blocks(
+            let invalidated = fence_guard.is_invalidated(&st);
+            if invalidated || shared.shutting_down.load(Ordering::Acquire) {
+                fence_guard.finish(&mut st);
+                return WireResponse::Error {
+                    code: "sparse_append_purged".into(),
+                    message: "concurrent purge invalidated in-flight sparse append".into(),
+                };
+            }
+            let commit_res = st.sparse.commit_prepared_blocks(
                 &session_id,
                 &cache_salt,
                 model_digest,
                 layer_id,
-                conn_head_dim,
-                conn_n_kv_heads,
-                &blocks_raw,
-                token_offset,
+                eff_head_dim,
+                eff_n_kv_heads,
                 tokens_per_block,
-                codec_id,
-                shared.kvtc.as_ref(),
-            ) {
+                prepared,
+            );
+            fence_guard.finish(&mut st);
+            match commit_res {
                 Ok((blocks_indexed, raw_bytes, compressed_bytes)) => {
                     WireResponse::SparseAppendAck {
                         blocks_indexed,
@@ -2129,6 +2302,7 @@ fn dispatch(
             pool_id,
             dst_slot_ids,
             cache_salt,
+            hint_blocks,
         } => {
             if shared.cfg.retention == RetentionMode::MemoryOnly {
                 return WireResponse::Error {
@@ -2149,7 +2323,17 @@ fn dispatch(
                 expand_hi,
                 pool_id,
                 &dst_slot_ids,
+                &hint_blocks,
             )
+        }
+        WireRequest::SparseQueryBlocksBatch { queries } => {
+            if shared.cfg.retention == RetentionMode::MemoryOnly {
+                return WireResponse::Error {
+                    code: "sparse_forbidden".into(),
+                    message: "retention: memory-only forbids sparse KV RPCs".into(),
+                };
+            }
+            run_sparse_query_batch_and_scatter(shared, conn_id, &queries)
         }
         WireRequest::SparsePrefetchStart {
             prefetch_id,
@@ -2163,12 +2347,22 @@ fn dispatch(
             pool_id,
             dst_slot_ids,
             cache_salt,
+            hint_blocks,
         } => {
             if shared.cfg.retention == RetentionMode::MemoryOnly {
                 return WireResponse::Error {
                     code: "sparse_forbidden".into(),
                     message: "retention: memory-only forbids sparse KV RPCs".into(),
                 };
+            }
+            if let Err(err_resp) = validate_sparse_single_request(
+                shared,
+                conn_id,
+                pool_id,
+                &dst_slot_ids,
+                &hint_blocks,
+            ) {
+                return *err_resp;
             }
             {
                 let (lock, _) = &shared.prefetches;
@@ -2191,6 +2385,7 @@ fn dispatch(
                     expand_hi,
                     pool_id,
                     &dst_slot_ids,
+                    &hint_blocks,
                 );
                 let (lock, cvar) = &sh.prefetches;
                 let mut tr = lock.lock().unwrap();
@@ -2254,6 +2449,95 @@ fn dispatch(
     }
 }
 
+const MAX_SPARSE_BATCH_QUERIES: usize = 256;
+const MAX_SPARSE_DST_SLOTS_PER_QUERY: usize = 4096;
+const MAX_SPARSE_TOTAL_DST_SLOTS: usize = 16_384;
+const MAX_SPARSE_HINTS_PER_QUERY: usize = 4096;
+const MAX_SPARSE_DECODED_BYTES_PER_RPC: usize = 256 * 1024 * 1024;
+
+fn validate_sparse_dst_slots(
+    pools: &HashMap<(u64, u32), RegisteredPool>,
+    default_slot_bytes: usize,
+    conn_id: u64,
+    pool_id: u32,
+    dst_slot_ids: &[u32],
+    seen_dst: &mut std::collections::HashSet<(u32, u32)>,
+) -> Result<usize, Box<WireResponse>> {
+    if dst_slot_ids.len() > MAX_SPARSE_DST_SLOTS_PER_QUERY {
+        return Err(Box::new(WireResponse::Error {
+            code: "sparse_limit_exceeded".into(),
+            message: format!(
+                "dst_slot_ids length {} exceeds maximum {MAX_SPARSE_DST_SLOTS_PER_QUERY}",
+                dst_slot_ids.len()
+            ),
+        }));
+    }
+    let Some(reg) = pools.get(&(conn_id, pool_id)) else {
+        return Err(Box::new(WireResponse::Error {
+            code: "unknown_pool".into(),
+            message: format!("pool {pool_id} not registered"),
+        }));
+    };
+    let slot_bytes = reg.slot_bytes.unwrap_or(default_slot_bytes);
+    if slot_bytes == 0 {
+        return Err(Box::new(WireResponse::Error {
+            code: "invalid_pool".into(),
+            message: format!("pool {pool_id} has zero slot_bytes"),
+        }));
+    }
+    let pool_len = reg.pool.len();
+    for &slot_id in dst_slot_ids {
+        let in_bounds = (slot_id as usize)
+            .checked_mul(slot_bytes)
+            .and_then(|start| start.checked_add(slot_bytes))
+            .is_some_and(|end| end <= pool_len);
+        if !in_bounds {
+            return Err(Box::new(WireResponse::Error {
+                code: "scatter_failed".into(),
+                message: format!(
+                    "slot {slot_id} (stride {slot_bytes}) exceeds mapped pool length {pool_len}"
+                ),
+            }));
+        }
+        if !seen_dst.insert((pool_id, slot_id)) {
+            return Err(Box::new(WireResponse::Error {
+                code: "overlapping_dst_slot".into(),
+                message: format!("duplicate destination (pool_id={pool_id}, slot_id={slot_id})"),
+            }));
+        }
+    }
+    Ok(slot_bytes)
+}
+
+fn validate_sparse_single_request(
+    shared: &Arc<SharedDaemon>,
+    conn_id: u64,
+    pool_id: u32,
+    dst_slot_ids: &[u32],
+    hint_blocks: &[u32],
+) -> Result<(), Box<WireResponse>> {
+    if hint_blocks.len() > MAX_SPARSE_HINTS_PER_QUERY {
+        return Err(Box::new(WireResponse::Error {
+            code: "sparse_limit_exceeded".into(),
+            message: format!(
+                "hint_blocks length {} exceeds maximum {MAX_SPARSE_HINTS_PER_QUERY}",
+                hint_blocks.len()
+            ),
+        }));
+    }
+    let st = shared.state.lock().unwrap();
+    let mut seen_dst = std::collections::HashSet::with_capacity(dst_slot_ids.len());
+    validate_sparse_dst_slots(
+        &st.pools,
+        shared.cfg.slot_bytes,
+        conn_id,
+        pool_id,
+        dst_slot_ids,
+        &mut seen_dst,
+    )?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_sparse_query_and_scatter(
     shared: &Arc<SharedDaemon>,
@@ -2268,17 +2552,33 @@ fn run_sparse_query_and_scatter(
     expand_hi: i32,
     pool_id: u32,
     dst_slot_ids: &[u32],
+    hint_blocks: &[u32],
 ) -> WireResponse {
-    // 1. Hold state mutex only for the microseconds-scale 2-level Super-Box + DC-Box scan.
+    if hint_blocks.len() > MAX_SPARSE_HINTS_PER_QUERY {
+        return WireResponse::Error {
+            code: "sparse_limit_exceeded".into(),
+            message: format!(
+                "hint_blocks length {} exceeds maximum {MAX_SPARSE_HINTS_PER_QUERY}",
+                hint_blocks.len()
+            ),
+        };
+    }
+
+    // 1. Hold state mutex only for validation + microseconds-scale 2-level Super-Box + DC-Box scan.
     let plan = {
         let st = shared.state.lock().unwrap();
-        if !st.pools.contains_key(&(conn_id, pool_id)) {
-            return WireResponse::Error {
-                code: "unknown_pool".into(),
-                message: format!("pool {pool_id} not registered"),
-            };
+        let mut seen_dst = std::collections::HashSet::with_capacity(dst_slot_ids.len());
+        if let Err(err_resp) = validate_sparse_dst_slots(
+            &st.pools,
+            shared.cfg.slot_bytes,
+            conn_id,
+            pool_id,
+            dst_slot_ids,
+            &mut seen_dst,
+        ) {
+            return *err_resp;
         }
-        match st.sparse.plan_query(
+        let plan = match st.sparse.plan_query_with_hints(
             session_id,
             cache_salt,
             layer_id,
@@ -2288,6 +2588,7 @@ fn run_sparse_query_and_scatter(
             expand_lo,
             expand_hi,
             dst_slot_ids.len(),
+            hint_blocks,
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -2296,7 +2597,17 @@ fn run_sparse_query_and_scatter(
                     message: e.to_string(),
                 };
             }
+        };
+        if plan.planned_decoded_bytes > MAX_SPARSE_DECODED_BYTES_PER_RPC {
+            return WireResponse::Error {
+                code: "sparse_limit_exceeded".into(),
+                message: format!(
+                    "planned decoded bytes {} exceeds maximum {MAX_SPARSE_DECODED_BYTES_PER_RPC}",
+                    plan.planned_decoded_bytes
+                ),
+            };
         }
+        plan
     };
 
     // 2. Lock-free parallel NVMe pread (POSIX_FADV_DONTNEED) + Rayon codec decode.
@@ -2310,15 +2621,35 @@ fn run_sparse_query_and_scatter(
         }
     };
 
-    // 3. Re-lock briefly to scatter decoded blocks into the caller's memfd slots.
+    // 3. Re-lock once, prevalidate all destination slots & lengths before any write, then scatter.
     let mut st = shared.state.lock().unwrap();
-    let Some(reg) = st.pools.get_mut(&(conn_id, pool_id)) else {
-        return WireResponse::Error {
-            code: "unknown_pool".into(),
-            message: format!("pool {pool_id} not registered"),
-        };
+    let mut seen_dst = std::collections::HashSet::with_capacity(qout.decoded_blocks.len());
+    let slot_bytes = match validate_sparse_dst_slots(
+        &st.pools,
+        shared.cfg.slot_bytes,
+        conn_id,
+        pool_id,
+        &dst_slot_ids[..qout.decoded_blocks.len()],
+        &mut seen_dst,
+    ) {
+        Ok(sb) => sb,
+        Err(err_resp) => return *err_resp,
     };
-    let slot_bytes = reg.slot_bytes.unwrap_or(shared.cfg.slot_bytes);
+    for raw in &qout.decoded_blocks {
+        if raw.len() != slot_bytes {
+            return WireResponse::Error {
+                code: "scatter_failed".into(),
+                message: format!(
+                    "decoded block length {} != pool slot_bytes {slot_bytes}",
+                    raw.len()
+                ),
+            };
+        }
+    }
+    let reg = st
+        .pools
+        .get_mut(&(conn_id, pool_id))
+        .expect("pool validated");
     let mut bytes_loaded = 0u64;
     for (raw, &slot) in qout.decoded_blocks.iter().zip(dst_slot_ids.iter()) {
         if let Err(e) = reg.pool.scatter_slots(&[slot], slot_bytes, raw) {
@@ -2343,6 +2674,187 @@ fn run_sparse_query_and_scatter(
         bytes_loaded,
         prune_ratio,
     }
+}
+
+fn run_sparse_query_batch_and_scatter(
+    shared: &Arc<SharedDaemon>,
+    conn_id: u64,
+    queries: &[shardiokv_core::SparseBatchQueryItem],
+) -> WireResponse {
+    if queries.is_empty() {
+        return WireResponse::SparseQueryBlocksBatchAck {
+            results: Vec::new(),
+        };
+    }
+    if queries.len() > MAX_SPARSE_BATCH_QUERIES {
+        return WireResponse::Error {
+            code: "sparse_limit_exceeded".into(),
+            message: format!(
+                "batch query count {} exceeds maximum {MAX_SPARSE_BATCH_QUERIES}",
+                queries.len()
+            ),
+        };
+    }
+    let mut total_dst_slots = 0usize;
+    for q in queries {
+        if q.hint_blocks.len() > MAX_SPARSE_HINTS_PER_QUERY {
+            return WireResponse::Error {
+                code: "sparse_limit_exceeded".into(),
+                message: format!(
+                    "hint_blocks length {} exceeds maximum {MAX_SPARSE_HINTS_PER_QUERY}",
+                    q.hint_blocks.len()
+                ),
+            };
+        }
+        if q.dst_slot_ids.len() > MAX_SPARSE_DST_SLOTS_PER_QUERY {
+            return WireResponse::Error {
+                code: "sparse_limit_exceeded".into(),
+                message: format!(
+                    "dst_slot_ids length {} exceeds maximum {MAX_SPARSE_DST_SLOTS_PER_QUERY}",
+                    q.dst_slot_ids.len()
+                ),
+            };
+        }
+        total_dst_slots = total_dst_slots.saturating_add(q.dst_slot_ids.len());
+        if total_dst_slots > MAX_SPARSE_TOTAL_DST_SLOTS {
+            return WireResponse::Error {
+                code: "sparse_limit_exceeded".into(),
+                message: format!(
+                    "aggregate dst_slot_ids count {total_dst_slots} exceeds maximum {MAX_SPARSE_TOTAL_DST_SLOTS}"
+                ),
+            };
+        }
+    }
+
+    // 1. Validate all pools/slots/overlaps and plan ALL queries under ONE state lock acquisition.
+    let plans: Vec<_> = {
+        let st = shared.state.lock().unwrap();
+        let mut seen_dst = std::collections::HashSet::with_capacity(total_dst_slots);
+        let mut total_decoded_bytes = 0usize;
+        let mut out = Vec::with_capacity(queries.len());
+        for q in queries {
+            if let Err(err_resp) = validate_sparse_dst_slots(
+                &st.pools,
+                shared.cfg.slot_bytes,
+                conn_id,
+                q.pool_id,
+                &q.dst_slot_ids,
+                &mut seen_dst,
+            ) {
+                return *err_resp;
+            }
+            let plan = match st.sparse.plan_query_with_hints(
+                &q.session_id,
+                &q.cache_salt,
+                q.layer_id,
+                &q.query,
+                q.top_ub,
+                q.top_mid,
+                q.expand_lo,
+                q.expand_hi,
+                q.dst_slot_ids.len(),
+                &q.hint_blocks,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    return WireResponse::Error {
+                        code: "sparse_query_failed".into(),
+                        message: e.to_string(),
+                    };
+                }
+            };
+            total_decoded_bytes = match total_decoded_bytes.checked_add(plan.planned_decoded_bytes)
+            {
+                Some(b) if b <= MAX_SPARSE_DECODED_BYTES_PER_RPC => b,
+                _ => {
+                    return WireResponse::Error {
+                        code: "sparse_limit_exceeded".into(),
+                        message: format!(
+                            "aggregate planned decoded bytes exceeds maximum {MAX_SPARSE_DECODED_BYTES_PER_RPC}"
+                        ),
+                    };
+                }
+            };
+            out.push(plan);
+        }
+        out
+    };
+
+    // 2. Execute ALL queries' RAM/NVMe decodes concurrently on Rayon with zero lock contention.
+    let kvtc_ref = shared.kvtc.as_ref();
+    let outputs: Result<Vec<_>, _> = plans
+        .into_par_iter()
+        .map(|plan| execute_sparse_decode_plan(plan, kvtc_ref))
+        .collect();
+    let outputs = match outputs {
+        Ok(v) => v,
+        Err(e) => {
+            return WireResponse::Error {
+                code: "sparse_query_failed".into(),
+                message: e.to_string(),
+            };
+        }
+    };
+
+    // 3. Re-lock once, prevalidate EVERY destination & block size across the entire batch
+    //    before mutating any pool, then scatter all decoded blocks.
+    let mut st = shared.state.lock().unwrap();
+    let mut seen_dst = std::collections::HashSet::with_capacity(total_dst_slots);
+    let mut slot_bytes_per_query = Vec::with_capacity(outputs.len());
+    for (q, qout) in queries.iter().zip(outputs.iter()) {
+        let sb = match validate_sparse_dst_slots(
+            &st.pools,
+            shared.cfg.slot_bytes,
+            conn_id,
+            q.pool_id,
+            &q.dst_slot_ids[..qout.decoded_blocks.len()],
+            &mut seen_dst,
+        ) {
+            Ok(sb) => sb,
+            Err(err_resp) => return *err_resp,
+        };
+        for raw in &qout.decoded_blocks {
+            if raw.len() != sb {
+                return WireResponse::Error {
+                    code: "scatter_failed".into(),
+                    message: format!("decoded block length {} != pool slot_bytes {sb}", raw.len()),
+                };
+            }
+        }
+        slot_bytes_per_query.push(sb);
+    }
+
+    let mut results = Vec::with_capacity(outputs.len());
+    for ((q, qout), slot_bytes) in queries.iter().zip(outputs).zip(slot_bytes_per_query) {
+        let reg = st
+            .pools
+            .get_mut(&(conn_id, q.pool_id))
+            .expect("pool prevalidated");
+        let mut bytes_loaded = 0u64;
+        for (raw, &slot) in qout.decoded_blocks.iter().zip(q.dst_slot_ids.iter()) {
+            if let Err(e) = reg.pool.scatter_slots(&[slot], slot_bytes, raw) {
+                return WireResponse::Error {
+                    code: "scatter_failed".into(),
+                    message: e.to_string(),
+                };
+            }
+            bytes_loaded += raw.len() as u64;
+        }
+        let prune_ratio = if qout.total_blocks == 0 {
+            0.0
+        } else {
+            1.0 - (qout.selected_blocks.len() as f32 / qout.total_blocks as f32)
+        };
+        results.push(shardiokv_core::SparseBatchQueryResult {
+            total_blocks: qout.total_blocks,
+            selected_blocks: qout.selected_blocks,
+            token_spans: qout.token_spans,
+            prune_ratio,
+            bytes_loaded,
+        });
+    }
+
+    WireResponse::SparseQueryBlocksBatchAck { results }
 }
 
 fn send_resp(stream: &UnixStream, resp: &WireResponse) -> io::Result<()> {
@@ -2391,6 +2903,7 @@ mod tests {
             l2_dir: l2,
             l2_max_bytes: None,
             l2_durable: false,
+            sparse_ram_tier_bytes: 0,
             retention: RetentionMode::Standard,
             max_ttl: None,
             allow_swap: false,
@@ -5192,6 +5705,319 @@ mod tests {
         assert!(matches!(
             dim_mismatch,
             WireResponse::Error { ref code, .. } if code == "decode_failed"
+        ));
+
+        srv.stop();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sparse_batch_and_single_enforce_limits_and_reject_overlapping_destinations() {
+        let tmp =
+            std::env::temp_dir().join(format!("shardiokv_sparse_limits_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let sock = tmp.join("s.sock");
+        let tok = "55".repeat(32);
+
+        let head_dim = 16usize;
+        let n_kv_heads = 2usize;
+        let t_blk = 4usize;
+        let slot_bytes = 2 * n_kv_heads * t_blk * head_dim * 2; // 512 B
+        let mut srv = ShardioKvServer::start(DaemonConfig {
+            socket_path: sock.clone(),
+            launch_token_hex: tok.clone(),
+            l1_capacity_bytes: 16 * 1024 * 1024,
+            per_salt_quota_bytes: None,
+            l2_dir: None,
+            l2_max_bytes: None,
+            l2_durable: false,
+            sparse_ram_tier_bytes: 0,
+            retention: RetentionMode::Standard,
+            max_ttl: None,
+            allow_swap: false,
+            codec: CodecId::Passthrough,
+            head_dim,
+            n_kv_heads,
+            slot_bytes,
+            kvtc_calib_path: None,
+            kvtc_use_gpu: false,
+            peer_listen: None,
+            peers: Vec::new(),
+            peer_token_hex: None,
+            peer_timeout_ms: 1000,
+            peer_promote: false,
+            peer_tls: None,
+        })
+        .unwrap();
+
+        let stream = UnixStream::connect(&sock).unwrap();
+        assert!(matches!(
+            rpc(
+                &stream,
+                &WireRequest::Hello {
+                    protocol_version: 1,
+                    launch_token_hex: tok,
+                    engine_id: "sparse-limit-test".into(),
+                    layout: KvLayoutFingerprint {
+                        engine_kind: "vllm".into(),
+                        dtype: "bf16".into(),
+                        layout_tag: "K_THEN_V_HTD".into(),
+                        tp_size: 1,
+                        kv_rank: 0,
+                        head_dim: head_dim as u16,
+                        n_kv_heads: n_kv_heads as u16,
+                    },
+                    preferred_codec: CodecId::Passthrough,
+                    calib_digest: [0u8; 32],
+                },
+                None,
+            ),
+            WireResponse::HelloAck { .. }
+        ));
+
+        let n_slots = 8usize;
+        let fd = create_memfd(n_slots * slot_bytes);
+        let pool = MappedPool::from_fd(fd.try_clone().unwrap(), n_slots * slot_bytes).unwrap();
+        assert!(matches!(
+            rpc(
+                &stream,
+                &WireRequest::RegisterPool {
+                    pool_id: 1,
+                    kind: PoolKind::Memfd,
+                    byte_len: (n_slots * slot_bytes) as u64,
+                    ipc_handle: Vec::new(),
+                    slot_bytes: Some(slot_bytes as u32),
+                },
+                Some(fd.as_raw_fd()),
+            ),
+            WireResponse::Ok
+        ));
+
+        // Seed 2 blocks into session "s0" and write sentinel 0xA5 into destination slots 2..6.
+        let blk_data = vec![0x3Cu8; slot_bytes];
+        unsafe {
+            pool.scatter_slots_locked(&[0], slot_bytes, &blk_data)
+                .unwrap();
+            pool.scatter_slots_locked(&[1], slot_bytes, &blk_data)
+                .unwrap();
+        }
+        assert!(matches!(
+            rpc(
+                &stream,
+                &WireRequest::SparseAppendBlocks {
+                    session_id: "s0".into(),
+                    layer_id: 0,
+                    pool_id: 1,
+                    slot_ids: vec![0, 1],
+                    token_offset: 0,
+                    tokens_per_block: t_blk as u16,
+                    cache_salt: b"salt".to_vec(),
+                    model_digest: [0x11; 32],
+                },
+                None,
+            ),
+            WireResponse::SparseAppendAck {
+                blocks_indexed: 2,
+                ..
+            }
+        ));
+
+        let sentinel = vec![0xA5u8; slot_bytes];
+        for s in 2..6u32 {
+            unsafe {
+                pool.scatter_slots_locked(&[s], slot_bytes, &sentinel)
+                    .unwrap();
+            }
+        }
+        let q = vec![1.0f32; n_kv_heads * head_dim];
+
+        // 1. Overlapping destination slots across two queries in a batch must fail BEFORE any write.
+        let overlap_resp = rpc(
+            &stream,
+            &WireRequest::SparseQueryBlocksBatch {
+                queries: vec![
+                    shardiokv_core::SparseBatchQueryItem {
+                        session_id: "s0".into(),
+                        layer_id: 0,
+                        query: q.clone(),
+                        top_ub: 2,
+                        top_mid: 1,
+                        expand_lo: 0,
+                        expand_hi: 0,
+                        pool_id: 1,
+                        dst_slot_ids: vec![2, 3],
+                        cache_salt: b"salt".to_vec(),
+                        hint_blocks: vec![],
+                    },
+                    shardiokv_core::SparseBatchQueryItem {
+                        session_id: "s0".into(),
+                        layer_id: 0,
+                        query: q.clone(),
+                        top_ub: 2,
+                        top_mid: 1,
+                        expand_lo: 0,
+                        expand_hi: 0,
+                        pool_id: 1,
+                        dst_slot_ids: vec![3, 4],
+                        cache_salt: b"salt".to_vec(),
+                        hint_blocks: vec![],
+                    },
+                ],
+            },
+            None,
+        );
+        assert!(matches!(
+            overlap_resp,
+            WireResponse::Error { ref code, .. } if code == "overlapping_dst_slot"
+        ));
+        assert_eq!(pool.gather_slots(&[2], slot_bytes).unwrap(), sentinel);
+        assert_eq!(pool.gather_slots(&[3], slot_bytes).unwrap(), sentinel);
+
+        // 2. Late out-of-bounds slot in batch must reject BEFORE writing earlier query's slot 2.
+        let oob_resp = rpc(
+            &stream,
+            &WireRequest::SparseQueryBlocksBatch {
+                queries: vec![
+                    shardiokv_core::SparseBatchQueryItem {
+                        session_id: "s0".into(),
+                        layer_id: 0,
+                        query: q.clone(),
+                        top_ub: 1,
+                        top_mid: 0,
+                        expand_lo: 0,
+                        expand_hi: 0,
+                        pool_id: 1,
+                        dst_slot_ids: vec![2],
+                        cache_salt: b"salt".to_vec(),
+                        hint_blocks: vec![],
+                    },
+                    shardiokv_core::SparseBatchQueryItem {
+                        session_id: "s0".into(),
+                        layer_id: 0,
+                        query: q.clone(),
+                        top_ub: 1,
+                        top_mid: 0,
+                        expand_lo: 0,
+                        expand_hi: 0,
+                        pool_id: 1,
+                        dst_slot_ids: vec![99],
+                        cache_salt: b"salt".to_vec(),
+                        hint_blocks: vec![],
+                    },
+                ],
+            },
+            None,
+        );
+        assert!(matches!(
+            oob_resp,
+            WireResponse::Error { ref code, .. } if code == "scatter_failed"
+        ));
+        assert_eq!(pool.gather_slots(&[2], slot_bytes).unwrap(), sentinel);
+
+        // 3. Oversized batch count (> MAX_SPARSE_BATCH_QUERIES) rejected cleanly.
+        let too_many: Vec<_> = (0..(MAX_SPARSE_BATCH_QUERIES + 1))
+            .map(|_| shardiokv_core::SparseBatchQueryItem {
+                session_id: "s0".into(),
+                layer_id: 0,
+                query: q.clone(),
+                top_ub: 1,
+                top_mid: 0,
+                expand_lo: 0,
+                expand_hi: 0,
+                pool_id: 1,
+                dst_slot_ids: vec![2],
+                cache_salt: b"salt".to_vec(),
+                hint_blocks: vec![],
+            })
+            .collect();
+        let cap_resp = rpc(
+            &stream,
+            &WireRequest::SparseQueryBlocksBatch { queries: too_many },
+            None,
+        );
+        assert!(matches!(
+            cap_resp,
+            WireResponse::Error { ref code, .. } if code == "sparse_limit_exceeded"
+        ));
+
+        // 4. SparsePrefetchStart synchronously rejects duplicate dst slots.
+        let pf_dup = rpc(
+            &stream,
+            &WireRequest::SparsePrefetchStart {
+                prefetch_id: 77,
+                session_id: "s0".into(),
+                layer_id: 0,
+                query: q,
+                top_ub: 1,
+                top_mid: 0,
+                expand_lo: 0,
+                expand_hi: 0,
+                pool_id: 1,
+                dst_slot_ids: vec![2, 2],
+                cache_salt: b"salt".to_vec(),
+                hint_blocks: vec![],
+            },
+            None,
+        );
+        assert!(matches!(
+            pf_dup,
+            WireResponse::Error { ref code, .. } if code == "overlapping_dst_slot"
+        ));
+
+        // 5. Overlapping SparsePrefetchStart + SparseAppendBlocks must complete without deadlock.
+        let q_ok = vec![1.0f32; n_kv_heads * head_dim];
+        assert!(matches!(
+            rpc(
+                &stream,
+                &WireRequest::SparsePrefetchStart {
+                    prefetch_id: 78,
+                    session_id: "s0".into(),
+                    layer_id: 0,
+                    query: q_ok,
+                    top_ub: 2,
+                    top_mid: 1,
+                    expand_lo: 0,
+                    expand_hi: 0,
+                    pool_id: 1,
+                    dst_slot_ids: vec![4, 5],
+                    cache_salt: b"salt".to_vec(),
+                    hint_blocks: vec![],
+                },
+                None,
+            ),
+            WireResponse::Ok
+        ));
+        assert!(matches!(
+            rpc(
+                &stream,
+                &WireRequest::SparseAppendBlocks {
+                    session_id: "s1".into(),
+                    layer_id: 0,
+                    pool_id: 1,
+                    slot_ids: vec![0, 1],
+                    token_offset: 0,
+                    tokens_per_block: t_blk as u16,
+                    cache_salt: b"salt".to_vec(),
+                    model_digest: [0x11; 32],
+                },
+                None,
+            ),
+            WireResponse::SparseAppendAck {
+                blocks_indexed: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rpc(
+                &stream,
+                &WireRequest::SparsePrefetchWait {
+                    prefetch_id: 78,
+                    timeout_ms: 2000,
+                },
+                None,
+            ),
+            WireResponse::SparseQueryResult { .. }
         ));
 
         srv.stop();

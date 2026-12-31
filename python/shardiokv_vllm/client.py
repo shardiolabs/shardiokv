@@ -16,6 +16,7 @@ import os
 import socket
 import struct
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -368,6 +369,7 @@ class ShardioKvClient:
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(timeout_s)
         self.sock.connect(self.socket_path)
+        self._rpc_lock = threading.RLock()
         self._op_counter = 0
         self.supports_hex_keys = False
         self.supports_raw_fp8_load = False
@@ -375,29 +377,31 @@ class ShardioKvClient:
         self.max_ttl_secs: Optional[int] = None
 
     def _next_op_id(self) -> int:
-        self._op_counter += 1
-        return self._op_counter
+        with self._rpc_lock:
+            self._op_counter += 1
+            return self._op_counter
 
     def _rpc(self, req: Dict[str, Any], fd: Optional[int] = None) -> Dict[str, Any]:
         payload = json.dumps(req, separators=(",", ":"), allow_nan=False).encode("utf-8")
         framed = struct.pack("<I", len(payload)) + payload
-        try:
-            if fd is not None:
-                ancdata = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))]
-                sent = self.sock.sendmsg([framed], ancdata)
-                if sent < len(framed):
-                    self.sock.sendall(framed[sent:])
-            else:
-                self.sock.sendall(framed)
+        with self._rpc_lock:
+            try:
+                if fd is not None:
+                    ancdata = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))]
+                    sent = self.sock.sendmsg([framed], ancdata)
+                    if sent < len(framed):
+                        self.sock.sendall(framed[sent:])
+                else:
+                    self.sock.sendall(framed)
 
-            hdr = self._recv_exact(4)
-            (resp_len,) = struct.unpack("<I", hdr)
-            body = self._recv_exact(resp_len)
-        except Exception:
-            # Close the stream on any framing/timeout error so a late daemon reply can never
-            # be read as the response to a subsequent RPC on this connection.
-            self.close()
-            raise
+                hdr = self._recv_exact(4)
+                (resp_len,) = struct.unpack("<I", hdr)
+                body = self._recv_exact(resp_len)
+            except Exception:
+                # Close the stream on any framing/timeout error so a late daemon reply can never
+                # be read as the response to a subsequent RPC on this connection.
+                self.close()
+                raise
         resp = json.loads(body.decode("utf-8"))
         if resp.get("status") == "error":
             raise RuntimeError(f"shardiokv error [{resp.get('code')}]: {resp.get('message')}")
@@ -600,22 +604,37 @@ class ShardioKvClient:
         pool_id: int,
         dst_slot_ids: Sequence[int],
         cache_salt: bytes = b"",
+        hint_blocks: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
-        return self._rpc(
+        payload: Dict[str, Any] = {
+            "op": "sparse_query_blocks",
+            "session_id": session_id,
+            "layer_id": int(layer_id),
+            "query": [float(x) for x in query],
+            "top_ub": int(top_ub),
+            "top_mid": int(top_mid),
+            "expand_lo": int(expand_lo),
+            "expand_hi": int(expand_hi),
+            "pool_id": int(pool_id),
+            "dst_slot_ids": [int(s) for s in dst_slot_ids],
+            "cache_salt": list(cache_salt),
+        }
+        if hint_blocks:
+            payload["hint_blocks"] = [int(b) for b in hint_blocks]
+        return self._rpc(payload)
+
+    def sparse_query_blocks_batch(
+        self,
+        queries: Sequence[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Execute N sparse queries across concurrent requests in ONE UDS round-trip."""
+        resp = self._rpc(
             {
-                "op": "sparse_query_blocks",
-                "session_id": session_id,
-                "layer_id": int(layer_id),
-                "query": [float(x) for x in query],
-                "top_ub": int(top_ub),
-                "top_mid": int(top_mid),
-                "expand_lo": int(expand_lo),
-                "expand_hi": int(expand_hi),
-                "pool_id": int(pool_id),
-                "dst_slot_ids": [int(s) for s in dst_slot_ids],
-                "cache_salt": list(cache_salt),
+                "op": "sparse_query_blocks_batch",
+                "queries": list(queries),
             }
         )
+        return list(resp.get("results", []))
 
     def sparse_prefetch_start(
         self,
@@ -630,25 +649,27 @@ class ShardioKvClient:
         pool_id: int,
         dst_slot_ids: Sequence[int],
         cache_salt: bytes = b"",
+        hint_blocks: Optional[Sequence[int]] = None,
     ) -> int:
         """Fire-and-forget async 2-level Super-Box scan + parallel NVMe decode into `dst_slot_ids`."""
         prefetch_id = self._next_op_id()
-        self._rpc(
-            {
-                "op": "sparse_prefetch_start",
-                "prefetch_id": prefetch_id,
-                "session_id": session_id,
-                "layer_id": int(layer_id),
-                "query": [float(x) for x in query],
-                "top_ub": int(top_ub),
-                "top_mid": int(top_mid),
-                "expand_lo": int(expand_lo),
-                "expand_hi": int(expand_hi),
-                "pool_id": int(pool_id),
-                "dst_slot_ids": [int(s) for s in dst_slot_ids],
-                "cache_salt": list(cache_salt),
-            }
-        )
+        payload: Dict[str, Any] = {
+            "op": "sparse_prefetch_start",
+            "prefetch_id": prefetch_id,
+            "session_id": session_id,
+            "layer_id": int(layer_id),
+            "query": [float(x) for x in query],
+            "top_ub": int(top_ub),
+            "top_mid": int(top_mid),
+            "expand_lo": int(expand_lo),
+            "expand_hi": int(expand_hi),
+            "pool_id": int(pool_id),
+            "dst_slot_ids": [int(s) for s in dst_slot_ids],
+            "cache_salt": list(cache_salt),
+        }
+        if hint_blocks:
+            payload["hint_blocks"] = [int(b) for b in hint_blocks]
+        self._rpc(payload)
         return prefetch_id
 
     def sparse_prefetch_wait(self, prefetch_id: int, timeout_ms: int = 30000) -> Dict[str, Any]:
@@ -665,7 +686,8 @@ class ShardioKvClient:
         return self._rpc({"op": "metrics"})
 
     def close(self) -> None:
-        try:
-            self.sock.close()
-        except Exception:
-            pass
+        with self._rpc_lock:
+            try:
+                self.sock.close()
+            except Exception:
+                pass

@@ -230,6 +230,74 @@ pub struct DcBoxIndex {
 }
 
 impl DcBoxIndex {
+    #[inline]
+    fn vec_cap_for_len(len: usize) -> usize {
+        if len == 0 {
+            0
+        } else {
+            len.next_power_of_two().max(4)
+        }
+    }
+
+    /// Exact conservative total heap RAM bytes for a single head's `DcBoxIndex` holding `len`
+    /// leaf blocks of width `dim`, modeling Rust `Vec` power-of-two capacity growth (initial
+    /// capacity 4), leaf `bmin`/`bmax` `i8` buffers, Level-2 `SuperBoxEntry` `smin`/`smax` `f32`
+    /// buffers, and per-allocation allocator header overhead.
+    #[must_use]
+    pub fn ram_bytes_for_len(dim: usize, len: usize) -> Option<u64> {
+        if len == 0 {
+            return Some(0);
+        }
+        let entry_cap = Self::vec_cap_for_len(len);
+        let entries_vec = entry_cap
+            .checked_mul(std::mem::size_of::<DcBoxEntry>())?
+            .checked_add(16)?;
+        let leaf_bufs = dim.checked_mul(2)?.checked_add(32)?.checked_mul(len)?;
+
+        let n_sb = len.div_ceil(SUPER_BOX_GROUP);
+        let sb_cap = Self::vec_cap_for_len(n_sb);
+        let sb_vec = sb_cap
+            .checked_mul(std::mem::size_of::<SuperBoxEntry>())?
+            .checked_add(16)?;
+        let sb_bufs = dim.checked_mul(8)?.checked_add(32)?.checked_mul(n_sb)?;
+
+        let total = entries_vec
+            .checked_add(leaf_bufs)?
+            .checked_add(sb_vec)?
+            .checked_add(sb_bufs)?;
+        u64::try_from(total).ok()
+    }
+
+    /// Exact conservative RAM byte delta for adding `add_blocks` leaf blocks (each of width `dim`)
+    /// onto an index that currently holds `current_blocks` leaves. Telescopes cleanly so the sum
+    /// of incremental deltas equals `ram_bytes_for_len(dim, final_len)`.
+    #[must_use]
+    pub fn block_ram_delta(dim: usize, current_blocks: usize, add_blocks: usize) -> Option<u64> {
+        let before = Self::ram_bytes_for_len(dim, current_blocks)?;
+        let new_len = current_blocks.checked_add(add_blocks)?;
+        let after = Self::ram_bytes_for_len(dim, new_len)?;
+        Some(after.saturating_sub(before))
+    }
+
+    /// Actual resident heap bytes currently allocated by this `DcBoxIndex` (entries Vec capacity,
+    /// super_boxes Vec capacity, and all inner `bmin`/`bmax`/`smin`/`smax` buffers).
+    #[must_use]
+    pub fn actual_heap_bytes(&self) -> usize {
+        let entries_vec = self.entries.capacity() * std::mem::size_of::<DcBoxEntry>();
+        let leaf_bufs: usize = self
+            .entries
+            .iter()
+            .map(|e| e.bmin.capacity() + e.bmax.capacity())
+            .sum();
+        let sb_vec = self.super_boxes.capacity() * std::mem::size_of::<SuperBoxEntry>();
+        let sb_bufs: usize = self
+            .super_boxes
+            .iter()
+            .map(|s| (s.smin.capacity() + s.smax.capacity()) * std::mem::size_of::<f32>())
+            .sum();
+        entries_vec + leaf_bufs + sb_vec + sb_bufs
+    }
+
     pub fn new(dim: usize, block_size: usize) -> Result<Self, DcBoxError> {
         if dim == 0 || block_size == 0 {
             return Err(DcBoxError::ZeroDim);
@@ -292,6 +360,9 @@ impl DcBoxIndex {
         if self.entries.is_empty() || (top_ub == 0 && top_mid == 0) {
             return Ok(Vec::new());
         }
+        let n_entries = self.entries.len();
+        let top_ub = top_ub.min(n_entries);
+        let top_mid = top_mid.min(n_entries);
 
         let mut ub_scores: Vec<(usize, f32)> = self
             .entries
@@ -309,8 +380,9 @@ impl DcBoxIndex {
         ub_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         mid_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let mut selected = Vec::with_capacity(top_ub + top_mid);
-        let mut seen = vec![false; self.entries.len()];
+        let cap = top_ub.saturating_add(top_mid).min(n_entries);
+        let mut selected = Vec::with_capacity(cap);
+        let mut seen = vec![false; n_entries];
         for &(idx, _) in ub_scores.iter().take(top_ub) {
             if !seen[idx] {
                 seen[idx] = true;
@@ -357,10 +429,13 @@ impl DcBoxIndex {
         if self.entries.is_empty() || (top_ub == 0 && top_mid == 0) {
             return Ok((Vec::new(), 0));
         }
+        let n_entries = self.entries.len();
+        let top_ub = top_ub.min(n_entries);
+        let top_mid = top_mid.min(n_entries);
         // Small index or missing super-boxes: fall back directly to exhaustive leaf scan.
-        if self.entries.len() < 64 || self.super_boxes.is_empty() {
+        if n_entries < 64 || self.super_boxes.is_empty() {
             let sel = self.select_candidates_exhaustive(query, top_ub, top_mid)?;
-            return Ok((sel, self.entries.len()));
+            return Ok((sel, n_entries));
         }
 
         // 1. Score all Level-2 B=64 Super-Boxes (4x fewer boxes than leaves!).
@@ -422,7 +497,7 @@ impl DcBoxIndex {
         let mut best_mid: Vec<(usize, f32)> = Vec::with_capacity(top_mid.saturating_add(1));
         if top_mid > 0 {
             sb_mid.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let probe_sbs = (top_mid * 4).max(16).min(n_sb);
+            let probe_sbs = top_mid.saturating_mul(4).max(16).min(n_sb);
             for &(si, _) in sb_mid.iter().take(probe_sbs) {
                 opened_sb[si] = true;
             }
@@ -447,8 +522,9 @@ impl DcBoxIndex {
             }
         }
 
-        let mut selected = Vec::with_capacity(top_ub + top_mid);
-        let mut seen = vec![false; self.entries.len()];
+        let cap = top_ub.saturating_add(top_mid).min(n_entries);
+        let mut selected = Vec::with_capacity(cap);
+        let mut seen = vec![false; n_entries];
         for &(idx, _) in &best_ub {
             if !seen[idx] {
                 seen[idx] = true;

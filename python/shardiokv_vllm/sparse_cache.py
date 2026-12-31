@@ -27,6 +27,7 @@ import torch
 import torch.nn.functional as F
 
 from .hisparse_adapter import ShardioSparseOffloadClient
+from .lse_merge import merge_lse_2way, merge_lse_3way, sdpa_with_lse
 
 try:
     from transformers.cache_utils import Cache as _HfCache
@@ -46,6 +47,9 @@ class _SparseLayerBuf:
     sink_v: Optional[torch.Tensor] = None
     recent_k: Optional[torch.Tensor] = None  # [1, H, S_recent, D]
     recent_v: Optional[torch.Tensor] = None
+    recent_k_cap: Optional[torch.Tensor] = None  # pre-allocated rolling capacity buffer for zero-cat decode append
+    recent_v_cap: Optional[torch.Tensor] = None
+    recent_len: int = 0
     cold_k: Optional[torch.Tensor] = None  # [1, H, S_cold, D]
     cold_v: Optional[torch.Tensor] = None
     evicted_tokens: int = 0
@@ -85,6 +89,7 @@ class ShardioSparseCache(_HfCache):
         max_cold_blocks: int = 48,
         refresh_interval: int = 16,
         stagger_async_prefetch: bool = True,
+        cross_layer_hints: bool = False,
         cache_salt: bytes = b"",
     ) -> None:
         # Initialize HF Cache base safely across transformers 4.x and 5.x.
@@ -109,6 +114,7 @@ class ShardioSparseCache(_HfCache):
         self.max_cold_blocks = int(max_cold_blocks)
         self.refresh_interval = max(1, int(refresh_interval))
         self.stagger_async_prefetch = bool(stagger_async_prefetch)
+        self.cross_layer_hints = bool(cross_layer_hints)
         self.cache_salt = bytes(cache_salt)
 
         self._layers: Dict[int, _SparseLayerBuf] = {
@@ -163,12 +169,20 @@ class ShardioSparseCache(_HfCache):
         return self.num_hidden_layers
 
     def active_gpu_kv_bytes(self) -> int:
-        """Exact byte footprint of all KV tensors currently resident in GPU VRAM."""
+        """Exact byte footprint of all unique KV backing allocations resident in GPU VRAM."""
         total = 0
+        seen_storages: set[tuple[str, int]] = set()
         for lb in self._layers.values():
-            for t in (lb.sink_k, lb.sink_v, lb.recent_k, lb.recent_v, lb.cold_k, lb.cold_v):
-                if t is not None:
-                    total += t.numel() * t.element_size()
+            rec_k = lb.recent_k_cap if lb.recent_k_cap is not None else lb.recent_k
+            rec_v = lb.recent_v_cap if lb.recent_v_cap is not None else lb.recent_v
+            for t in (lb.sink_k, lb.sink_v, rec_k, rec_v, lb.cold_k, lb.cold_v):
+                if t is None:
+                    continue
+                st = t.untyped_storage()
+                key = (str(t.device), int(st.data_ptr()))
+                if key not in seen_storages:
+                    seen_storages.add(key)
+                    total += int(st.nbytes())
         return total
 
     def update(
@@ -190,15 +204,39 @@ class ShardioSparseCache(_HfCache):
             need = min(self.sink_tokens - sink_cur, new_len)
             add_k = rem_k[:, :, :need, :]
             add_v = rem_v[:, :, :need, :]
-            lb.sink_k = add_k if lb.sink_k is None else torch.cat([lb.sink_k, add_k], dim=2)
-            lb.sink_v = add_v if lb.sink_v is None else torch.cat([lb.sink_v, add_v], dim=2)
+            lb.sink_k = add_k.contiguous().clone() if lb.sink_k is None else torch.cat([lb.sink_k, add_k], dim=2)
+            lb.sink_v = add_v.contiguous().clone() if lb.sink_v is None else torch.cat([lb.sink_v, add_v], dim=2)
             rem_k = rem_k[:, :, need:, :]
             rem_v = rem_v[:, :, need:, :]
 
-        # 2. Append remainder to the hot recent window.
-        if rem_k.shape[2] > 0:
-            lb.recent_k = rem_k if lb.recent_k is None else torch.cat([lb.recent_k, rem_k], dim=2)
-            lb.recent_v = rem_v if lb.recent_v is None else torch.cat([lb.recent_v, rem_v], dim=2)
+        # 2. Append remainder to the hot recent window (zero-cat in-place append on decode!).
+        rem_len = int(rem_k.shape[2])
+        if rem_len > 0:
+            cap_needed = self.recent_window + 2 * self.block_size
+            if rem_len == 1 and lb.recent_k is not None:
+                # Lazily promote `recent_k` into a static rolling capacity buffer on decode so
+                # single-token appends do zero allocations and zero `torch.cat` copies.
+                cur_len = int(lb.recent_k.shape[2])
+                if lb.recent_k_cap is None or int(lb.recent_k_cap.shape[2]) < cur_len + 1:
+                    new_cap = max(cap_needed, cur_len + self.block_size)
+                    _, h, _, d = rem_k.shape
+                    lb.recent_k_cap = torch.empty((1, h, new_cap, d), dtype=rem_k.dtype, device=rem_k.device)
+                    lb.recent_v_cap = torch.empty((1, h, new_cap, d), dtype=rem_v.dtype, device=rem_v.device)
+                    lb.recent_k_cap[:, :, :cur_len, :].copy_(lb.recent_k)
+                    lb.recent_v_cap[:, :, :cur_len, :].copy_(lb.recent_v)
+                    lb.recent_len = cur_len
+                pos = lb.recent_len
+                lb.recent_k_cap[:, :, pos : pos + 1, :].copy_(rem_k)
+                lb.recent_v_cap[:, :, pos : pos + 1, :].copy_(rem_v)  # type: ignore[union-attr]
+                lb.recent_len = pos + 1
+                lb.recent_k = lb.recent_k_cap[:, :, : lb.recent_len, :]
+                lb.recent_v = lb.recent_v_cap[:, :, : lb.recent_len, :]  # type: ignore[union-attr]
+            else:
+                lb.recent_k_cap = None
+                lb.recent_v_cap = None
+                lb.recent_k = rem_k.contiguous().clone() if lb.recent_k is None else torch.cat([lb.recent_k, rem_k], dim=2)
+                lb.recent_v = rem_v.contiguous().clone() if lb.recent_v is None else torch.cat([lb.recent_v, rem_v], dim=2)
+                lb.recent_len = int(lb.recent_k.shape[2])
 
         lb.total_tokens += new_len
 
@@ -210,10 +248,25 @@ class ShardioSparseCache(_HfCache):
             n_evict_blocks = overflow // self.block_size
             evict_toks = n_evict_blocks * self.block_size
             if evict_toks > 0:
-                ev_k = lb.recent_k[:, :, :evict_toks, :]
-                ev_v = lb.recent_v[:, :, :evict_toks, :]
-                lb.recent_k = lb.recent_k[:, :, evict_toks:, :].contiguous()
-                lb.recent_v = lb.recent_v[:, :, evict_toks:, :].contiguous()
+                # Always `.clone()` before shifting the rolling capacity buffer: for `H_kv == 1`,
+                # `lb.recent_k[:, :, :evict_toks, :]` is already contiguous so `.contiguous()` alone
+                # would preserve an alias into `lb.recent_k_cap` and get overwritten by the shift.
+                ev_k = lb.recent_k[:, :, :evict_toks, :].contiguous().clone()
+                ev_v = lb.recent_v[:, :, :evict_toks, :].contiguous().clone()
+                rem_after = int(lb.recent_k.shape[2]) - evict_toks
+                if lb.recent_k_cap is not None and lb.recent_v_cap is not None:
+                    # Shift surviving recent tokens in-place inside the static rolling buffer.
+                    surv_k = lb.recent_k_cap[:, :, evict_toks : evict_toks + rem_after, :].clone()
+                    surv_v = lb.recent_v_cap[:, :, evict_toks : evict_toks + rem_after, :].clone()
+                    lb.recent_k_cap[:, :, :rem_after, :].copy_(surv_k)
+                    lb.recent_v_cap[:, :, :rem_after, :].copy_(surv_v)
+                    lb.recent_len = rem_after
+                    lb.recent_k = lb.recent_k_cap[:, :, :rem_after, :]
+                    lb.recent_v = lb.recent_v_cap[:, :, :rem_after, :]
+                else:
+                    lb.recent_k = lb.recent_k[:, :, evict_toks:, :].contiguous()
+                    lb.recent_v = lb.recent_v[:, :, evict_toks:, :].contiguous()
+                    lb.recent_len = rem_after
                 self._offload_blocks(lb, layer_idx, ev_k, ev_v, n_evict_blocks)
 
         return key_states, value_states
@@ -226,10 +279,13 @@ class ShardioSparseCache(_HfCache):
                 n_evict_blocks = overflow // self.block_size
                 evict_toks = n_evict_blocks * self.block_size
                 if evict_toks > 0:
-                    ev_k = lb.recent_k[:, :, :evict_toks, :]
-                    ev_v = lb.recent_v[:, :, :evict_toks, :]
+                    ev_k = lb.recent_k[:, :, :evict_toks, :].contiguous().clone()
+                    ev_v = lb.recent_v[:, :, :evict_toks, :].contiguous().clone()
+                    lb.recent_k_cap = None
+                    lb.recent_v_cap = None
                     lb.recent_k = lb.recent_k[:, :, evict_toks:, :].contiguous()
                     lb.recent_v = lb.recent_v[:, :, evict_toks:, :].contiguous()
+                    lb.recent_len = int(lb.recent_k.shape[2])
                     self._offload_blocks(lb, layer_idx, ev_k, ev_v, n_evict_blocks)
 
     def _offload_blocks(
@@ -293,6 +349,16 @@ class ShardioSparseCache(_HfCache):
         lb.cold_k = k_cold.contiguous()
         lb.cold_v = v_cold.contiguous()
 
+    def _scout_hint_blocks(self, layer_idx: int) -> List[int]:
+        if not self.cross_layer_hints or layer_idx <= 0:
+            return []
+        prev = self._layers.get(layer_idx - 1)
+        if prev is None or not prev.last_selected_blocks:
+            return []
+        # Share up to half of max_cold_blocks from the immediately preceding scout layer.
+        cap = max(1, self.max_cold_blocks // 2)
+        return list(prev.last_selected_blocks[:cap])
+
     def _refresh_cold_sync(
         self, lb: _SparseLayerBuf, layer_idx: int, q_probe: torch.Tensor, device: torch.device, dtype: torch.dtype
     ) -> None:
@@ -306,10 +372,62 @@ class ShardioSparseCache(_HfCache):
             expand_hi=self.expand_hi,
             max_blocks=self.max_cold_blocks,
             cache_salt=self.cache_salt,
+            hint_blocks=self._scout_hint_blocks(layer_idx),
             device=device,
         )
         self.total_queries += 1
         self._apply_loaded_blocks(lb, resp, loaded, dtype)
+
+    def step_decode_prefetch(
+        self,
+        *,
+        layer_idx: int,
+        query_states: torch.Tensor,  # [1, H_q, 1, D]
+        is_first_layer: Optional[bool] = None,
+    ) -> _SparseLayerBuf:
+        """Advance decode step counter and collect/launch staggered async cold prefetch."""
+        lb = self._layer(layer_idx)
+        if lb.evicted_tokens <= 0:
+            return lb
+        device = query_states.device
+        dtype = query_states.dtype
+        n_kv_heads = int(lb.sink_k.shape[1]) if lb.sink_k is not None else self.sparse.n_kv_heads
+        step_leader = (layer_idx == 0) if is_first_layer is None else bool(is_first_layer)
+        if step_leader:
+            self._decode_step += 1
+
+        if self.stagger_async_prefetch:
+            if lb.pending_prefetch_id is not None:
+                pid = lb.pending_prefetch_id
+                lb.pending_prefetch_id = None
+                resp, loaded = self.sparse.wait_prefetch_blocks(pid, device=device)
+                self._apply_loaded_blocks(lb, resp, loaded, dtype)
+            if lb.cold_k is None:
+                q_probe = self._build_kv_query(query_states, n_kv_heads)
+                self._refresh_cold_sync(lb, layer_idx, q_probe, device, dtype)
+            elif (self._decode_step + layer_idx) % self.refresh_interval == 0:
+                q_probe = self._build_kv_query(query_states, n_kv_heads)
+                if self.sparse.has_free_prefetch_bank():
+                    lb.pending_prefetch_id = self.sparse.start_prefetch(
+                        session_id=self.session_id,
+                        layer_id=layer_idx,
+                        query=q_probe,
+                        top_ub=self.top_ub,
+                        top_mid=self.top_mid,
+                        expand_lo=self.expand_lo,
+                        expand_hi=self.expand_hi,
+                        max_blocks=self.max_cold_blocks,
+                        cache_salt=self.cache_salt,
+                        hint_blocks=self._scout_hint_blocks(layer_idx),
+                    )
+                    self.total_async_prefetches += 1
+                else:
+                    self._refresh_cold_sync(lb, layer_idx, q_probe, device, dtype)
+        else:
+            if lb.cold_k is None or (self._decode_step % self.refresh_interval == 0):
+                q_probe = self._build_kv_query(query_states, n_kv_heads)
+                self._refresh_cold_sync(lb, layer_idx, q_probe, device, dtype)
+        return lb
 
     def attend(
         self,
@@ -366,6 +484,7 @@ class ShardioSparseCache(_HfCache):
                                 expand_hi=self.expand_hi,
                                 max_blocks=self.max_cold_blocks,
                                 cache_salt=self.cache_salt,
+                                hint_blocks=self._scout_hint_blocks(layer_idx),
                             )
                             self.total_async_prefetches += 1
                         else:
@@ -374,6 +493,39 @@ class ShardioSparseCache(_HfCache):
                     if lb.cold_k is None or (self._decode_step % self.refresh_interval == 0):
                         q_probe = self._build_kv_query(query_states, n_kv_heads)
                         self._refresh_cold_sync(lb, layer_idx, q_probe, device, dtype)
+
+        # Zero-cat multi-zone online-softmax LSE merge on decode (`q_len == 1`):
+        # keeps `[sink, cold, recent]` in disjoint GPU buffers without per-step `torch.cat`.
+        if q_len == 1:
+            zones: List[Tuple[torch.Tensor, torch.Tensor]] = []
+            if lb.sink_k is not None and lb.sink_k.shape[2] > 0:
+                zones.append((lb.sink_k, lb.sink_v))  # type: ignore[arg-type]
+            if lb.cold_k is not None and lb.cold_k.shape[2] > 0:
+                zones.append((lb.cold_k, lb.cold_v))  # type: ignore[arg-type]
+            if lb.recent_k is not None and lb.recent_k.shape[2] > 0:
+                zones.append((lb.recent_k, lb.recent_v))  # type: ignore[arg-type]
+            if len(zones) == 1:
+                zk, zv = zones[0]
+                n_rep = int(query_states.shape[1]) // int(zk.shape[1])
+                out = F.scaled_dot_product_attention(
+                    query_states,
+                    _repeat_kv(zk, n_rep),
+                    _repeat_kv(zv, n_rep),
+                    attn_mask=None,
+                    dropout_p=0.0,
+                    is_causal=False,
+                    scale=scaling,
+                )
+            elif len(zones) == 2:
+                o1, l1 = sdpa_with_lse(query_states, zones[0][0], zones[0][1], scale=scaling, is_causal=False)
+                o2, l2 = sdpa_with_lse(query_states, zones[1][0], zones[1][1], scale=scaling, is_causal=False)
+                out = merge_lse_2way(o1, l1, o2, l2)
+            else:
+                o1, l1 = sdpa_with_lse(query_states, zones[0][0], zones[0][1], scale=scaling, is_causal=False)
+                o2, l2 = sdpa_with_lse(query_states, zones[1][0], zones[1][1], scale=scaling, is_causal=False)
+                o3, l3 = sdpa_with_lse(query_states, zones[2][0], zones[2][1], scale=scaling, is_causal=False)
+                out = merge_lse_3way(o1, l1, o2, l2, o3, l3)
+            return out.transpose(1, 2).contiguous()
 
         k_parts: List[torch.Tensor] = []
         v_parts: List[torch.Tensor] = []
@@ -394,31 +546,26 @@ class ShardioSparseCache(_HfCache):
         k_exp = _repeat_kv(k_eff, n_rep)
         v_exp = _repeat_kv(v_eff, n_rep)
 
-        if q_len == 1:
+        s_eff = int(k_eff.shape[2])
+        past_len = s_eff - q_len
+        if past_len <= 0:
             out = F.scaled_dot_product_attention(
-                query_states, k_exp, v_exp, attn_mask=None, dropout_p=0.0, is_causal=False, scale=scaling
+                query_states, k_exp, v_exp, attn_mask=None, dropout_p=0.0, is_causal=True, scale=scaling
             )
         else:
-            s_eff = int(k_eff.shape[2])
-            past_len = s_eff - q_len
-            if past_len <= 0:
-                out = F.scaled_dot_product_attention(
-                    query_states, k_exp, v_exp, attn_mask=None, dropout_p=0.0, is_causal=True, scale=scaling
-                )
-            else:
-                mask = torch.ones((q_len, s_eff), dtype=torch.bool, device=device)
-                mask[:, past_len:] = torch.tril(
-                    torch.ones((q_len, q_len), dtype=torch.bool, device=device)
-                )
-                out = F.scaled_dot_product_attention(
-                    query_states,
-                    k_exp,
-                    v_exp,
-                    attn_mask=mask.unsqueeze(0).unsqueeze(0),
-                    dropout_p=0.0,
-                    is_causal=False,
-                    scale=scaling,
-                )
+            mask = torch.ones((q_len, s_eff), dtype=torch.bool, device=device)
+            mask[:, past_len:] = torch.tril(
+                torch.ones((q_len, q_len), dtype=torch.bool, device=device)
+            )
+            out = F.scaled_dot_product_attention(
+                query_states,
+                k_exp,
+                v_exp,
+                attn_mask=mask.unsqueeze(0).unsqueeze(0),
+                dropout_p=0.0,
+                is_causal=False,
+                scale=scaling,
+            )
 
         return out.transpose(1, 2).contiguous()
 
