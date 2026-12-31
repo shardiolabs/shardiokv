@@ -1,31 +1,34 @@
-"""Inline In-HBM TurboQuant (`turboquant35` 4.27x / `turboquant25` 5.82x) Triton Paged Kernels.
+"""Inline In-HBM TurboQuant (`turboquant35` 3.37x / `turboquant25` 5.82x) Triton Paged Kernels.
 
 Mathematical & systems properties exploited for high-throughput, CUDA-Graph-safe decode:
   1. Orthogonal 2-pass randomized Walsh-Hadamard rotation `R = H * diag(s2) * H * diag(s1)`
-     (`R^T R = I`) maps arbitrary QK-Norm / outlier Keys and Values into isotropic N(0, sigma^2).
-  2. Softmax-invariant per-layer rotated key centering (`K_rot - mu_rot`): subtracting a fixed
-     per-layer mean vector cancels out identically inside softmax during decode (zero extra KV
-     bytes, zero decode FLOPs) while removing 3x+ QK-Norm DC bias on early layers.
+     (`R^T R = I`) maps arbitrary QK-Norm / outlier Keys and Values into isotropic coordinates.
+  2. Stateless, immutable per-token quantization (`K6+V3` for `turboquant35`, `K3+V2` for
+     `turboquant25`) preserves high recall on QK-Norm / outlier early layers with zero runtime
+     centering state — guaranteeing bit-identical outputs across interleaved requests, restarts,
+     and cross-worker `ShardioKVConnector` prefix restoration.
   3. Fused single-launch Triton store kernel (`_tq_quantize_store_kernel`): computes scales,
-     Lloyd-Max quantizes (`K4+V3` for `turboquant35`, `K3+V2` for `turboquant25`), bit-packs,
-     and scatters directly into vLLM's uint8 paged KV pool with zero CPU syncs (CUDA-Graph safe).
+     quantizes, bit-packs, and scatters directly into vLLM's uint8 paged KV pool with zero CPU
+     syncs (CUDA-Graph safe).
   4. Block-tiled (`BLOCK_N=16`), GQA-head-shared Split-K Triton paged decode kernel
      (`_tq_paged_decode_splitk_kernel`): grid `(B * H_kv, NUM_SPLITS)` reads and unpacks each
      KV block ONCE across all `GQA_GROUP` query heads using BF16 TensorCore `tl.dot` with FP32
      post-scaling and FP32 accumulation, plus one inverse rotation matmul `O = O_rot @ R`.
 
 Per-(token, kv_head) packed byte layout inside vLLM's `[num_blocks, block_size, H_kv, slot_bytes]`
-uint8 KV cache (8-byte aligned for all power-of-2 head_dim D >= 64):
-  - `turboquant35` (`K4+V3`, D=128 -> 120 B vs 512 B BF16 = 4.27x; D=256 -> 232 B = 4.41x):
-      [0 .. D/2)               : K 4-bit Lloyd-Max nibbles (2 elems/byte)
-      [D/2 .. D/2 + 4)         : K FP32 scale
-      [D/2 + 4 .. 7*D/8 + 4)   : V 3-bit Lloyd-Max packed (8 elems -> 3 bytes, 3*D/8 bytes)
-      [7*D/8 + 4 .. 7*D/8 + 8) : V FP32 scale
+uint8 KV cache (4-byte FP32-scale aligned for all power-of-2 head_dim D >= 32, 8-byte aligned
+for D >= 64):
+  - `turboquant35` (`K6+V3`, D=128 -> 152 B vs 512 B BF16 = 3.37x; D=256 -> 296 B = 3.46x):
+      [0 .. D/2)                 : K 6-bit low nibbles (2 elems/byte)
+      [D/2 .. 3*D/4)             : K 6-bit high 2-bit crumbs (4 elems/byte; signed -31..+31 -> 0..62)
+      [3*D/4 .. 3*D/4 + 4)       : K FP32 scale (`max(|k_rot|) / 31.0`)
+      [3*D/4 + 4 .. 9*D/8 + 4)   : V 3-bit Lloyd-Max packed (8 elems -> 3 bytes, 3*D/8 bytes)
+      [9*D/8 + 4 .. 9*D/8 + 8)   : V FP32 scale (`rms(v_rot)`)
   - `turboquant25` (`K3+V2`, D=128 -> 88 B vs 512 B BF16 = 5.82x; D=256 -> 168 B = 6.10x):
-      [0 .. 3*D/8)             : K 3-bit Lloyd-Max packed (8 elems -> 3 bytes)
-      [3*D/8 .. 3*D/8 + 4)     : K FP32 scale
-      [3*D/8 + 4 .. 5*D/8 + 4) : V 2-bit Lloyd-Max packed (4 elems/byte)
-      [5*D/8 + 4 .. 5*D/8 + 8) : V FP32 scale
+      [0 .. 3*D/8)               : K 3-bit Lloyd-Max packed (8 elems -> 3 bytes)
+      [3*D/8 .. 3*D/8 + 4)       : K FP32 scale (`rms(k_rot)`)
+      [3*D/8 + 4 .. 5*D/8 + 4)   : V 2-bit Lloyd-Max packed (4 elems/byte)
+      [5*D/8 + 4 .. 5*D/8 + 8)   : V FP32 scale (`rms(v_rot)`)
 """
 
 from __future__ import annotations
@@ -117,14 +120,50 @@ def normalize_tq_mode(mode: str) -> str:
 
 
 def tq_slot_bytes(head_dim: int, mode: str) -> int:
-    """Exact packed byte size per `(token, kv_head)` slot (8-byte aligned)."""
+    """Exact packed byte size per `(token, kv_head)` slot (FP32-scale aligned for D >= 32)."""
     d = int(head_dim)
-    if d < 16 or (d & (d - 1)) != 0:
-        raise ValueError(f"TurboQuant head_dim must be a power of 2 >= 16, got {d}")
+    if d < 32 or (d & (d - 1)) != 0:
+        raise ValueError(f"TurboQuant head_dim must be a power of 2 >= 32, got {d}")
     m = normalize_tq_mode(mode)
     if m == "turboquant35":
-        return (7 * d) // 8 + 8
+        return (9 * d) // 8 + 8
     return (5 * d) // 8 + 8
+
+
+def _validate_tq_kv_cache(
+    kv_cache: torch.Tensor,
+    head_dim: int,
+    num_kv_heads: int,
+    mode: str,
+    *,
+    require_block_mult16: bool = False,
+) -> int:
+    """Validate paged TurboQuant KV cache dtype, alignment, head count, block size, and slot width."""
+    expected_slot_b = tq_slot_bytes(head_dim, mode)
+    if kv_cache.ndim != 4:
+        raise ValueError(
+            f"TurboQuant kv_cache must be 4D [num_blocks, block_size, H_kv, slot_bytes], got {tuple(kv_cache.shape)}"
+        )
+    if kv_cache.dtype != torch.uint8:
+        raise ValueError(f"TurboQuant kv_cache must be uint8, got {kv_cache.dtype}")
+    if kv_cache.shape[2] != num_kv_heads:
+        raise ValueError(
+            f"TurboQuant kv_cache num_kv_heads {kv_cache.shape[2]} != expected {num_kv_heads}"
+        )
+    if kv_cache.shape[3] != expected_slot_b:
+        raise ValueError(
+            f"TurboQuant kv_cache slot_bytes {kv_cache.shape[3]} != expected {expected_slot_b} for mode={mode}, head_dim={head_dim}"
+        )
+    if kv_cache.stride(3) != 1:
+        raise ValueError(
+            f"TurboQuant kv_cache last dimension must be contiguous (stride 1), got stride {kv_cache.stride(3)}"
+        )
+    block_size = int(kv_cache.shape[1])
+    if block_size <= 0 or (require_block_mult16 and (block_size % 16) != 0):
+        raise ValueError(
+            f"TurboQuant paged decode requires block_size to be a positive multiple of 16, got {block_size}"
+        )
+    return expected_slot_b
 
 
 def tq_compression_ratio(head_dim: int, mode: str) -> float:
@@ -218,13 +257,24 @@ def _quantize_pack_torch(
     packed = torch.empty((n, h_kv, slot_b), dtype=torch.uint8, device=dev)
 
     if mode == "turboquant35":
-        k_idx = torch.bucketize(k_normed, t4).to(torch.uint8)
+        # K: 6-bit symmetric uniform absmax quantization (-31..+31 -> 0..62), split into
+        # low nibbles [0..D/2) + high 2-bit crumbs [D/2..3*D/4) + FP32 scale.
+        k_scale = (k_rot.abs().amax(dim=-1) / 31.0).clamp_min(1e-6).contiguous()
+        k_q = torch.floor(k_rot / k_scale.unsqueeze(-1) + 0.5).clamp(-31.0, 31.0).to(torch.int32)
+        k_idx = (k_q + 31).to(torch.uint8)
         half_d = d // 2
-        packed[..., :half_d] = k_idx[..., 0::2] | (k_idx[..., 1::2] << 4)
-        packed[..., half_d : half_d + 4] = k_scale.view(torch.uint8).view(n, h_kv, 4)
+        q_d = d // 4
+        lo4 = k_idx & 0x0F
+        packed[..., :half_d] = lo4[..., 0::2] | (lo4[..., 1::2] << 4)
+        hi2 = ((k_idx >> 4) & 0x03).view(n, h_kv, q_d, 4)
+        packed[..., half_d : half_d + q_d] = (
+            hi2[..., 0] | (hi2[..., 1] << 2) | (hi2[..., 2] << 4) | (hi2[..., 3] << 6)
+        )
+        k_sc_off = half_d + q_d
+        packed[..., k_sc_off : k_sc_off + 4] = k_scale.view(torch.uint8).view(n, h_kv, 4)
 
         v_idx = torch.bucketize(v_normed, t3).to(torch.uint8)
-        v_off = half_d + 4
+        v_off = k_sc_off + 4
         v_len = (3 * d) // 8
         packed[..., v_off : v_off + v_len] = _pack_3bit_u8(v_idx)
         packed[..., v_off + v_len : v_off + v_len + 4] = v_scale.view(torch.uint8).view(n, h_kv, 4)
@@ -331,12 +381,26 @@ if _HAS_TRITON:
         )
 
         if IS_TQ35:
-            # K: 4-bit (2 elems/byte) -> D/2 bytes + FP32 k_scale
-            k_idx = _quant_4b(k_norm)
-            k_lo, k_hi = tl.split(tl.reshape(k_idx, [HEAD_DIM // 2, 2]))
+            # K: 6-bit symmetric uniform absmax (-31..+31 -> 0..62)
+            #    low nibbles [0..D/2) + high 2-bit crumbs [D/2..3*D/4) + FP32 scale
+            k_scale = tl.maximum(tl.max(tl.abs(k_vec), axis=0) / 31.0, 1e-6)
+            k_q = tl.minimum(tl.maximum(tl.floor(k_vec / k_scale + 0.5), -31.0), 31.0)
+            k_idx = (k_q + 31.0).to(tl.int32)
+
+            k_lo4 = k_idx & 0x0F
+            k_lo, k_hi = tl.split(tl.reshape(k_lo4, [HEAD_DIM // 2, 2]))
             k_bytes = (k_lo | (k_hi << 4)).to(tl.uint8)
             tl.store(base_ptr + tl.arange(0, HEAD_DIM // 2), k_bytes)
-            k_sc_off = HEAD_DIM // 2
+
+            k_hi2 = (k_idx >> 4) & 0x03
+            h_even, h_odd = tl.split(tl.reshape(k_hi2, [HEAD_DIM // 4, 2, 2]))
+            h0, h2 = tl.split(h_even)
+            h1, h3 = tl.split(h_odd)
+            k_hi_bytes = (h0 | (h1 << 2) | (h2 << 4) | (h3 << 6)).to(tl.uint8)
+            k_hi_off = HEAD_DIM // 2
+            tl.store(base_ptr + k_hi_off + tl.arange(0, HEAD_DIM // 4), k_hi_bytes)
+
+            k_sc_off = (3 * HEAD_DIM) // 4
             tl.store((base_ptr + k_sc_off).to(tl.pointer_type(tl.float32)), k_scale)
 
             # V: 3-bit (8 elems -> 3 bytes); tl.split splits the LAST axis (bit0 -> bit1 -> bit2).
@@ -505,8 +569,10 @@ if _HAS_TRITON:
         if IS_TQ35:
             k_byte_off = offs_d >> 1
             k_nib_shift = (offs_d & 1) * 4
-            k_sc_off = HEAD_DIM // 2
-            v_off = (HEAD_DIM // 2) + 4
+            k_hi_byte_off = (HEAD_DIM // 2) + (offs_d >> 2)
+            k_hi_shift = (offs_d & 3) * 2
+            k_sc_off = (3 * HEAD_DIM) // 4
+            v_off = k_sc_off + 4
             v_grp = offs_d >> 3
             v_lane = offs_d & 7
             v_b0_off = v_off + v_grp * 3
@@ -545,11 +611,17 @@ if _HAS_TRITON:
             )
 
             if IS_TQ35:
-                kb = tl.load(
+                kb_lo = tl.load(
                     row_base[:, None] + k_byte_off[None, :], mask=mask_n[:, None], other=0
                 ).to(tl.int32)
-                k_idx = (kb >> k_nib_shift[None, :]) & 0x0F
-                k_unit = _lut_4b(k_idx).to(tl.bfloat16)
+                kb_hi = tl.load(
+                    row_base[:, None] + k_hi_byte_off[None, :], mask=mask_n[:, None], other=0
+                ).to(tl.int32)
+                k_idx = ((kb_lo >> k_nib_shift[None, :]) & 0x0F) | (
+                    ((kb_hi >> k_hi_shift[None, :]) & 0x03) << 4
+                )
+                # Integers -31..+31 are bit-exact in bfloat16 (no LUT needed).
+                k_unit = (k_idx.to(tl.float32) - 31.0).to(tl.bfloat16)
 
                 vb0 = tl.load(
                     row_base[:, None] + v_b0_off[None, :], mask=mask_n[:, None], other=0
@@ -671,11 +743,14 @@ def tq_quantize_and_store_paged(
     kv_cache: torch.Tensor,     # [num_blocks, block_size, H_kv, slot_bytes] uint8
     slot_mapping: torch.Tensor, # [N] int64/int32 (-1 = padded/skip)
     mode: str = "turboquant35",
-    k_mean_rot: Optional[torch.Tensor] = None,  # Optional [1, H_kv, D] fp32 softmax-invariant key mean
+    k_mean_rot: Optional[torch.Tensor] = None,  # Optional immutable [1, H_kv, D] fp32 key mean
 ) -> None:
     """Rotate, TurboQuant-pack, and scatter `(key, value)` directly into vLLM's paged uint8 KV cache."""
     m = normalize_tq_mode(mode)
     n, h_kv, d = key.shape
+    if value.shape != key.shape:
+        raise ValueError(f"TurboQuant key shape {tuple(key.shape)} != value shape {tuple(value.shape)}")
+    _validate_tq_kv_cache(kv_cache, d, h_kv, m, require_block_mult16=False)
     if n == 0:
         return
     r_t, _r_inv = _cached_rotations(d, str(key.device), key.dtype)
@@ -736,20 +811,36 @@ def tq_dequantize_slots_rotated(
     """Unpack `[..., slot_bytes]` into rotated `(k_hat, v_hat)` FP32."""
     m = normalize_tq_mode(mode)
     d = int(head_dim)
+    expected_slot_b = tq_slot_bytes(d, m)
+    if packed.dtype != torch.uint8:
+        raise ValueError(f"TurboQuant packed slots must be uint8, got {packed.dtype}")
+    if packed.shape[-1] != expected_slot_b:
+        raise ValueError(
+            f"TurboQuant packed width {packed.shape[-1]} != expected {expected_slot_b} for mode={m}, head_dim={d}"
+        )
     lead_shape = packed.shape[:-1]
     dev = packed.device
     c4, _t4, c3, _t3, c2, _t2 = _cached_centroids(str(dev))
 
     if m == "turboquant35":
         half_d = d // 2
-        k_bytes = packed[..., :half_d]
-        lo_nib = k_bytes & 0x0F
-        hi_nib = (k_bytes >> 4) & 0x0F
-        k_idx = torch.stack([lo_nib, hi_nib], dim=-1).reshape(*lead_shape, d).long()
-        k_scale = packed[..., half_d : half_d + 4].contiguous().view(torch.float32)
-        k_hat = c4[k_idx] * k_scale
+        q_d = d // 4
+        k_lo_bytes = packed[..., :half_d]
+        lo_nib = k_lo_bytes & 0x0F
+        hi_nib = (k_lo_bytes >> 4) & 0x0F
+        k_lo4 = torch.stack([lo_nib, hi_nib], dim=-1).reshape(*lead_shape, d).to(torch.int32)
+        k_hi_bytes = packed[..., half_d : half_d + q_d]
+        k_hi2 = (
+            torch.stack([(k_hi_bytes >> (2 * j)) & 0x03 for j in range(4)], dim=-1)
+            .reshape(*lead_shape, d)
+            .to(torch.int32)
+        )
+        k_q = ((k_lo4 | (k_hi2 << 4)) - 31).to(torch.float32)
+        k_sc_off = half_d + q_d
+        k_scale = packed[..., k_sc_off : k_sc_off + 4].contiguous().view(torch.float32)
+        k_hat = k_q * k_scale
 
-        v_off = half_d + 4
+        v_off = k_sc_off + 4
         v_len = (3 * d) // 8
         v_b = packed[..., v_off : v_off + v_len].reshape(*lead_shape, d // 8, 3).to(torch.int32)
         acc = v_b[..., 0] | (v_b[..., 1] << 8) | (v_b[..., 2] << 16)
@@ -799,6 +890,11 @@ def tq_paged_decode_attention(
     m = normalize_tq_mode(mode)
     b, h_q, d = query.shape
     _num_blocks, block_size, h_kv, _slot_b = kv_cache.shape
+    if h_kv <= 0 or h_q <= 0 or (h_q % h_kv) != 0:
+        raise ValueError(f"TurboQuant decode requires num_heads ({h_q}) divisible by num_kv_heads ({h_kv})")
+    _validate_tq_kv_cache(
+        kv_cache, d, h_kv, m, require_block_mult16=bool(_HAS_TRITON and query.is_cuda)
+    )
     if b == 0:
         return torch.empty_like(query)
 
@@ -944,12 +1040,22 @@ def tq_paged_prefill_with_history(
 
     m = normalize_tq_mode(mode)
     _num_blocks, block_size, h_kv, slot_b = kv_cache.shape
+    if h_kv <= 0 or h_q <= 0 or (h_q % h_kv) != 0:
+        raise ValueError(f"TurboQuant prefill requires num_heads ({h_q}) divisible by num_kv_heads ({h_kv})")
+    _validate_tq_kv_cache(kv_cache, d, h_kv, m, require_block_mult16=False)
     gqa = h_q // h_kv
     r_t, r_inv = _cached_rotations(d, str(query.device), query.dtype)
 
-    out_cur, lse_cur = sdpa_with_lse(q_bh, k_bh, v_bh, scale=scale, is_causal=True)
+    out_cur, lse_cur = sdpa_with_lse(
+        q_bh,
+        k_bh,
+        v_bh,
+        scale=scale,
+        is_causal=True,
+        sliding_window=(sw if sw > 0 else None),
+    )
 
-    win_start = max(0, past_len - sw) if sw > 0 else 0
+    win_start = max(0, past_len - sw + 1) if sw > 0 else 0
     if past_len <= win_start:
         return out_cur[0].transpose(0, 1).contiguous()
 

@@ -246,6 +246,30 @@ impl Default for SparseRunOpts {
     }
 }
 
+fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+    let prefix = format!("{flag}=");
+    for (idx, arg) in argv.iter().enumerate() {
+        if arg == flag {
+            return argv.get(idx + 1).map(String::as_str);
+        }
+        if let Some(rest) = arg.strip_prefix(&prefix) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn validate_inline_kv_backend(argv: &[String]) -> Result<(), String> {
+    if let Some(val) = flag_value(argv, "--attention-backend")
+        && !val.eq_ignore_ascii_case("CUSTOM")
+    {
+        return Err(format!(
+            "--inline-kv requires --attention-backend CUSTOM, but command specifies --attention-backend {val}"
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_injection_plan(
     engine: EngineKind,
@@ -527,6 +551,7 @@ pub(crate) fn run_wrapper(args: &[String]) {
     let mut codec_explicit = false;
     let mut codec = CodecId::TurboQuant35;
     let mut sparse = SparseRunOpts::default();
+    let mut sparse_ram_mib_explicit = false;
     let mut l1_mib: u64 = 1024;
     let mut per_salt_mib: Option<u64> = None;
     let mut l2_dir: Option<PathBuf> = None;
@@ -600,7 +625,22 @@ pub(crate) fn run_wrapper(args: &[String]) {
             "--sparse-cross-layer-hints" => sparse.cross_layer_hints = true,
             "--sparse-ram-mib" => {
                 i += 1;
-                sparse.ram_mib = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let Some(raw) = args.get(i) else {
+                    eprintln!(
+                        "shardiokv run: --sparse-ram-mib requires a non-negative integer MiB value"
+                    );
+                    std::process::exit(2);
+                };
+                let parsed: u64 = raw.parse().unwrap_or_else(|_| {
+                    eprintln!("shardiokv run: invalid --sparse-ram-mib value {raw:?}");
+                    std::process::exit(2);
+                });
+                if parsed.checked_mul(1024 * 1024).is_none() {
+                    eprintln!("shardiokv run: --sparse-ram-mib value {parsed} overflows bytes");
+                    std::process::exit(2);
+                }
+                sparse.ram_mib = parsed;
+                sparse_ram_mib_explicit = true;
             }
             "--inline-kv" => {
                 i += 1;
@@ -903,16 +943,32 @@ pub(crate) fn run_wrapper(args: &[String]) {
         eprintln!("shardiokv run: --sparse-cross-layer-hints requires --sparse");
         std::process::exit(2);
     }
+    if sparse_ram_mib_explicit && !sparse.enabled {
+        eprintln!("shardiokv run: --sparse-ram-mib requires --sparse");
+        std::process::exit(2);
+    }
+    if sparse_ram_mib_explicit && attach {
+        eprintln!(
+            "shardiokv run: --sparse-ram-mib configures the managed daemon and cannot be used with --attach"
+        );
+        std::process::exit(2);
+    }
     if sparse.enabled && sparse.inline_kv.is_some() {
         eprintln!("shardiokv run: --sparse and --inline-kv are mutually exclusive");
         std::process::exit(2);
     }
-    if sparse.inline_kv.is_some() && engine != EngineKind::Vllm {
-        eprintln!(
-            "shardiokv run: --inline-kv is currently supported for vLLM (detected engine: {})",
-            engine.as_str()
-        );
-        std::process::exit(2);
+    if sparse.inline_kv.is_some() {
+        if engine != EngineKind::Vllm {
+            eprintln!(
+                "shardiokv run: --inline-kv is currently supported for vLLM (detected engine: {})",
+                engine.as_str()
+            );
+            std::process::exit(2);
+        }
+        if let Err(e) = validate_inline_kv_backend(child_cmd) {
+            eprintln!("shardiokv run: {e}");
+            std::process::exit(2);
+        }
     }
     if sparse.enabled && engine != EngineKind::Vllm {
         eprintln!(
@@ -1099,7 +1155,13 @@ pub(crate) fn run_wrapper(args: &[String]) {
             l2_dir,
             l2_max_bytes: l2_max_mib.map(|m| m * 1024 * 1024),
             l2_durable,
-            sparse_ram_tier_bytes: sparse.ram_mib * 1024 * 1024,
+            sparse_ram_tier_bytes: sparse.ram_mib.checked_mul(1024 * 1024).unwrap_or_else(|| {
+                eprintln!(
+                    "shardiokv run: --sparse-ram-mib value {} overflows bytes",
+                    sparse.ram_mib
+                );
+                std::process::exit(2);
+            }),
             retention,
             max_ttl: effective_max_ttl,
             allow_swap,
@@ -1381,6 +1443,35 @@ mod tests {
             tq.extra_env
                 .iter()
                 .any(|(k, v)| k == "SHARDIOKV_INLINE_KV" && v == "turboquant35")
+        );
+
+        // Conflicting --attention-backend with --inline-kv is rejected; CUSTOM is accepted.
+        assert!(validate_inline_kv_backend(&["vllm".into(), "serve".into(), "m".into()]).is_ok());
+        assert!(
+            validate_inline_kv_backend(&[
+                "vllm".into(),
+                "serve".into(),
+                "--attention-backend".into(),
+                "CUSTOM".into(),
+            ])
+            .is_ok()
+        );
+        assert!(
+            validate_inline_kv_backend(&[
+                "vllm".into(),
+                "serve".into(),
+                "--attention-backend".into(),
+                "FLASH_ATTN".into(),
+            ])
+            .is_err()
+        );
+        assert!(
+            validate_inline_kv_backend(&[
+                "vllm".into(),
+                "serve".into(),
+                "--attention-backend=TRITON_ATTN".into(),
+            ])
+            .is_err()
         );
     }
 }

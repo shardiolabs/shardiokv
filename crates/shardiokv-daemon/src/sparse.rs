@@ -6,10 +6,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rayon::prelude::*;
@@ -39,7 +38,7 @@ struct StoredSparseBlock {
     codec: CodecId,
     raw_bytes: usize,
     comp_bytes: u64,
-    payload: Option<Vec<u8>>,
+    payload: Option<Arc<[u8]>>,
     disk_offset: u64,
     disk_len: usize,
 }
@@ -66,7 +65,7 @@ pub struct SparseDecodeJob {
     token_offset: u32,
     codec: CodecId,
     raw_bytes: usize,
-    payload: Option<Vec<u8>>,
+    payload: Option<Arc<[u8]>>,
     segment_file: Option<Arc<File>>,
     disk_offset: u64,
     disk_len: usize,
@@ -78,6 +77,7 @@ pub struct SparseQueryPlan {
     pub selected_blocks: Vec<u32>,
     pub token_spans: Vec<(u32, u32)>,
     pub jobs: Vec<SparseDecodeJob>,
+    pub planned_decoded_bytes: usize,
     pub head_dim: usize,
     pub n_kv_heads: usize,
 }
@@ -103,7 +103,7 @@ pub fn execute_sparse_decode_plan(
         .into_par_iter()
         .map(|job| {
             let payload = if let Some(buf) = job.payload {
-                buf
+                buf.to_vec()
             } else if let Some(file) = &job.segment_file {
                 let mut bytes = vec![0u8; job.disk_len];
                 file.read_exact_at(&mut bytes, job.disk_offset)
@@ -155,6 +155,9 @@ pub struct SparseSessionStore {
     salt_used_bytes: HashMap<[u8; 32], u64>,
     lru_order: VecDeque<SparseLayerKey>,
     layers: HashMap<SparseLayerKey, SparseLayerState>,
+    next_segment_gen: u64,
+    #[cfg(test)]
+    fail_next_segment_write: bool,
 }
 
 impl SparseSessionStore {
@@ -193,6 +196,9 @@ impl SparseSessionStore {
             salt_used_bytes: HashMap::new(),
             lru_order: VecDeque::new(),
             layers: HashMap::new(),
+            next_segment_gen: 0,
+            #[cfg(test)]
+            fail_next_segment_write: false,
         }
     }
 
@@ -279,31 +285,36 @@ impl SparseSessionStore {
 
         let batch_comp_bytes: u64 = prepared
             .iter()
-            .map(|p| p.encoded.payload.len() as u64)
-            .sum();
-        let index_overhead_bytes: u64 =
-            (prepared.len() as u64) * ((2 * dim + 32 * eff_n_kv_heads) as u64);
-        // Keep compressed blocks in L1 host RAM when no L2 disk dir is configured OR when an
-        // explicit L1-RAM-first sparse tier (`ram_tier_bytes > 0`) still has headroom.
-        let keep_in_ram = self.l2_dir.is_none()
-            || (self.ram_tier_bytes > 0
-                && self.used_ram_bytes + index_overhead_bytes + batch_comp_bytes
-                    <= self.ram_tier_bytes);
-        let batch_ram_bytes = if keep_in_ram {
-            batch_comp_bytes + index_overhead_bytes
-        } else {
-            index_overhead_bytes
-        };
-        let batch_disk_bytes = if keep_in_ram { 0 } else { batch_comp_bytes };
+            .try_fold(0u64, |acc, p| {
+                acc.checked_add(p.encoded.payload.len() as u64)
+            })
+            .ok_or_else(|| CodecError::Backend("sparse batch size overflow".into()))?;
+        let per_blk_index = (2usize
+            .checked_mul(dim)
+            .and_then(|v| {
+                32usize
+                    .checked_mul(eff_n_kv_heads)
+                    .and_then(|h| v.checked_add(h))
+            })
+            .ok_or_else(|| CodecError::Backend("sparse index size overflow".into()))?)
+            as u64;
+        let index_overhead_bytes: u64 = (prepared.len() as u64)
+            .checked_mul(per_blk_index)
+            .ok_or_else(|| CodecError::Backend("sparse index overhead overflow".into()))?;
 
-        // Enforce per-salt quota and global RAM/disk budgets by evicting oldest other layers.
+        // Enforce per-salt quota first (strictly reject if only the current layer remains).
         if let Some(quota) = self.per_salt_quota_bytes {
             if batch_comp_bytes > quota {
                 return Err(CodecError::Backend(format!(
                     "sparse batch {batch_comp_bytes} exceeds per-salt quota {quota}"
                 )));
             }
-            while self.salt_used_bytes.get(&salt_hash).copied().unwrap_or(0) + batch_comp_bytes
+            while self
+                .salt_used_bytes
+                .get(&salt_hash)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(batch_comp_bytes)
                 > quota
             {
                 let Some(victim) = self.find_oldest_for_salt(salt_hash, &skey) else {
@@ -314,58 +325,97 @@ impl SparseSessionStore {
                 self.remove_layer(&victim);
             }
         }
-        while self.used_ram_bytes + batch_ram_bytes > self.max_ram_bytes {
-            let Some(victim) = self.find_oldest_other(&skey) else {
-                break;
-            };
-            self.remove_layer(&victim);
-        }
-        if let Some(max_disk) = self.max_disk_bytes {
-            if batch_disk_bytes > max_disk {
-                return Err(CodecError::Backend(format!(
-                    "sparse batch {batch_disk_bytes} exceeds l2_max_bytes {max_disk}"
-                )));
-            }
-            while self.used_disk_bytes + batch_disk_bytes > max_disk {
-                let Some(victim) = self.find_oldest_other(&skey) else {
-                    break;
-                };
-                self.remove_layer(&victim);
-            }
-        }
 
-        // Hash `session_id` with BLAKE3 so untrusted session IDs can never traverse paths.
-        let sess_digest = blake3::hash(session_id.as_bytes()).to_hex();
-        let sess_prefix = &sess_digest[..16];
+        // Choose RAM vs L2 disk placement, evicting victims that release the constrained
+        // resource, recomputing placement after eviction, and rejecting admission if a hard
+        // limit would still be exceeded.
+        let keep_in_ram = self.admit_batch_tier(&skey, index_overhead_bytes, batch_comp_bytes)?;
 
-        let is_new = !self.layers.contains_key(&skey);
-        if is_new {
-            let (segment_path, segment_file) = if !keep_in_ram && let Some(dir) = &self.l2_dir {
-                let sdir = dir.join(format!("sparse_{:02x}{:02x}", salt_hash[0], salt_hash[1]));
-                fs::create_dir_all(&sdir).map_err(|e| CodecError::Backend(e.to_string()))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&sdir, fs::Permissions::from_mode(0o700));
-                }
-                let seg_p = sdir.join(format!("{sess_prefix}_l{layer_id}.sseg"));
-                let f = OpenOptions::new()
-                    .create(true)
-                    .read(true)
-                    .write(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&seg_p)
-                    .map_err(|e| CodecError::Backend(e.to_string()))?;
-                (Some(seg_p), Some(Arc::new(f)))
+        // Stage the segment file creation and disk write BEFORE committing any metadata,
+        // index entries, or accounting counters so write failures leave state untouched.
+        let use_disk = !keep_in_ram && self.l2_dir.is_some();
+        let existing_seg_file = self
+            .layers
+            .get(&skey)
+            .and_then(|st| st.segment_file.clone());
+        let batch_start_offset = self.layers.get(&skey).map_or(0, |st| st.segment_write_pos);
+
+        let mut newly_created_seg: Option<(PathBuf, Arc<File>)> = None;
+        let active_seg_file = if use_disk {
+            if let Some(f) = existing_seg_file {
+                Some(f)
             } else {
-                (None, None)
-            };
+                let dir = self.l2_dir.as_ref().expect("l2_dir checked");
+                let seg_gen = self.next_segment_gen;
+                self.next_segment_gen = self.next_segment_gen.wrapping_add(1);
+                let (seg_p, seg_f) =
+                    create_sparse_segment(dir, salt_hash, session_id, layer_id, seg_gen)?;
+                let arc_f = Arc::new(seg_f);
+                newly_created_seg = Some((seg_p, Arc::clone(&arc_f)));
+                Some(arc_f)
+            }
+        } else {
+            None
+        };
 
+        let mut packed_write = if use_disk {
+            Vec::with_capacity(batch_comp_bytes as usize)
+        } else {
+            Vec::new()
+        };
+        let mut staged_offsets: Vec<(u64, usize)> = Vec::with_capacity(prepared.len());
+        if use_disk {
+            for p in &prepared {
+                let off = batch_start_offset
+                    .checked_add(packed_write.len() as u64)
+                    .ok_or_else(|| CodecError::Backend("sparse segment offset overflow".into()))?;
+                let len = p.encoded.payload.len();
+                packed_write.extend_from_slice(&p.encoded.payload);
+                staged_offsets.push((off, len));
+            }
+            if let Some(ref seg_file) = active_seg_file
+                && !packed_write.is_empty()
+            {
+                let write_res: std::io::Result<()> = {
+                    #[cfg(test)]
+                    if self.fail_next_segment_write {
+                        self.fail_next_segment_write = false;
+                        Err(std::io::Error::other(
+                            "injected sparse segment write failure",
+                        ))
+                    } else {
+                        seg_file.write_all_at(&packed_write, batch_start_offset)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        seg_file.write_all_at(&packed_write, batch_start_offset)
+                    }
+                };
+                if let Err(e) = write_res {
+                    let _ = seg_file.set_len(batch_start_offset);
+                    if let Some((seg_p, seg_arc)) = newly_created_seg.take() {
+                        drop(seg_arc);
+                        let _ = fs::remove_file(seg_p);
+                    }
+                    return Err(CodecError::Backend(e.to_string()));
+                }
+                fadvise_dontneed_range(
+                    seg_file.as_raw_fd(),
+                    batch_start_offset,
+                    packed_write.len() as u64,
+                );
+            }
+        }
+
+        // Write succeeded (or RAM-only): now commit layer state, indices, blocks, and counters.
+        if !self.layers.contains_key(&skey) {
             let head_indices = (0..eff_n_kv_heads)
                 .map(|_| DcBoxIndex::new(eff_head_dim, t_blk).expect("non-zero head_dim/block"))
                 .collect();
-
+            let (segment_path, segment_file) = match newly_created_seg.take() {
+                Some((p, f)) => (Some(p), Some(f)),
+                None => (None, None),
+            };
             self.layers.insert(
                 skey.clone(),
                 SparseLayerState {
@@ -389,49 +439,26 @@ impl SparseSessionStore {
         }
 
         let state = self.layers.get_mut(&skey).expect("just inserted");
-        // Lazily open the `.sseg` spillover segment when an L1-RAM-first layer first overflows into NVMe.
-        if !keep_in_ram
-            && state.segment_file.is_none()
-            && let Some(dir) = &self.l2_dir
-        {
-            let sdir = dir.join(format!("sparse_{:02x}{:02x}", salt_hash[0], salt_hash[1]));
-            fs::create_dir_all(&sdir).map_err(|e| CodecError::Backend(e.to_string()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&sdir, fs::Permissions::from_mode(0o700));
-            }
-            let seg_p = sdir.join(format!("{sess_prefix}_l{layer_id}.sseg"));
-            let f = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&seg_p)
-                .map_err(|e| CodecError::Backend(e.to_string()))?;
+        if let Some((seg_p, seg_f)) = newly_created_seg.take() {
             state.segment_path = Some(seg_p);
-            state.segment_file = Some(Arc::new(f));
+            state.segment_file = Some(seg_f);
         }
+        if use_disk {
+            state.segment_write_pos = batch_start_offset + packed_write.len() as u64;
+        }
+
         let mut total_raw = 0u64;
         let mut total_comp = 0u64;
         let mut indexed = 0u32;
 
-        // If spilling to L2 NVMe, pack the entire batch into ONE contiguous write to the layer's
-        // segment file and immediately advise the kernel `POSIX_FADV_DONTNEED` (0 permanent page cache).
-        let use_disk = !keep_in_ram && state.segment_file.is_some();
-        let batch_start_offset = state.segment_write_pos;
-        let mut packed_write = if use_disk {
-            Vec::with_capacity(batch_comp_bytes as usize)
-        } else {
-            Vec::new()
-        };
-
-        for PreparedSparseBlock {
-            tok_off,
-            per_head_keys,
-            encoded,
-        } in prepared
+        for (
+            idx_in_batch,
+            PreparedSparseBlock {
+                tok_off,
+                per_head_keys,
+                encoded,
+            },
+        ) in prepared.into_iter().enumerate()
         {
             for (h_idx, hk) in per_head_keys.iter().enumerate() {
                 state.head_indices[h_idx]
@@ -444,16 +471,13 @@ impl SparseSessionStore {
             total_comp += comp_len;
 
             let (payload, disk_offset, disk_len) = if use_disk {
-                let off = batch_start_offset + packed_write.len() as u64;
-                let len = encoded.payload.len();
-                packed_write.extend_from_slice(&encoded.payload);
+                let (off, len) = staged_offsets[idx_in_batch];
                 (None, off, len)
             } else {
-                (Some(encoded.payload), 0, 0)
+                (Some(Arc::<[u8]>::from(encoded.payload)), 0, 0)
             };
 
-            let blk_ram = (2 * dim + 32 * eff_n_kv_heads) as u64
-                + if payload.is_some() { comp_len } else { 0 };
+            let blk_ram = per_blk_index + if payload.is_some() { comp_len } else { 0 };
             let blk_disk = if use_disk { comp_len } else { 0 };
             state.ram_bytes += blk_ram;
             state.disk_bytes += blk_disk;
@@ -477,19 +501,101 @@ impl SparseSessionStore {
             indexed += 1;
         }
 
-        if let Some(ref seg_file) = state.segment_file
-            && !packed_write.is_empty()
-        {
-            let write_len = packed_write.len() as u64;
-            let mut f_ref = seg_file.as_ref();
-            f_ref
-                .write_all(&packed_write)
-                .map_err(|e| CodecError::Backend(e.to_string()))?;
-            fadvise_dontneed_range(seg_file.as_raw_fd(), batch_start_offset, write_len);
-            state.segment_write_pos += write_len;
+        Ok((indexed, total_raw, total_comp))
+    }
+
+    fn admit_batch_tier(
+        &mut self,
+        skey: &SparseLayerKey,
+        index_overhead_bytes: u64,
+        batch_comp_bytes: u64,
+    ) -> Result<bool, CodecError> {
+        let full_ram_need = index_overhead_bytes
+            .checked_add(batch_comp_bytes)
+            .ok_or_else(|| CodecError::Backend("sparse RAM accounting overflow".into()))?;
+
+        // RAM-only mode (no L2 directory configured).
+        if self.l2_dir.is_none() {
+            if full_ram_need > self.max_ram_bytes {
+                return Err(CodecError::Backend(format!(
+                    "sparse batch RAM {full_ram_need} exceeds max_ram_bytes {}",
+                    self.max_ram_bytes
+                )));
+            }
+            while self.used_ram_bytes.saturating_add(full_ram_need) > self.max_ram_bytes {
+                let Some(victim) = self.find_oldest_other_with_ram(skey) else {
+                    return Err(CodecError::Backend(format!(
+                        "sparse store exceeds max_ram_bytes {}",
+                        self.max_ram_bytes
+                    )));
+                };
+                self.remove_layer(&victim);
+            }
+            return Ok(true);
         }
 
-        Ok((indexed, total_raw, total_comp))
+        let ram_cap = self.ram_tier_bytes.min(self.max_ram_bytes);
+
+        // Fast path: L1-RAM-first tier is enabled and already has headroom.
+        if ram_cap > 0 && self.used_ram_bytes.saturating_add(full_ram_need) <= ram_cap {
+            return Ok(true);
+        }
+
+        // Otherwise attempt L2 disk placement; first ensure index metadata fits in RAM.
+        if index_overhead_bytes > self.max_ram_bytes {
+            return Err(CodecError::Backend(format!(
+                "sparse index overhead {index_overhead_bytes} exceeds max_ram_bytes {}",
+                self.max_ram_bytes
+            )));
+        }
+        while self.used_ram_bytes.saturating_add(index_overhead_bytes) > self.max_ram_bytes {
+            let Some(victim) = self.find_oldest_other_with_ram(skey) else {
+                return Err(CodecError::Backend(format!(
+                    "sparse store exceeds max_ram_bytes {}",
+                    self.max_ram_bytes
+                )));
+            };
+            self.remove_layer(&victim);
+        }
+
+        // Recompute whether RAM placement became possible after RAM eviction.
+        if ram_cap > 0 && self.used_ram_bytes.saturating_add(full_ram_need) <= ram_cap {
+            return Ok(true);
+        }
+
+        if let Some(max_disk) = self.max_disk_bytes {
+            // Evict only disk-bearing victims to free disk space.
+            while self.used_disk_bytes.saturating_add(batch_comp_bytes) > max_disk {
+                let Some(victim) = self.find_oldest_other_with_disk(skey) else {
+                    break;
+                };
+                self.remove_layer(&victim);
+                // Recompute after each eviction: freeing a mixed-tier victim may open RAM headroom.
+                if ram_cap > 0 && self.used_ram_bytes.saturating_add(full_ram_need) <= ram_cap {
+                    return Ok(true);
+                }
+            }
+            if self.used_disk_bytes.saturating_add(batch_comp_bytes) > max_disk {
+                // Disk cannot accommodate this batch; if the batch itself fits inside `ram_cap`,
+                // try evicting RAM-resident victims to place it in RAM instead of failing.
+                if ram_cap > 0 && full_ram_need <= ram_cap {
+                    while self.used_ram_bytes.saturating_add(full_ram_need) > ram_cap {
+                        let Some(victim) = self.find_oldest_other_with_ram(skey) else {
+                            break;
+                        };
+                        self.remove_layer(&victim);
+                    }
+                    if self.used_ram_bytes.saturating_add(full_ram_need) <= ram_cap {
+                        return Ok(true);
+                    }
+                }
+                return Err(CodecError::Backend(format!(
+                    "sparse batch {batch_comp_bytes} exceeds l2_max_bytes {max_disk}"
+                )));
+            }
+        }
+
+        Ok(false)
     }
 
     /// Runs per-KV-head 2-level `Super-Box (B=64)` + `DC-Box (B=16)` scan + O(log N) cross-block
@@ -522,6 +628,11 @@ impl SparseSessionStore {
         )
     }
 
+    /// Plans a sparse cold-block query with optional cross-layer `hint_blocks`.
+    ///
+    /// `hint_blocks` are best-effort: primary per-head DC-Box candidates and their expanded
+    /// token spans are admitted first, and any valid in-bounds `hint_blocks` not already
+    /// selected are appended up to the remaining `max_blocks` capacity.
     #[allow(clippy::too_many_arguments)]
     pub fn plan_query_with_hints(
         &self,
@@ -548,6 +659,7 @@ impl SparseSessionStore {
                 selected_blocks: Vec::new(),
                 token_spans: Vec::new(),
                 jobs: Vec::new(),
+                planned_decoded_bytes: 0,
                 head_dim: self.default_head_dim,
                 n_kv_heads: self.default_n_kv_heads,
             });
@@ -562,48 +674,79 @@ impl SparseSessionStore {
             )));
         }
 
-        let total_blocks = state.blocks.len() as u32;
+        let n_blocks = state.blocks.len();
+        let total_blocks = n_blocks as u32;
+        let eff_max_blocks = max_blocks.min(n_blocks);
+        if n_blocks == 0 || eff_max_blocks == 0 {
+            return Ok(SparseQueryPlan {
+                total_blocks,
+                selected_blocks: Vec::new(),
+                token_spans: Vec::new(),
+                jobs: Vec::new(),
+                planned_decoded_bytes: 0,
+                head_dim: state.head_dim,
+                n_kv_heads: state.n_kv_heads,
+            });
+        }
+
+        // Bound candidate budgets by the layer's actual block count so malformed callers
+        // cannot trigger oversized allocations or arithmetic overflow.
+        let eff_top_ub = top_ub.min(n_blocks);
+        let eff_top_mid = top_mid.min(n_blocks);
+        let per_head_ub = if eff_top_ub == 0 {
+            0
+        } else {
+            eff_top_ub.max(4).min(n_blocks)
+        };
+        let per_head_mid = if eff_top_mid == 0 {
+            0
+        } else {
+            eff_top_mid.max(2).min(n_blocks)
+        };
+        let keep_cands = eff_top_ub.saturating_add(eff_top_mid).min(n_blocks);
+
         // Query each KV head independently and rank by each head's excess margin above its own
         // candidate floor (`UB_h(b) - floor_h`). Retrieval heads exhibit sharp positive spikes
         // above their background, whereas flat non-retrieval heads have near-zero excess margin.
-        let per_head_ub = top_ub.max(4);
-        let per_head_mid = top_mid.max(2);
-        let mut cand_scores: HashMap<usize, f32> = HashMap::new();
-        for (h_idx, idx) in state.head_indices.iter().enumerate() {
-            let q_h = &query[h_idx * state.head_dim..(h_idx + 1) * state.head_dim];
-            let head_cands = idx
-                .select_candidates(q_h, per_head_ub, per_head_mid)
-                .map_err(|e| CodecError::Backend(e.to_string()))?;
-            if head_cands.is_empty() {
-                continue;
+        let cands: Vec<usize> = if keep_cands > 0 {
+            let mut cand_scores: HashMap<usize, f32> = HashMap::new();
+            for (h_idx, idx) in state.head_indices.iter().enumerate() {
+                let q_h = &query[h_idx * state.head_dim..(h_idx + 1) * state.head_dim];
+                let head_cands = idx
+                    .select_candidates(q_h, per_head_ub, per_head_mid)
+                    .map_err(|e| CodecError::Backend(e.to_string()))?;
+                if head_cands.is_empty() {
+                    continue;
+                }
+                let scored: Vec<(usize, f32)> = head_cands
+                    .into_iter()
+                    .map(|bidx| (bidx, idx.entries[bidx].upper_bound(q_h)))
+                    .collect();
+                let floor = scored.iter().map(|&(_, s)| s).fold(f32::INFINITY, f32::min);
+                for (bidx, s) in scored {
+                    let excess = (s - floor).max(0.0);
+                    cand_scores
+                        .entry(bidx)
+                        .and_modify(|best| {
+                            if excess > *best {
+                                *best = excess;
+                            }
+                        })
+                        .or_insert(excess);
+                }
             }
-            let scored: Vec<(usize, f32)> = head_cands
+            let mut ranked: Vec<(usize, f32)> = cand_scores.into_iter().collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            ranked
                 .into_iter()
-                .map(|bidx| (bidx, idx.entries[bidx].upper_bound(q_h)))
-                .collect();
-            let floor = scored.iter().map(|&(_, s)| s).fold(f32::INFINITY, f32::min);
-            for (bidx, s) in scored {
-                let excess = (s - floor).max(0.0);
-                cand_scores
-                    .entry(bidx)
-                    .and_modify(|best| {
-                        if excess > *best {
-                            *best = excess;
-                        }
-                    })
-                    .or_insert(excess);
-            }
-        }
-        let mut ranked: Vec<(usize, f32)> = cand_scores.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let keep_cands = (top_ub + top_mid).max(1);
-        let cands: Vec<usize> = ranked
-            .into_iter()
-            .take(keep_cands)
-            .map(|(bidx, _)| bidx)
-            .collect();
+                .take(keep_cands)
+                .map(|(bidx, _)| bidx)
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        let mut hit_tokens = Vec::with_capacity(cands.len() * 2);
+        let mut hit_tokens = Vec::with_capacity(cands.len().saturating_mul(2));
         for &bidx in &cands {
             let blk = &state.blocks[bidx];
             hit_tokens.push(blk.token_offset);
@@ -611,10 +754,11 @@ impl SparseSessionStore {
         }
         let spans = expand_token_spans(&hit_tokens, state.total_tokens, expand_lo, expand_hi);
 
-        let mut selected = Vec::with_capacity(max_blocks.min(cands.len() * 2 + 4));
-        let mut seen = HashSet::with_capacity(max_blocks.min(64));
+        let mut selected =
+            Vec::with_capacity(eff_max_blocks.min(cands.len().saturating_mul(2).saturating_add(4)));
+        let mut seen = HashSet::with_capacity(eff_max_blocks.min(64));
         for &bidx in &cands {
-            if selected.len() >= max_blocks {
+            if selected.len() >= eff_max_blocks {
                 break;
             }
             if seen.insert(bidx) {
@@ -623,14 +767,14 @@ impl SparseSessionStore {
         }
         // O(log N) binary-search span-to-block mapping (scales cleanly to 65,536+ blocks at 1M tokens)
         for &(lo, hi) in &spans {
-            if selected.len() >= max_blocks {
+            if selected.len() >= eff_max_blocks {
                 break;
             }
             let start_idx = state
                 .blocks
                 .partition_point(|b| b.token_offset + u32::from(b.token_count) <= lo);
             for (bidx, blk) in state.blocks.iter().enumerate().skip(start_idx) {
-                if selected.len() >= max_blocks || blk.token_offset >= hi {
+                if selected.len() >= eff_max_blocks || blk.token_offset >= hi {
                     break;
                 }
                 if seen.insert(bidx) {
@@ -638,40 +782,43 @@ impl SparseSessionStore {
                 }
             }
         }
-        // Union any valid cross-layer scout block-ID hints within remaining capacity.
+        // Best-effort union of any valid cross-layer scout block-ID hints within remaining capacity.
         for &hb in hint_blocks {
-            if selected.len() >= max_blocks {
+            if selected.len() >= eff_max_blocks {
                 break;
             }
             let bidx = hb as usize;
-            if bidx < state.blocks.len() && seen.insert(bidx) {
+            if bidx < n_blocks && seen.insert(bidx) {
                 selected.push(hb);
             }
         }
         // Preserve chronological token order so downstream attention sees monotonic RoPE positions.
         selected.sort_unstable();
 
-        let jobs = selected
-            .iter()
-            .map(|&bidx| {
-                let blk = &state.blocks[bidx as usize];
-                SparseDecodeJob {
-                    token_offset: blk.token_offset,
-                    codec: blk.codec,
-                    raw_bytes: blk.raw_bytes,
-                    payload: blk.payload.clone(),
-                    segment_file: state.segment_file.clone(),
-                    disk_offset: blk.disk_offset,
-                    disk_len: blk.disk_len,
-                }
-            })
-            .collect();
+        let mut planned_decoded_bytes = 0usize;
+        let mut jobs = Vec::with_capacity(selected.len());
+        for &bidx in &selected {
+            let blk = &state.blocks[bidx as usize];
+            planned_decoded_bytes = planned_decoded_bytes
+                .checked_add(blk.raw_bytes)
+                .ok_or_else(|| CodecError::Backend("sparse decode byte size overflow".into()))?;
+            jobs.push(SparseDecodeJob {
+                token_offset: blk.token_offset,
+                codec: blk.codec,
+                raw_bytes: blk.raw_bytes,
+                payload: blk.payload.as_ref().map(Arc::clone),
+                segment_file: state.segment_file.clone(),
+                disk_offset: blk.disk_offset,
+                disk_len: blk.disk_len,
+            });
+        }
 
         Ok(SparseQueryPlan {
             total_blocks,
             selected_blocks: selected,
             token_spans: spans,
             jobs,
+            planned_decoded_bytes,
             head_dim: state.head_dim,
             n_kv_heads: state.n_kv_heads,
         })
@@ -736,8 +883,18 @@ impl SparseSessionStore {
             .cloned()
     }
 
-    fn find_oldest_other(&self, exclude: &SparseLayerKey) -> Option<SparseLayerKey> {
-        self.lru_order.iter().find(|k| *k != exclude).cloned()
+    fn find_oldest_other_with_ram(&self, exclude: &SparseLayerKey) -> Option<SparseLayerKey> {
+        self.lru_order
+            .iter()
+            .find(|k| *k != exclude && self.layers.get(*k).is_some_and(|st| st.ram_bytes > 0))
+            .cloned()
+    }
+
+    fn find_oldest_other_with_disk(&self, exclude: &SparseLayerKey) -> Option<SparseLayerKey> {
+        self.lru_order
+            .iter()
+            .find(|k| *k != exclude && self.layers.get(*k).is_some_and(|st| st.disk_bytes > 0))
+            .cloned()
     }
 
     fn remove_layer(&mut self, key: &SparseLayerKey) -> u64 {
@@ -761,6 +918,35 @@ impl SparseSessionStore {
         }
         removed
     }
+}
+
+fn create_sparse_segment(
+    dir: &Path,
+    salt_hash: [u8; 32],
+    session_id: &str,
+    layer_id: u16,
+    generation: u64,
+) -> Result<(PathBuf, File), CodecError> {
+    let sdir = dir.join(format!("sparse_{:02x}{:02x}", salt_hash[0], salt_hash[1]));
+    fs::create_dir_all(&sdir).map_err(|e| CodecError::Backend(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&sdir, fs::Permissions::from_mode(0o700));
+    }
+    let salt_hex = blake3::Hash::from(salt_hash).to_hex();
+    let sess_hex = blake3::hash(session_id.as_bytes()).to_hex();
+    let seg_p = sdir.join(format!(
+        "{salt_hex}_{sess_hex}_l{layer_id}_g{generation}.sseg"
+    ));
+    let f = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&seg_p)
+        .map_err(|e| CodecError::Backend(e.to_string()))?;
+    Ok((seg_p, f))
 }
 
 fn extract_per_head_keys_f32(
@@ -806,4 +992,362 @@ fn fadvise_dontneed_range(fd: i32, offset: u64, len: u64) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (fd, offset, len);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p = std::env::temp_dir().join(format!(
+            "shardiokv_sparse_test_{tag}_{}_{ns}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn make_block(n_kv_heads: usize, t_blk: usize, head_dim: usize, val: f32) -> Vec<u8> {
+        let bf = (val.to_bits() >> 16) as u16;
+        let elems = 2 * n_kv_heads * t_blk * head_dim;
+        let mut out = Vec::with_capacity(elems * 2);
+        for _ in 0..elems {
+            out.extend_from_slice(&bf.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn salt_prefix_collision_is_isolated_on_spill_retrieve_and_purge() {
+        // Find two distinct salts whose BLAKE3 hashes share the exact same 16-bit prefix.
+        let mut seen: HashMap<[u8; 2], Vec<u8>> = HashMap::new();
+        let mut pair: Option<(Vec<u8>, Vec<u8>)> = None;
+        for i in 0u64..1_000_000 {
+            let cand = format!("salt-probe-{i}").into_bytes();
+            let h = *blake3::hash(&cand).as_bytes();
+            let pfx = [h[0], h[1]];
+            if let Some(prev) = seen.insert(pfx, cand.clone()) {
+                pair = Some((prev, cand));
+                break;
+            }
+        }
+        let (salt_a, salt_b) = pair.expect("birthday collision on 16-bit prefix");
+        assert_ne!(salt_a, salt_b);
+
+        let dir = temp_dir("salt_coll");
+        let mut store =
+            SparseSessionStore::new(16, 2, Some(dir.clone()), 64 * 1024 * 1024, None, None);
+        let blk_a = make_block(2, 4, 16, 1.5);
+        let blk_b = make_block(2, 4, 16, -2.5);
+
+        store
+            .append_blocks(
+                "same-session",
+                &salt_a,
+                [0xAA; 32],
+                0,
+                16,
+                2,
+                std::slice::from_ref(&blk_a),
+                0,
+                4,
+                CodecId::Passthrough,
+                None,
+            )
+            .unwrap();
+        store
+            .append_blocks(
+                "same-session",
+                &salt_b,
+                [0xAA; 32],
+                0,
+                16,
+                2,
+                std::slice::from_ref(&blk_b),
+                0,
+                4,
+                CodecId::Passthrough,
+                None,
+            )
+            .unwrap();
+
+        let q = vec![1.0f32; 32];
+        let qa = store
+            .query_blocks("same-session", &salt_a, 0, &q, 4, 2, 0, 0, 4, None)
+            .unwrap();
+        let qb = store
+            .query_blocks("same-session", &salt_b, 0, &q, 4, 2, 0, 0, 4, None)
+            .unwrap();
+        assert_eq!(qa.decoded_blocks, vec![blk_a]);
+        assert_eq!(qb.decoded_blocks, vec![blk_b.clone()]);
+
+        // Purging salt A must NOT unlink or corrupt salt B's segment file.
+        assert_eq!(store.purge_salt(&salt_a), 1);
+        let qa_after = store
+            .query_blocks("same-session", &salt_a, 0, &q, 4, 2, 0, 0, 4, None)
+            .unwrap();
+        assert!(qa_after.decoded_blocks.is_empty());
+        let qb_after = store
+            .query_blocks("same-session", &salt_b, 0, &q, 4, 2, 0, 0, 4, None)
+            .unwrap();
+        assert_eq!(qb_after.decoded_blocks, vec![blk_b]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_segment_write_rolls_back_first_spill_and_subsequent_append() {
+        let dir = temp_dir("rollback");
+        let mut store =
+            SparseSessionStore::new(16, 2, Some(dir.clone()), 64 * 1024 * 1024, None, None);
+        let blk0 = make_block(2, 4, 16, 1.0);
+        let blk1 = make_block(2, 4, 16, 2.0);
+        let blk2 = make_block(2, 4, 16, 3.0);
+
+        // 1. Fail on first spill (brand-new layer).
+        store.fail_next_segment_write = true;
+        let err = store.append_blocks(
+            "s-rb",
+            b"salt-rb",
+            [0x11; 32],
+            0,
+            16,
+            2,
+            std::slice::from_ref(&blk0),
+            0,
+            4,
+            CodecId::Passthrough,
+            None,
+        );
+        assert!(err.is_err());
+        assert_eq!(store.used_ram_bytes, 0);
+        assert_eq!(store.used_disk_bytes, 0);
+        assert!(store.layers.is_empty());
+
+        // 2. Now succeed on first spill.
+        store
+            .append_blocks(
+                "s-rb",
+                b"salt-rb",
+                [0x11; 32],
+                0,
+                16,
+                2,
+                std::slice::from_ref(&blk0),
+                0,
+                4,
+                CodecId::Passthrough,
+                None,
+            )
+            .unwrap();
+        let ram_after_1 = store.used_ram_bytes;
+        let disk_after_1 = store.used_disk_bytes;
+
+        // 3. Fail on second append to the same layer -> counters, metadata, and file offset stay exact.
+        store.fail_next_segment_write = true;
+        let err2 = store.append_blocks(
+            "s-rb",
+            b"salt-rb",
+            [0x11; 32],
+            0,
+            16,
+            2,
+            std::slice::from_ref(&blk1),
+            4,
+            4,
+            CodecId::Passthrough,
+            None,
+        );
+        assert!(err2.is_err());
+        assert_eq!(store.used_ram_bytes, ram_after_1);
+        assert_eq!(store.used_disk_bytes, disk_after_1);
+
+        // 4. Subsequent append writes cleanly at the rolled-back offset and both blocks read back.
+        store
+            .append_blocks(
+                "s-rb",
+                b"salt-rb",
+                [0x11; 32],
+                0,
+                16,
+                2,
+                std::slice::from_ref(&blk2),
+                4,
+                4,
+                CodecId::Passthrough,
+                None,
+            )
+            .unwrap();
+        let q = vec![1.0f32; 32];
+        let out = store
+            .query_blocks("s-rb", b"salt-rb", 0, &q, 4, 2, 0, 0, 4, None)
+            .unwrap();
+        assert_eq!(out.total_blocks, 2);
+        assert_eq!(out.decoded_blocks, vec![blk0, blk2]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ram_and_disk_hard_limits_enforced_and_victims_targeted() {
+        let dir = temp_dir("limits");
+        let blk = make_block(2, 4, 16, 1.0); // 512 bytes raw
+        let blk_len = blk.len() as u64;
+
+        // Hard disk cap fits exactly 1 block (512B), RAM tier fits 1 block (~640B).
+        let mut store =
+            SparseSessionStore::new(16, 2, Some(dir.clone()), 1024 * 1024, Some(blk_len), None)
+                .with_ram_tier_bytes(blk_len + 256);
+
+        // Layer 0 lands in RAM tier.
+        store
+            .append_blocks(
+                "s-ram",
+                b"t",
+                [1; 32],
+                0,
+                16,
+                2,
+                std::slice::from_ref(&blk),
+                0,
+                4,
+                CodecId::Passthrough,
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.used_disk_bytes, 0);
+
+        // Layer 1 spills to disk (uses all of `max_disk_bytes`).
+        store
+            .append_blocks(
+                "s-disk-1",
+                b"t",
+                [1; 32],
+                0,
+                16,
+                2,
+                std::slice::from_ref(&blk),
+                0,
+                4,
+                CodecId::Passthrough,
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.used_disk_bytes, blk_len);
+
+        // Layer 2 needs disk -> MUST evict `s-disk-1` (disk-bearing), NOT `s-ram` (pure RAM)!
+        store
+            .append_blocks(
+                "s-disk-2",
+                b"t",
+                [1; 32],
+                0,
+                16,
+                2,
+                std::slice::from_ref(&blk),
+                0,
+                4,
+                CodecId::Passthrough,
+                None,
+            )
+            .unwrap();
+        let q = vec![1.0f32; 32];
+        assert_eq!(
+            store
+                .query_blocks("s-ram", b"t", 0, &q, 2, 1, 0, 0, 2, None)
+                .unwrap()
+                .total_blocks,
+            1,
+            "pure-RAM layer should not be evicted to free disk space"
+        );
+        assert_eq!(
+            store
+                .query_blocks("s-disk-1", b"t", 0, &q, 2, 1, 0, 0, 2, None)
+                .unwrap()
+                .total_blocks,
+            0
+        );
+
+        // Growing a single remaining layer beyond hard `max_disk_bytes` (with RAM tier also full)
+        // when no victim can make room must be rejected rather than silently exceeding limits.
+        let mut tight =
+            SparseSessionStore::new(16, 2, Some(dir.clone()), 1024 * 1024, Some(blk_len), None);
+        tight
+            .append_blocks(
+                "only",
+                b"t",
+                [1; 32],
+                0,
+                16,
+                2,
+                std::slice::from_ref(&blk),
+                0,
+                4,
+                CodecId::Passthrough,
+                None,
+            )
+            .unwrap();
+        let over = tight.append_blocks(
+            "only",
+            b"t",
+            [1; 32],
+            0,
+            16,
+            2,
+            &[blk],
+            4,
+            4,
+            CodecId::Passthrough,
+            None,
+        );
+        assert!(
+            over.is_err(),
+            "growing single layer past max_disk_bytes must fail"
+        );
+        assert!(tight.used_disk_bytes <= blk_len);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_query_handles_extreme_candidates_and_saturated_hints() {
+        let mut store = SparseSessionStore::new(16, 2, None, 64 * 1024 * 1024, None, None);
+        let blocks: Vec<Vec<u8>> = (0..6)
+            .map(|i| make_block(2, 4, 16, (i + 1) as f32))
+            .collect();
+        store
+            .append_blocks(
+                "s",
+                b"k",
+                [0; 32],
+                0,
+                16,
+                2,
+                &blocks,
+                0,
+                4,
+                CodecId::Passthrough,
+                None,
+            )
+            .unwrap();
+
+        let q = vec![1.0f32; 32];
+        // Extreme top_ub/top_mid must clamp cleanly without panic or OOM.
+        let plan = store
+            .plan_query_with_hints("s", b"k", 0, &q, usize::MAX, usize::MAX, 0, 0, 3, &[5, 99])
+            .unwrap();
+        assert_eq!(plan.selected_blocks.len(), 3);
+        assert_eq!(plan.planned_decoded_bytes, 3 * blocks[0].len());
+
+        // Hints-only query (top_ub=0, top_mid=0) selects valid hints within max_blocks.
+        let hint_only = store
+            .plan_query_with_hints("s", b"k", 0, &q, 0, 0, 0, 0, 2, &[4, 1, 999, 4])
+            .unwrap();
+        assert_eq!(hint_only.selected_blocks, vec![1, 4]);
+    }
 }

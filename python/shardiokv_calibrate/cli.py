@@ -164,10 +164,17 @@ class KvtcPerLayerCalibrator:
         group_size: int = 1,
         shared_basis: bool = False,
     ):
+        g_sz = int(group_size)
+        if g_sz < 1 or g_sz > 255:
+            raise ValueError(f"group_size must be in 1..=255, got {group_size}")
+        if shared_basis and g_sz < 2:
+            raise ValueError("--shared-basis requires --group-size >= 2")
         self.target_ratio = float(target_ratio)
+        if not (self.target_ratio > 0.0):
+            raise ValueError(f"target_ratio must be > 0, got {target_ratio}")
         self.use_unrope = bool(use_unrope)
-        self.group_size = max(1, int(group_size))
-        self.shared_basis = bool(shared_basis) and self.group_size > 1
+        self.group_size = g_sz
+        self.shared_basis = bool(shared_basis)
         self.target_avg_bits = 16.0 / self.target_ratio
         self.calib_k: List[LayerPcaCalib] = []
         self.calib_v: List[LayerPcaCalib] = []
@@ -211,8 +218,9 @@ class KvtcPerLayerCalibrator:
                     mats.append(mat - mean)
                     means.append(mean)
 
-                if self.shared_basis and g_len > 1:
-                    # Pooled covariance across all layers in the group -> one shared orthonormal basis.
+                if self.shared_basis:
+                    # Pooled covariance across all layers in the group (including final singleton
+                    # groups when `n_layers % group_size == 1`) -> one shared orthonormal basis.
                     cov_sum = torch.zeros((d_cat, d_cat), dtype=torch.float32, device=device)
                     for centered in mats:
                         cov_sum += (centered.T @ centered) / max(seq_len - 1, 1)
@@ -391,9 +399,14 @@ def write_skvcalib(
     import numpy as np
     import torch
 
-    use_v2 = bool(getattr(codec, "shared_basis", False)) and int(getattr(codec, "group_size", 1)) > 1
+    raw_group_size = int(getattr(codec, "group_size", 1))
+    if raw_group_size < 1 or raw_group_size > 255:
+        raise ValueError(f"group_size must be in 1..=255, got {raw_group_size}")
+    use_v2 = bool(getattr(codec, "shared_basis", False))
+    if use_v2 and raw_group_size < 2:
+        raise ValueError("shared_basis (.skvcalib v2) requires group_size >= 2")
     version = 2 if use_v2 else 1
-    group_size = int(getattr(codec, "group_size", 1)) if use_v2 else 0
+    group_size = raw_group_size if use_v2 else 0
 
     buf = bytearray()
     buf.extend(b"SKVC")
@@ -405,7 +418,7 @@ def write_skvcalib(
             n_kv_heads,
             head_dim,
             1 if use_unrope else 0,
-            group_size & 0xFF,
+            group_size,
             float(rope_theta),
             float(target_ratio),
         )
@@ -477,6 +490,10 @@ def main(argv: Optional[List[str]] = None) -> None:
         help="Share one pooled PCA basis per layer group (writes compact .skvcalib v2; requires --group-size > 1)",
     )
     args = parser.parse_args(argv)
+    if args.group_size < 1 or args.group_size > 255:
+        parser.error(f"--group-size must be in 1..=255, got {args.group_size}")
+    if args.shared_basis and args.group_size < 2:
+        parser.error("--shared-basis requires --group-size >= 2")
 
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer

@@ -171,6 +171,75 @@ class TestSparseBatchRamTierAndHints(unittest.TestCase):
                     self.assertIn(3, resp_hint["selected_blocks"])
                     self.assertIn(29, resp_hint["selected_blocks"])
                     self.assertEqual(loaded_hint.shape[0], len(resp_hint["selected_blocks"]))
+
+                    # 4. Exclusive bank leasing: while a batch leases all banks, start_prefetch
+                    #    cannot borrow a bank in use; and a timed-out prefetch quarantines its bank
+                    #    until reap_quarantined_prefetches() confirms daemon completion!
+                    leased = client._acquire_banks(1 + client.num_prefetch_banks)
+                    self.assertEqual(len(leased), 1 + client.num_prefetch_banks)
+                    self.assertFalse(client.has_free_prefetch_bank())
+                    with self.assertRaises(RuntimeError):
+                        client.start_prefetch(
+                            session_id="sess-0",
+                            layer_id=0,
+                            query=queries[0],
+                            max_blocks=4,
+                            cache_salt=b"salt-0",
+                        )
+                    client._release_banks(leased)
+                    self.assertTrue(client.has_free_prefetch_bank())
+
+                    # Simulate a timeout on wait_prefetch_blocks -> bank MUST be quarantined, then reaped!
+                    pid = client.start_prefetch(
+                        session_id="sess-0",
+                        layer_id=0,
+                        query=queries[0],
+                        max_blocks=4,
+                        cache_salt=b"salt-0",
+                    )
+                    orig_wait = client.client.sparse_prefetch_wait
+                    free_before = len(client._free_prefetch_banks)
+                    try:
+                        client.client.sparse_prefetch_wait = lambda *_a, **_kw: (_ for _ in ()).throw(
+                            RuntimeError("shardiokv error [prefetch_timeout]: simulated timeout")
+                        )
+                        with self.assertRaises(RuntimeError):
+                            client.wait_prefetch_blocks(pid, timeout_ms=0)
+                    finally:
+                        client.client.sparse_prefetch_wait = orig_wait
+                    # Bank was NOT returned to the free pool while quarantined.
+                    self.assertEqual(len(client._free_prefetch_banks), free_before)
+                    self.assertIn(pid, client._quarantined_prefetches)
+                    # Once the daemon completes, reap releases the bank safely.
+                    deadline = time.time() + 5.0
+                    while pid in client._quarantined_prefetches and time.time() < deadline:
+                        client.reap_quarantined_prefetches()
+                        time.sleep(0.02)
+                    self.assertNotIn(pid, client._quarantined_prefetches)
+                    self.assertEqual(len(client._free_prefetch_banks), free_before + 1)
+
+                    # 5. Concurrent multi-threaded RPCs over the shared client socket stay serialized.
+                    import concurrent.futures
+
+                    def _worker_query(w_idx: int) -> list[int]:
+                        resp_w, _ = client.query_and_load_blocks(
+                            session_id=f"sess-{w_idx % 4}",
+                            layer_id=0,
+                            query=queries[w_idx % 4],
+                            top_ub=4,
+                            top_mid=2,
+                            expand_lo=0,
+                            expand_hi=0,
+                            max_blocks=4,
+                            cache_salt=f"salt-{w_idx % 4}".encode(),
+                        )
+                        return list(resp_w["selected_blocks"])
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                        futs = [ex.submit(_worker_query, i) for i in range(12)]
+                        for i, fut in enumerate(futs):
+                            sel = fut.result()
+                            self.assertIn(needle_blocks[i % 4], sel)
                 finally:
                     client.close()
             finally:

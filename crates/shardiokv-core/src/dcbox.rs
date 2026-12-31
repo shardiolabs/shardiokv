@@ -292,6 +292,9 @@ impl DcBoxIndex {
         if self.entries.is_empty() || (top_ub == 0 && top_mid == 0) {
             return Ok(Vec::new());
         }
+        let n_entries = self.entries.len();
+        let top_ub = top_ub.min(n_entries);
+        let top_mid = top_mid.min(n_entries);
 
         let mut ub_scores: Vec<(usize, f32)> = self
             .entries
@@ -309,8 +312,9 @@ impl DcBoxIndex {
         ub_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         mid_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let mut selected = Vec::with_capacity(top_ub + top_mid);
-        let mut seen = vec![false; self.entries.len()];
+        let cap = top_ub.saturating_add(top_mid).min(n_entries);
+        let mut selected = Vec::with_capacity(cap);
+        let mut seen = vec![false; n_entries];
         for &(idx, _) in ub_scores.iter().take(top_ub) {
             if !seen[idx] {
                 seen[idx] = true;
@@ -357,10 +361,13 @@ impl DcBoxIndex {
         if self.entries.is_empty() || (top_ub == 0 && top_mid == 0) {
             return Ok((Vec::new(), 0));
         }
+        let n_entries = self.entries.len();
+        let top_ub = top_ub.min(n_entries);
+        let top_mid = top_mid.min(n_entries);
         // Small index or missing super-boxes: fall back directly to exhaustive leaf scan.
-        if self.entries.len() < 64 || self.super_boxes.is_empty() {
+        if n_entries < 64 || self.super_boxes.is_empty() {
             let sel = self.select_candidates_exhaustive(query, top_ub, top_mid)?;
-            return Ok((sel, self.entries.len()));
+            return Ok((sel, n_entries));
         }
 
         // 1. Score all Level-2 B=64 Super-Boxes (4x fewer boxes than leaves!).
@@ -422,7 +429,7 @@ impl DcBoxIndex {
         let mut best_mid: Vec<(usize, f32)> = Vec::with_capacity(top_mid.saturating_add(1));
         if top_mid > 0 {
             sb_mid.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let probe_sbs = (top_mid * 4).max(16).min(n_sb);
+            let probe_sbs = top_mid.saturating_mul(4).max(16).min(n_sb);
             for &(si, _) in sb_mid.iter().take(probe_sbs) {
                 opened_sb[si] = true;
             }
@@ -447,8 +454,9 @@ impl DcBoxIndex {
             }
         }
 
-        let mut selected = Vec::with_capacity(top_ub + top_mid);
-        let mut seen = vec![false; self.entries.len()];
+        let cap = top_ub.saturating_add(top_mid).min(n_entries);
+        let mut selected = Vec::with_capacity(cap);
+        let mut seen = vec![false; n_entries];
         for &(idx, _) in &best_ub {
             if !seen[idx] {
                 seen[idx] = true;

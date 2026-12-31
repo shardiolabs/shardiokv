@@ -415,6 +415,7 @@ def sdpa_with_lse(
     *,
     scale: float,
     is_causal: bool = False,
+    sliding_window: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute exact SDPA output `[B, H_q, Q, D]` and natural-log LSE `[B, H_q, Q]` for a single zone.
 
@@ -429,15 +430,23 @@ def sdpa_with_lse(
         v = v[:, :, None, :, :].expand(b, h_kv, n_rep, v.shape[2], d).reshape(b, h_q, v.shape[2], d)
 
     scores = torch.matmul(q.to(torch.float32), k.to(torch.float32).transpose(-1, -2)) * float(scale)
-    if is_causal and q_len > 1:
-        s_k = k.shape[2]
-        mask = torch.triu(
-            torch.ones((q_len, s_k), dtype=torch.bool, device=q.device),
-            diagonal=s_k - q_len + 1,
-        )
+    s_k = k.shape[2]
+    sw = int(sliding_window) if (sliding_window is not None and sliding_window > 0) else 0
+    if is_causal and (q_len > 1 or sw > 0):
+        qi = torch.arange(q_len, device=q.device)[:, None] + (s_k - q_len)
+        ki = torch.arange(s_k, device=q.device)[None, :]
+        mask = ki > qi
+        if sw > 0:
+            mask = mask | (ki <= qi - sw)
         scores = scores.masked_fill(mask.unsqueeze(0).unsqueeze(0), float("-inf"))
     lse = torch.logsumexp(scores, dim=-1)  # [B, H_q, Q] float32
-    probs = torch.exp(scores - lse.unsqueeze(-1))
+    empty_rows = torch.isneginf(lse)
+    safe_lse = torch.where(empty_rows, torch.zeros_like(lse), lse)
+    probs = torch.where(
+        empty_rows.unsqueeze(-1),
+        torch.zeros_like(scores),
+        torch.exp(scores - safe_lse.unsqueeze(-1)),
+    )
     out = torch.matmul(probs, v.to(torch.float32)).to(q.dtype)
     return out, lse
 
@@ -464,48 +473,102 @@ def triton_sparse_batched_decode(
     Each element of `zones_per_req` is `(sink_k, sink_v, cold_k, cold_v, rec_k, rec_v)` where
     non-None tensors have shape `[1, H_kv, S_zone, D]` (and contiguous last two dims `[S, D]`).
     """
+    if query.ndim != 3:
+        raise ValueError(f"query must be 3D [B, H_q, D], got {tuple(query.shape)}")
     b, h_q, d = query.shape
-    out_buf = torch.empty_like(query) if out is None else out
+    h_kv = int(num_kv_heads)
+    if h_kv <= 0 or h_q <= 0 or (h_q % h_kv) != 0:
+        raise ValueError(f"num_heads ({h_q}) must be divisible by num_kv_heads ({h_kv})")
+    if len(zones_per_req) != b:
+        raise ValueError(
+            f"zones_per_req length ({len(zones_per_req)}) != query batch size ({b})"
+        )
+    if out is None:
+        out_buf = torch.empty_like(query)
+    else:
+        if out.shape != query.shape or out.dtype != query.dtype or out.device != query.device:
+            raise ValueError(
+                f"out buffer ({tuple(out.shape)}, {out.dtype}, {out.device}) must match "
+                f"query ({tuple(query.shape)}, {query.dtype}, {query.device})"
+            )
+        out_buf = out
     if b == 0:
         return out_buf
     dev = query.device
 
-    if _HAS_TRITON and query.is_cuda and query.dtype == torch.bfloat16 and (d & (d - 1)) == 0:
-        sk_p, sv_p, s_l, s_hs = [], [], [], []
-        ck_p, cv_p, c_l, c_hs = [], [], [], []
-        rk_p, rv_p, r_l, r_hs = [], [], [], []
-        for sk, sv, ck, cv, rk, rv in zones_per_req:
-            if sk is not None and sv is not None and sk.shape[2] > 0:
-                sk_p.append(int(sk.data_ptr()))
-                sv_p.append(int(sv.data_ptr()))
-                s_l.append(int(sk.shape[2]))
-                s_hs.append(int(sk.stride(1)))
-            else:
-                sk_p.append(0)
-                sv_p.append(0)
-                s_l.append(0)
-                s_hs.append(0)
-            if ck is not None and cv is not None and ck.shape[2] > 0:
-                ck_p.append(int(ck.data_ptr()))
-                cv_p.append(int(cv.data_ptr()))
-                c_l.append(int(ck.shape[2]))
-                c_hs.append(int(ck.stride(1)))
-            else:
-                ck_p.append(0)
-                cv_p.append(0)
-                c_l.append(0)
-                c_hs.append(0)
-            if rk is not None and rv is not None and rk.shape[2] > 0:
-                rk_p.append(int(rk.data_ptr()))
-                rv_p.append(int(rv.data_ptr()))
-                r_l.append(int(rk.shape[2]))
-                r_hs.append(int(rk.stride(1)))
-            else:
-                rk_p.append(0)
-                rv_p.append(0)
-                r_l.append(0)
-                r_hs.append(0)
+    # Validate structural invariants of every zone across the batch and check Triton fast-path eligibility.
+    can_triton = bool(
+        _HAS_TRITON and query.is_cuda and query.dtype == torch.bfloat16 and d >= 16 and (d & (d - 1)) == 0
+    )
+    sk_p, sv_p, s_l, s_hs = [], [], [], []
+    ck_p, cv_p, c_l, c_hs = [], [], [], []
+    rk_p, rv_p, r_l, r_hs = [], [], [], []
+    live_zone_tensors: list[torch.Tensor] = []
 
+    def _validate_zone(
+        zk: Optional[torch.Tensor],
+        zv: Optional[torch.Tensor],
+        p_k: list[int],
+        p_v: list[int],
+        lens: list[int],
+        h_strides: list[int],
+        label: str,
+    ) -> None:
+        nonlocal can_triton
+        if (zk is None) != (zv is None):
+            raise ValueError(f"{label} K/V tensors must both be None or both be provided")
+        if zk is None or zv is None:
+            p_k.append(0)
+            p_v.append(0)
+            lens.append(0)
+            h_strides.append(0)
+            return
+        if zk.ndim != 4 or zv.ndim != 4 or zk.shape != zv.shape:
+            raise ValueError(
+                f"{label} K/V must be matching 4D tensors [1, H_kv, S, D], got {tuple(zk.shape)} vs {tuple(zv.shape)}"
+            )
+        if zk.shape[0] != 1 or zk.shape[1] != h_kv or zk.shape[3] != d:
+            raise ValueError(
+                f"{label} shape {tuple(zk.shape)} incompatible with (1, {h_kv}, S, {d})"
+            )
+        if zk.device != dev or zv.device != dev:
+            raise ValueError(
+                f"{label} device ({zk.device}, {zv.device}) != query device ({dev})"
+            )
+        zlen = int(zk.shape[2])
+        if zlen == 0:
+            p_k.append(0)
+            p_v.append(0)
+            lens.append(0)
+            h_strides.append(0)
+            return
+        if (
+            zk.dtype != torch.bfloat16
+            or zv.dtype != torch.bfloat16
+            or zk.stride(3) != 1
+            or zv.stride(3) != 1
+            or zk.stride(2) != d
+            or zv.stride(2) != d
+            or zk.stride(1) != zv.stride(1)
+        ):
+            can_triton = False
+        p_k.append(int(zk.data_ptr()))
+        p_v.append(int(zv.data_ptr()))
+        lens.append(zlen)
+        h_strides.append(int(zk.stride(1)))
+        live_zone_tensors.append(zk)
+        live_zone_tensors.append(zv)
+
+    for bi, (sk, sv, ck, cv, rk, rv) in enumerate(zones_per_req):
+        _validate_zone(sk, sv, sk_p, sv_p, s_l, s_hs, f"req[{bi}].sink")
+        _validate_zone(ck, cv, ck_p, cv_p, c_l, c_hs, f"req[{bi}].cold")
+        _validate_zone(rk, rv, rk_p, rv_p, r_l, r_hs, f"req[{bi}].recent")
+
+    if can_triton:
+        # Preserve zone tensor lifetimes across any non-default CUDA streams while raw pointers execute.
+        cur_stream = torch.cuda.current_stream(dev)
+        for t in live_zone_tensors:
+            t.record_stream(cur_stream)
         # Pack pointer/stride/len metadata in 2 compact H2D copies instead of 12.
         i64_meta = torch.tensor(
             [sk_p, sv_p, s_hs, ck_p, cv_p, c_hs, rk_p, rv_p, r_hs],
@@ -514,9 +577,9 @@ def triton_sparse_batched_decode(
         )
         i32_lens = torch.tensor([s_l, c_l, r_l], dtype=torch.int32, device=dev)
         q_c = query.contiguous()
-        gqa = h_q // int(num_kv_heads)
+        gqa = h_q // h_kv
         q_tile = max(16, triton.next_power_of_2(gqa))
-        _sparse_batched_3zone_decode_kernel[(b * int(num_kv_heads),)](
+        _sparse_batched_3zone_decode_kernel[(b * h_kv,)](
             q_c,
             out_buf,
             i64_meta[0],
@@ -536,7 +599,7 @@ def triton_sparse_batched_decode(
             out_buf.stride(0),
             out_buf.stride(1),
             float(scale),
-            NUM_KV_HEADS=int(num_kv_heads),
+            NUM_KV_HEADS=h_kv,
             GQA_GROUP=gqa,
             Q_TILE=q_tile,
             BLOCK_N=16,
@@ -554,7 +617,9 @@ def triton_sparse_batched_decode(
             zs.append((ck, cv))
         if rk is not None and rv is not None and rk.shape[2] > 0:
             zs.append((rk, rv))
-        if len(zs) == 1:
+        if len(zs) == 0:
+            out_buf[bi].zero_()
+        elif len(zs) == 1:
             o1, _ = sdpa_with_lse(q_bi, zs[0][0], zs[0][1], scale=scale, is_causal=False)
             out_buf[bi].copy_(o1[0, :, 0, :])
         elif len(zs) == 2:

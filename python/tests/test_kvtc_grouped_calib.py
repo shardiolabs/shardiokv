@@ -238,6 +238,156 @@ class TestKvtcGroupedCalib(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    def test_shared_basis_singleton_final_group_and_invalid_group_size_rejected(self) -> None:
+        from shardiokv_calibrate.cli import KvtcPerLayerCalibrator, write_skvcalib
+        from shardiokv_vllm.client import MemfdPool, ShardioKvClient, derive_chunk_key
+
+        # Validation: invalid group_size and shared_basis without group_size >= 2 must fail.
+        for bad_g in (0, -2, 256):
+            with self.assertRaises(ValueError):
+                KvtcPerLayerCalibrator(target_ratio=8.0, group_size=bad_g)
+        with self.assertRaises(ValueError):
+            KvtcPerLayerCalibrator(target_ratio=8.0, group_size=1, shared_basis=True)
+
+        # Uneven layer count (3 layers, group_size=2 -> group 0 has 2 layers, final group 1 is singleton).
+        torch.manual_seed(101)
+        n_layers, n_kv_heads, seq_len, head_dim = 3, 2, 128, 32
+        kv_data = torch.randn((n_layers, 2, n_kv_heads, seq_len, head_dim), dtype=torch.bfloat16)
+        cal = KvtcPerLayerCalibrator(target_ratio=8.0, use_unrope=False, group_size=2, shared_basis=True)
+        cal.calibrate(kv_data)
+        self.assertEqual(len(cal.calib_k), 3)
+        self.assertEqual(len(cal.group_bases_k), 2)
+        self.assertEqual(len(cal.group_bases_v), 2)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p_v2 = root / "uneven_v2.skvcalib"
+            raw = write_skvcalib(
+                p_v2,
+                cal,
+                n_layers=n_layers,
+                n_kv_heads=n_kv_heads,
+                head_dim=head_dim,
+                rope_theta=1_000_000.0,
+                use_unrope=False,
+                target_ratio=8.0,
+            )
+            self.assertGreater(len(raw), 32)
+
+            bin_path = _find_daemon_bin()
+            if bin_path is None:
+                return
+            sock = root / "s.sock"
+            tok_file = root / "launch.token"
+            tok_hex = "ef" * 32
+            tok_file.write_text(tok_hex, encoding="utf-8")
+            os.chmod(tok_file, 0o600)
+            t_chunk = 16
+            slot_bytes = 2 * n_kv_heads * t_chunk * head_dim * 2
+            proc = subprocess.Popen(
+                [
+                    str(bin_path),
+                    "serve",
+                    "--socket",
+                    str(sock),
+                    "--token-file",
+                    str(tok_file),
+                    "--codec",
+                    "kvtc",
+                    "--kvtc-calib",
+                    str(p_v2),
+                    "--kvtc-device",
+                    "cpu",
+                    "--head-dim",
+                    str(head_dim),
+                    "--n-kv-heads",
+                    str(n_kv_heads),
+                    "--slot-bytes",
+                    str(slot_bytes),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                deadline = time.time() + 10.0
+                while time.time() < deadline and not sock.exists():
+                    if proc.poll() is not None:
+                        err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+                        raise RuntimeError(f"daemon exited early: {err}")
+                    time.sleep(0.05)
+                self.assertTrue(sock.exists())
+                client = ShardioKvClient(sock, tok_hex)
+                pool = MemfdPool(2, slot_bytes, name="kvtc_v2_singleton")
+                try:
+                    client.hello(
+                        engine_id="kvtc-singleton",
+                        layout={
+                            "engine_kind": "vllm",
+                            "dtype": "bf16",
+                            "layout_tag": "K_THEN_V_NHD",
+                            "tp_size": 1,
+                            "kv_rank": 0,
+                            "head_dim": head_dim,
+                            "n_kv_heads": n_kv_heads,
+                        },
+                        preferred_codec="KvtcPerLayer",
+                    )
+                    client.register_memfd_pool(1, pool)
+                    # Exercise the final singleton group's layer (layer_id=2).
+                    sample = kv_data[2, :, :, :t_chunk, :].contiguous()
+                    pool.write_slot(0, sample.view(torch.uint8).numpy().tobytes())
+                    key = derive_chunk_key(
+                        model_digest=b"\x33" * 32,
+                        layout_digest=b"\x44" * 32,
+                        channel_kind="AttentionKv",
+                        codec_id="KvtcPerLayer",
+                        layer_group_id=2,
+                        token_ids=list(range(t_chunk)),
+                        cache_salt=b"singleton",
+                    )
+                    op_id = client.start_save(
+                        [
+                            {
+                                "key": key,
+                                "channel": "AttentionKv",
+                                "pool_id": 1,
+                                "slot_ids": [0],
+                                "layer_group_id": 2,
+                                "rope_offset": 0,
+                                "cache_salt": list(b"singleton"),
+                                "model_digest": [0x33] * 32,
+                            }
+                        ]
+                    )
+                    client.wait_save(op_id)
+                    client.start_load(
+                        request_id="singleton-l2",
+                        transfers=[
+                            {
+                                "key": key,
+                                "channel": "AttentionKv",
+                                "pool_id": 1,
+                                "slot_ids": [1],
+                                "layer_group_id": 2,
+                                "rope_offset": 0,
+                                "cache_salt": list(b"singleton"),
+                                "model_digest": [0x33] * 32,
+                            }
+                        ],
+                    )
+                    rec = torch.frombuffer(bytearray(pool.read_slot(1)), dtype=torch.bfloat16).reshape(sample.shape)
+                    self.assertEqual(rec.shape, sample.shape)
+                finally:
+                    pool.close()
+                    client.close()
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
 
 if __name__ == "__main__":
     unittest.main()

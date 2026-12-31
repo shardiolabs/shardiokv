@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
@@ -123,8 +124,72 @@ class ShardioSparseOffloadClient:
             total_slots, self.slot_bytes, name="shardiokv_sparse_slab"
         )
         self.client.register_memfd_pool(self._pool_id, self._pool)
+        self._bank_lock = threading.Lock()
+        self._sync_bank_in_use: bool = False
         self._free_prefetch_banks: List[int] = list(range(1, 1 + self.num_prefetch_banks))
         self._pending_prefetches: Dict[int, Tuple[int, List[int]]] = {}
+        # Timed-out prefetches whose background daemon work may still be writing into `bank_id`.
+        # Quarantined banks are never reused until a non-blocking reap confirms completion.
+        self._quarantined_prefetches: Dict[int, int] = {}
+
+    def reap_quarantined_prefetches(self) -> int:
+        """Non-blockingly poll timed-out prefetches and release banks once daemon ops finish."""
+        with self._bank_lock:
+            pending = list(self._quarantined_prefetches.items())
+        reaped = 0
+        for pid, bank_id in pending:
+            try:
+                self.client.sparse_prefetch_wait(pid, timeout_ms=0)
+                done = True
+            except RuntimeError as exc:
+                msg = str(exc)
+                if "[prefetch_timeout]" in msg:
+                    done = False
+                elif "[unknown_prefetch]" in msg:
+                    done = True
+                else:
+                    # Fatal socket/protocol error: keep bank quarantined so we never alias it.
+                    done = False
+            if done:
+                with self._bank_lock:
+                    if self._quarantined_prefetches.pop(pid, None) is not None:
+                        self._free_prefetch_banks.append(bank_id)
+                        reaped += 1
+        return reaped
+
+    def _acquire_sync_bank(self) -> int:
+        """Acquire exclusive ownership of a bank for a synchronous RPC (Bank 0 preferred)."""
+        self.reap_quarantined_prefetches()
+        with self._bank_lock:
+            if not self._sync_bank_in_use:
+                self._sync_bank_in_use = True
+                return 0
+            if self._free_prefetch_banks:
+                return self._free_prefetch_banks.pop()
+            raise RuntimeError("all sparse staging banks are currently leased")
+
+    def _acquire_banks(self, max_count: int) -> List[int]:
+        """Acquire exclusive leases on up to `max_count` banks (Bank 0 + free prefetch banks)."""
+        self.reap_quarantined_prefetches()
+        need = max(1, int(max_count))
+        leased: List[int] = []
+        with self._bank_lock:
+            if not self._sync_bank_in_use:
+                self._sync_bank_in_use = True
+                leased.append(0)
+            while len(leased) < need and self._free_prefetch_banks:
+                leased.append(self._free_prefetch_banks.pop())
+        if not leased:
+            raise RuntimeError("all sparse staging banks are currently leased")
+        return leased
+
+    def _release_banks(self, bank_ids: Sequence[int]) -> None:
+        with self._bank_lock:
+            for bid in bank_ids:
+                if bid == 0:
+                    self._sync_bank_in_use = False
+                elif bid not in self._free_prefetch_banks:
+                    self._free_prefetch_banks.append(bid)
 
     @classmethod
     def from_env(
@@ -175,26 +240,31 @@ class ShardioSparseOffloadClient:
         total_comp = 0
         cpu_blocks = kv_blocks.detach().cpu().to(torch.bfloat16).contiguous()
 
-        for start in range(0, n_blocks, self.max_staging_blocks):
-            end = min(start + self.max_staging_blocks, n_blocks)
-            cnt = end - start
-            slot_ids = list(range(cnt))
-            for i in range(cnt):
-                raw = cpu_blocks[start + i].view(torch.uint8).numpy().tobytes()
-                self._pool.write_slot(i, raw)
-            idx, rb, cb = self.client.sparse_append_blocks(
-                session_id=session_id,
-                layer_id=layer_id,
-                pool_id=self._pool_id,
-                slot_ids=slot_ids,
-                token_offset=base_token_offset + start * self.tokens_per_block,
-                tokens_per_block=self.tokens_per_block,
-                cache_salt=cache_salt,
-                model_digest=self.model_digest,
-            )
-            total_indexed += idx
-            total_raw += rb
-            total_comp += cb
+        bank_id = self._acquire_sync_bank()
+        base = bank_id * self.max_staging_blocks
+        try:
+            for start in range(0, n_blocks, self.max_staging_blocks):
+                end = min(start + self.max_staging_blocks, n_blocks)
+                cnt = end - start
+                slot_ids = [base + i for i in range(cnt)]
+                for i in range(cnt):
+                    raw = cpu_blocks[start + i].view(torch.uint8).numpy().tobytes()
+                    self._pool.write_slot(base + i, raw)
+                idx, rb, cb = self.client.sparse_append_blocks(
+                    session_id=session_id,
+                    layer_id=layer_id,
+                    pool_id=self._pool_id,
+                    slot_ids=slot_ids,
+                    token_offset=base_token_offset + start * self.tokens_per_block,
+                    tokens_per_block=self.tokens_per_block,
+                    cache_salt=cache_salt,
+                    model_digest=self.model_digest,
+                )
+                total_indexed += idx
+                total_raw += rb
+                total_comp += cb
+        finally:
+            self._release_banks([bank_id])
         return total_indexed, total_raw, total_comp
 
     def offload_vllm_paged_blocks(
@@ -243,30 +313,35 @@ class ShardioSparseOffloadClient:
     ) -> Tuple[Dict[str, Any], torch.Tensor]:
         """Prunes cold blocks via `DC-Box` (`UB U Midpoint`) and decodes only surviving blocks."""
         q_flat = query.detach().cpu().float().reshape(-1).tolist()
-        dst_slots = list(range(min(max_blocks, self.max_staging_blocks)))
-        resp = self.client.sparse_query_blocks(
-            session_id=session_id,
-            layer_id=layer_id,
-            query=q_flat,
-            top_ub=top_ub,
-            top_mid=top_mid,
-            expand_lo=expand_lo,
-            expand_hi=expand_hi,
-            pool_id=self._pool_id,
-            dst_slot_ids=dst_slots,
-            cache_salt=cache_salt,
-            hint_blocks=hint_blocks,
-        )
-        n_sel = len(resp["selected_blocks"])
-        if n_sel == 0:
-            empty = torch.empty(
-                (0, 2, self.n_kv_heads, self.tokens_per_block, self.head_dim),
-                dtype=torch.bfloat16,
-                device=device or torch.device("cpu"),
+        bank_id = self._acquire_sync_bank()
+        base = bank_id * self.max_staging_blocks
+        dst_slots = [base + i for i in range(min(max_blocks, self.max_staging_blocks))]
+        try:
+            resp = self.client.sparse_query_blocks(
+                session_id=session_id,
+                layer_id=layer_id,
+                query=q_flat,
+                top_ub=top_ub,
+                top_mid=top_mid,
+                expand_lo=expand_lo,
+                expand_hi=expand_hi,
+                pool_id=self._pool_id,
+                dst_slot_ids=dst_slots,
+                cache_salt=cache_salt,
+                hint_blocks=hint_blocks,
             )
-            return resp, empty
+            n_sel = len(resp["selected_blocks"])
+            if n_sel == 0:
+                empty = torch.empty(
+                    (0, 2, self.n_kv_heads, self.tokens_per_block, self.head_dim),
+                    dtype=torch.bfloat16,
+                    device=device or torch.device("cpu"),
+                )
+                return resp, empty
 
-        raw_cat = b"".join(self._pool.read_slot(i) for i in range(n_sel))
+            raw_cat = b"".join(self._pool.read_slot(dst_slots[i]) for i in range(n_sel))
+        finally:
+            self._release_banks([bank_id])
         tensor = torch.frombuffer(bytearray(raw_cat), dtype=torch.bfloat16).reshape(
             n_sel, 2, self.n_kv_heads, self.tokens_per_block, self.head_dim
         )
@@ -287,65 +362,68 @@ class ShardioSparseOffloadClient:
         """
         if not batch_specs:
             return []
-        # Partition Bank 0 (and temporarily borrow any free prefetch banks) across sub-batches
-        # so every item in a batch RPC receives disjoint `dst_slot_ids` in `self._pool`.
-        avail_banks = [0] + list(self._free_prefetch_banks)
+        # Exclusively lease Bank 0 and available prefetch banks for the duration of the batch
+        # so concurrent `start_prefetch()` calls can never double-allocate the same slots.
+        leased_banks = self._acquire_banks(len(batch_specs))
         results_all: List[Tuple[Dict[str, Any], torch.Tensor]] = []
         idx = 0
         total = len(batch_specs)
-        while idx < total:
-            sub_items: List[Dict[str, Any]] = []
-            sub_slot_lists: List[List[int]] = []
-            for bank_id in avail_banks:
-                if idx >= total:
-                    break
-                spec = batch_specs[idx]
-                idx += 1
-                max_b = min(int(spec.get("max_blocks", 16)), self.max_staging_blocks)
-                base = bank_id * self.max_staging_blocks
-                dst_slots = [base + i for i in range(max_b)]
-                sub_slot_lists.append(dst_slots)
-                q_t = spec["query"]
-                q_flat = (
-                    q_t.detach().cpu().float().reshape(-1).tolist()
-                    if hasattr(q_t, "detach")
-                    else [float(x) for x in q_t]
-                )
-                item: Dict[str, Any] = {
-                    "session_id": str(spec["session_id"]),
-                    "layer_id": int(spec["layer_id"]),
-                    "query": q_flat,
-                    "top_ub": int(spec.get("top_ub", 4)),
-                    "top_mid": int(spec.get("top_mid", 2)),
-                    "expand_lo": int(spec.get("expand_lo", -1)),
-                    "expand_hi": int(spec.get("expand_hi", 4)),
-                    "pool_id": self._pool_id,
-                    "dst_slot_ids": dst_slots,
-                    "cache_salt": list(spec.get("cache_salt", b"")),
-                }
-                hints = spec.get("hint_blocks")
-                if hints:
-                    item["hint_blocks"] = [int(b) for b in hints]
-                sub_items.append(item)
+        try:
+            while idx < total:
+                sub_items: List[Dict[str, Any]] = []
+                sub_slot_lists: List[List[int]] = []
+                for bank_id in leased_banks:
+                    if idx >= total:
+                        break
+                    spec = batch_specs[idx]
+                    idx += 1
+                    max_b = min(int(spec.get("max_blocks", 16)), self.max_staging_blocks)
+                    base = bank_id * self.max_staging_blocks
+                    dst_slots = [base + i for i in range(max_b)]
+                    sub_slot_lists.append(dst_slots)
+                    q_t = spec["query"]
+                    q_flat = (
+                        q_t.detach().cpu().float().reshape(-1).tolist()
+                        if hasattr(q_t, "detach")
+                        else [float(x) for x in q_t]
+                    )
+                    item: Dict[str, Any] = {
+                        "session_id": str(spec["session_id"]),
+                        "layer_id": int(spec["layer_id"]),
+                        "query": q_flat,
+                        "top_ub": int(spec.get("top_ub", 4)),
+                        "top_mid": int(spec.get("top_mid", 2)),
+                        "expand_lo": int(spec.get("expand_lo", -1)),
+                        "expand_hi": int(spec.get("expand_hi", 4)),
+                        "pool_id": self._pool_id,
+                        "dst_slot_ids": dst_slots,
+                        "cache_salt": list(spec.get("cache_salt", b"")),
+                    }
+                    hints = spec.get("hint_blocks")
+                    if hints:
+                        item["hint_blocks"] = [int(b) for b in hints]
+                    sub_items.append(item)
 
-            resps = self.client.sparse_query_blocks_batch(sub_items)
-            for resp, dst_slots in zip(resps, sub_slot_lists):
-                n_sel = len(resp["selected_blocks"])
-                if n_sel == 0:
-                    empty = torch.empty(
-                        (0, 2, self.n_kv_heads, self.tokens_per_block, self.head_dim),
-                        dtype=torch.bfloat16,
-                        device=device or torch.device("cpu"),
-                    )
-                    results_all.append((resp, empty))
-                else:
-                    raw_cat = b"".join(self._pool.read_slot(dst_slots[i]) for i in range(n_sel))
-                    tensor = torch.frombuffer(bytearray(raw_cat), dtype=torch.bfloat16).reshape(
-                        n_sel, 2, self.n_kv_heads, self.tokens_per_block, self.head_dim
-                    )
-                    if device is not None:
-                        tensor = tensor.to(device)
-                    results_all.append((resp, tensor))
+                resps = self.client.sparse_query_blocks_batch(sub_items)
+                for resp, dst_slots in zip(resps, sub_slot_lists):
+                    n_sel = len(resp["selected_blocks"])
+                    if n_sel == 0:
+                        empty = torch.empty(
+                            (0, 2, self.n_kv_heads, self.tokens_per_block, self.head_dim),
+                            dtype=torch.bfloat16,
+                            device=device or torch.device("cpu"),
+                        )
+                        results_all.append((resp, empty))
+                    else:
+                        raw_cat = b"".join(self._pool.read_slot(dst_slots[i]) for i in range(n_sel))
+                        tensor = torch.frombuffer(bytearray(raw_cat), dtype=torch.bfloat16).reshape(
+                            n_sel, 2, self.n_kv_heads, self.tokens_per_block, self.head_dim
+                        )
+                        if device is not None:
+                            tensor = tensor.to(device)
+                        results_all.append((resp, tensor))
+        finally:
+            self._release_banks(leased_banks)
         return results_all
 
     def query_into_vllm_scratch(
@@ -392,7 +470,9 @@ class ShardioSparseOffloadClient:
 
     def has_free_prefetch_bank(self) -> bool:
         """Returns True if a dedicated async prefetch staging bank is currently available."""
-        return len(self._free_prefetch_banks) > 0
+        self.reap_quarantined_prefetches()
+        with self._bank_lock:
+            return len(self._free_prefetch_banks) > 0
 
     def start_prefetch(
         self,
@@ -414,12 +494,14 @@ class ShardioSparseOffloadClient:
         finishes copying the decoded tensor out, preventing cross-layer corruption when
         multiple layers stagger prefetches concurrently.
         """
-        if not self._free_prefetch_banks:
-            raise RuntimeError(
-                f"all {self.num_prefetch_banks} async prefetch staging banks are in use; "
-                "collect pending prefetches before launching another"
-            )
-        bank_id = self._free_prefetch_banks.pop()
+        self.reap_quarantined_prefetches()
+        with self._bank_lock:
+            if not self._free_prefetch_banks:
+                raise RuntimeError(
+                    f"all {self.num_prefetch_banks} async prefetch staging banks are in use; "
+                    "collect pending prefetches before launching another"
+                )
+            bank_id = self._free_prefetch_banks.pop()
         n_slots = min(int(max_blocks), self.max_staging_blocks)
         base = bank_id * self.max_staging_blocks
         dst_slots = [base + i for i in range(n_slots)]
@@ -439,9 +521,10 @@ class ShardioSparseOffloadClient:
                 hint_blocks=hint_blocks,
             )
         except Exception:
-            self._free_prefetch_banks.append(bank_id)
+            self._release_banks([bank_id])
             raise
-        self._pending_prefetches[pid] = (bank_id, dst_slots)
+        with self._bank_lock:
+            self._pending_prefetches[pid] = (bank_id, dst_slots)
         return pid
 
     def wait_prefetch_blocks(
@@ -451,10 +534,24 @@ class ShardioSparseOffloadClient:
         timeout_ms: int = 30000,
         device: Optional[torch.device] = None,
     ) -> Tuple[Dict[str, Any], torch.Tensor]:
-        """Collects an async prefetch, copies out its tensor, and releases its staging bank."""
-        bank_id, dst_slots = self._pending_prefetches.pop(int(prefetch_id))
+        """Collects an async prefetch, copies out its tensor, and releases its staging bank.
+
+        If waiting times out while the daemon's background task may still be writing into the
+        bank, the bank is quarantined instead of freed until a subsequent reap confirms
+        daemon completion.
+        """
+        pid = int(prefetch_id)
+        with self._bank_lock:
+            bank_id, dst_slots = self._pending_prefetches.pop(pid)
+        quarantine = False
         try:
-            resp = self.client.sparse_prefetch_wait(int(prefetch_id), timeout_ms=timeout_ms)
+            try:
+                resp = self.client.sparse_prefetch_wait(pid, timeout_ms=timeout_ms)
+            except Exception as exc:
+                # Timeout or transport error leaves daemon-side completion unproven: quarantine!
+                if "[unknown_prefetch]" not in str(exc):
+                    quarantine = True
+                raise
             n_sel = len(resp["selected_blocks"])
             if n_sel == 0:
                 empty = torch.empty(
@@ -471,7 +568,11 @@ class ShardioSparseOffloadClient:
                 tensor = tensor.to(device, non_blocking=True)
             return resp, tensor
         finally:
-            self._free_prefetch_banks.append(bank_id)
+            if quarantine:
+                with self._bank_lock:
+                    self._quarantined_prefetches[pid] = bank_id
+            else:
+                self._release_banks([bank_id])
 
     def wait_prefetch_into_vllm_scratch(
         self,

@@ -1,4 +1,4 @@
-"""Native vLLM V1 Inline In-HBM TurboQuant (`4.27x`–`5.82x`) Paged Attention Backend.
+"""Native vLLM V1 Inline In-HBM TurboQuant (`3.37x`–`5.82x`) Paged Attention Backend.
 
 Activated cleanly via:
 
@@ -8,10 +8,11 @@ Activated cleanly via:
 Architecture:
 - Registered as `--attention-backend CUSTOM` via `vllm.general_plugins` (zero edits to vLLM).
 - Uses vLLM V1's native `AttentionBackend.customize_spec` (`state_content_bytes`) +
-  `KVCacheLayout.LBNHC` so vLLM's own KV cache manager automatically allocates `4.27x`
-  (`turboquant35`, `120 B/tok/head` at `D=128`) or `5.82x` (`turboquant25`, `88 B/tok/head`)
-  more physical KV blocks in HBM — unlocking 4x–6x higher concurrent long-context sessions on
-  any frozen model (including BF16/FP8/NVFP4 weights and NoPE layers) with zero retraining.
+  `KVCacheLayout.LBNHC` so vLLM's own KV cache manager automatically allocates `3.37x`
+  (`turboquant35`, stateless `K6+V3`, `152 B/tok/head` at `D=128`) or `5.82x` (`turboquant25`,
+  `K3+V2`, `88 B/tok/head`) more physical KV blocks in HBM — unlocking 3.4x–5.8x higher
+  concurrent long-context sessions on any frozen model (including BF16/FP8/NVFP4 weights and
+  NoPE layers) with zero retraining and zero mutable per-layer centering state.
 - Decode runs a fused split-K Triton paged-attention kernel directly in rotated TurboQuant
   space (zero per-token FWHT inside the inner loop; one inverse rotation matmul at the end),
   cutting HBM read bandwidth 4x–6x on long-context decode.
@@ -29,7 +30,6 @@ import torch
 import torch.nn.functional as F
 
 from .turboquant_kernels import (
-    _cached_rotations,
     normalize_tq_mode,
     tq_paged_decode_attention,
     tq_paged_prefill_with_history,
@@ -57,6 +57,7 @@ except Exception:  # pragma: no cover - standalone test environments without vLL
 
     class AttentionCGSupport:  # type: ignore[no-redef]
         NEVER = "NEVER"
+        UNIFORM_SINGLE_TOKEN_DECODE = "UNIFORM_SINGLE_TOKEN_DECODE"
         UNIFORM_BATCH = "UNIFORM_BATCH"
 
     class AttentionType:  # type: ignore[no-redef]
@@ -75,7 +76,7 @@ except Exception:  # pragma: no cover - standalone test environments without vLL
         forward_includes_kv_cache_update: bool = True
 
     class AttentionMetadataBuilder:  # type: ignore[no-redef]
-        _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+        _cudagraph_support = AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
 
         def __init__(self, kv_cache_spec: Any, layer_names: List[str], vllm_config: Any, device: Any):
             self.kv_cache_spec = kv_cache_spec
@@ -110,7 +111,7 @@ class ShardioTurboQuantMetadata:
 
 
 class ShardioTurboQuantMetadataBuilder(AttentionMetadataBuilder):
-    _cudagraph_support: ClassVar[Any] = AttentionCGSupport.UNIFORM_BATCH
+    _cudagraph_support: ClassVar[Any] = AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
 
     def __init__(
         self,
@@ -172,28 +173,42 @@ class ShardioTurboQuantAttentionImpl(AttentionImpl):
         chunk_lookback: int = -1,
         **kwargs: Any,
     ) -> None:
-        _ = (
-            alibi_slopes,
-            logits_soft_cap,
-            kv_sharing_target_layer_name,
-            sinks,
-            use_alibi_sqrt,
-            chunk_lookback,
-            kwargs,
-        )
+        _ = kwargs
+        if alibi_slopes is not None:
+            raise ValueError("ShardioTurboQuantAttentionBackend does not support alibi_slopes")
+        if use_alibi_sqrt:
+            raise ValueError("ShardioTurboQuantAttentionBackend does not support use_alibi_sqrt")
+        if logits_soft_cap is not None and float(logits_soft_cap) != 0.0:
+            raise ValueError("ShardioTurboQuantAttentionBackend does not support logits_soft_cap")
+        if sinks is not None:
+            raise ValueError("ShardioTurboQuantAttentionBackend does not support attention sinks")
+        if kv_sharing_target_layer_name is not None:
+            raise ValueError(
+                "ShardioTurboQuantAttentionBackend does not support kv_sharing_target_layer_name"
+            )
+        if int(chunk_lookback) not in (-1, 0):
+            raise ValueError("ShardioTurboQuantAttentionBackend does not support chunk_lookback")
         self.num_heads = int(num_heads)
         self.head_size = int(head_size)
         self.scale = float(scale)
         self.num_kv_heads = int(num_kv_heads)
+        if self.num_kv_heads <= 0 or self.num_heads <= 0 or (self.num_heads % self.num_kv_heads) != 0:
+            raise ValueError(
+                f"ShardioTurboQuantAttentionBackend requires num_heads ({self.num_heads}) "
+                f"divisible by num_kv_heads ({self.num_kv_heads})"
+            )
+        if not ShardioTurboQuantAttentionBackend.supports_head_size(self.head_size):
+            raise ValueError(
+                f"ShardioTurboQuantAttentionBackend requires power-of-2 head_size >= 32, got {self.head_size}"
+            )
         self.sliding_window = int(sliding_window) if sliding_window is not None else None
         self.kv_cache_dtype = kv_cache_dtype
         self.attn_type = attn_type
         self.mode = get_inline_tq_mode()
-        # Fixed-address GPU buffer `[1, H_kv, D]` fp32 (4 KiB/layer) for softmax-invariant
-        # rotated Key centering. Allocated before CUDA Graph capture and updated in-place on
-        # the first real prefill so captured FULL CUDA Graphs read the frozen mean automatically!
+        # Stateless, immutable per-token quantization (no mutable runtime centering vector),
+        # guaranteeing identical packed representations across interleaved requests and
+        # cross-worker ShardioKVConnector prefix restoration.
         self._k_mean_rot: Optional[torch.Tensor] = None
-        self._k_mean_frozen: bool = False
 
     def forward(
         self,
@@ -246,32 +261,17 @@ class ShardioTurboQuantAttentionImpl(AttentionImpl):
                 kv_4d = kv_u8
             elif kv_u8.shape[1] == self.num_kv_heads and kv_u8.shape[3] == slot_b:
                 kv_4d = kv_u8.transpose(1, 2)
-            elif kv_u8.shape[2] == self.num_kv_heads:
+            elif kv_u8.shape[2] == self.num_kv_heads and kv_u8.shape[3] >= slot_b:
                 kv_4d = kv_u8[..., :slot_b]
-            else:
+            elif kv_u8.shape[1] == self.num_kv_heads and kv_u8.shape[3] >= slot_b:
                 kv_4d = kv_u8.transpose(1, 2)[..., :slot_b]
+            else:
+                raise ValueError(
+                    f"Incompatible TurboQuant kv_cache shape {tuple(kv_u8.shape)} for "
+                    f"num_kv_heads={self.num_kv_heads}, slot_bytes={slot_b}"
+                )
         else:
             kv_4d = kv_u8.reshape(-1, kv_u8.shape[1], self.num_kv_heads, slot_b)
-
-        # Ensure fixed-address `_k_mean_rot` buffer exists before CUDA Graph capture so
-        # `HAS_MEAN=True` is baked into captured graphs and in-place `.copy_()` takes effect.
-        if self._k_mean_rot is None:
-            self._k_mean_rot = torch.zeros(
-                (1, self.num_kv_heads, self.head_size), dtype=torch.float32, device=k.device
-            )
-        if (
-            not self._k_mean_frozen
-            and not attn_metadata.is_pure_decode
-            and num_actual >= 8
-            and not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
-        ):
-            valid_slots = attn_metadata.slot_mapping >= 0
-            if int(valid_slots.sum().item()) >= 8:
-                r_t, _ = _cached_rotations(self.head_size, str(k.device), k.dtype)
-                k_valid = k[valid_slots]
-                mean_val = torch.matmul(k_valid, r_t).to(torch.float32).mean(dim=0, keepdim=True)
-                self._k_mean_rot.copy_(mean_val)
-                self._k_mean_frozen = True
 
         tq_quantize_and_store_paged(
             k,
@@ -403,7 +403,15 @@ class ShardioTurboQuantAttentionBackend(AttentionBackend):
 
     @classmethod
     def supports_head_size(cls, head_size: int) -> bool:
-        return head_size >= 16 and (head_size & (head_size - 1)) == 0
+        return head_size >= 32 and (head_size & (head_size - 1)) == 0
+
+    @classmethod
+    def supports_alibi_sqrt(cls) -> bool:
+        return False
+
+    @classmethod
+    def supports_sink(cls) -> bool:
+        return False
 
     @classmethod
     def supports_sliding_window(cls) -> bool:

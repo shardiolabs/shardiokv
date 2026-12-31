@@ -136,9 +136,9 @@ class TestInlineTurboQuantKernels(unittest.TestCase):
         from shardiokv_vllm.turboquant_kernels import tq_compression_ratio, tq_slot_bytes
 
         # D=128: BF16 is 512 B/tok/head
-        self.assertEqual(tq_slot_bytes(128, "turboquant35"), 120)
+        self.assertEqual(tq_slot_bytes(128, "turboquant35"), 152)
         self.assertEqual(tq_slot_bytes(128, "turboquant25"), 88)
-        self.assertGreater(tq_compression_ratio(128, "turboquant35"), 4.25)
+        self.assertGreater(tq_compression_ratio(128, "turboquant35"), 3.35)
         self.assertGreater(tq_compression_ratio(128, "turboquant25"), 5.80)
         # 8-byte alignment across all standard head_dims
         for d in (64, 128, 256):
@@ -301,7 +301,7 @@ class TestInlineTurboQuantKernels(unittest.TestCase):
             os.environ["SHARDIOKV_INLINE_KV"] = "turboquant35"
             s35 = ShardioTurboQuantAttentionBackend.customize_spec(_DummySpec())
             self.assertEqual(s35.dtype, torch.uint8)
-            self.assertEqual(s35.state_content_bytes, 120)
+            self.assertEqual(s35.state_content_bytes, 152)
 
             os.environ["SHARDIOKV_INLINE_KV"] = "turboquant25"
             s25 = ShardioTurboQuantAttentionBackend.customize_spec(_DummySpec())
@@ -312,6 +312,461 @@ class TestInlineTurboQuantKernels(unittest.TestCase):
                 os.environ.pop("SHARDIOKV_INLINE_KV", None)
             else:
                 os.environ["SHARDIOKV_INLINE_KV"] = old
+
+    def test_interleaved_short_and_long_requests_are_bit_identical(self) -> None:
+        from shardiokv_vllm.turboquant_backend import (
+            ShardioTurboQuantAttentionImpl,
+            ShardioTurboQuantMetadata,
+        )
+        from shardiokv_vllm.turboquant_kernels import tq_slot_bytes
+
+        torch.manual_seed(11)
+        h_q, h_kv, d, bs = 4, 2, 64, 16
+        slot_b = tq_slot_bytes(d, "turboquant35")
+        scale = 1.0 / math.sqrt(d)
+
+        q0 = torch.randn((1, h_q, d), dtype=torch.bfloat16)
+        k0 = torch.randn((1, h_kv, d), dtype=torch.bfloat16) + 5.0
+        v0 = torch.randn((1, h_kv, d), dtype=torch.bfloat16)
+        q1 = torch.randn((1, h_q, d), dtype=torch.bfloat16)
+        k1 = torch.randn((1, h_kv, d), dtype=torch.bfloat16) - 3.0
+        v1 = torch.randn((1, h_kv, d), dtype=torch.bfloat16)
+
+        k_other = torch.randn((16, h_kv, d), dtype=torch.bfloat16) + 25.0
+        v_other = torch.randn((16, h_kv, d), dtype=torch.bfloat16)
+        q_other = torch.randn((16, h_q, d), dtype=torch.bfloat16)
+
+        def _run_session(*, interleave: bool) -> torch.Tensor:
+            impl = ShardioTurboQuantAttentionImpl(
+                num_heads=h_q, head_size=d, scale=scale, num_kv_heads=h_kv
+            )
+            kv = torch.zeros((4, bs, h_kv, slot_b), dtype=torch.uint8)
+            m0 = ShardioTurboQuantMetadata(
+                num_reqs=1,
+                num_actual_tokens=1,
+                max_query_len=1,
+                max_seq_len=1,
+                slot_mapping=torch.tensor([0], dtype=torch.long),
+                block_table=torch.tensor([[0]], dtype=torch.int32),
+                seq_lens=torch.tensor([1], dtype=torch.int32),
+                query_start_loc_cpu=[0, 1],
+                seq_lens_cpu=[1],
+                is_pure_decode=True,
+            )
+            impl.forward(None, q0, k0, v0, kv, m0)
+            if interleave:
+                m_other = ShardioTurboQuantMetadata(
+                    num_reqs=1,
+                    num_actual_tokens=16,
+                    max_query_len=16,
+                    max_seq_len=16,
+                    slot_mapping=torch.arange(16, 32, dtype=torch.long),
+                    block_table=torch.tensor([[1]], dtype=torch.int32),
+                    seq_lens=torch.tensor([16], dtype=torch.int32),
+                    query_start_loc_cpu=[0, 16],
+                    seq_lens_cpu=[16],
+                    is_pure_decode=False,
+                )
+                impl.forward(None, q_other, k_other, v_other, kv, m_other)
+            m1 = ShardioTurboQuantMetadata(
+                num_reqs=1,
+                num_actual_tokens=1,
+                max_query_len=1,
+                max_seq_len=2,
+                slot_mapping=torch.tensor([1], dtype=torch.long),
+                block_table=torch.tensor([[0]], dtype=torch.int32),
+                seq_lens=torch.tensor([2], dtype=torch.int32),
+                query_start_loc_cpu=[0, 1],
+                seq_lens_cpu=[2],
+                is_pure_decode=True,
+            )
+            return impl.forward(None, q1, k1, v1, kv, m1)
+
+        out_clean = _run_session(interleave=False)
+        out_interleaved = _run_session(interleave=True)
+        self.assertTrue(
+            torch.equal(out_clean, out_interleaved),
+            f"interleaved prefill altered session output: max diff={(out_clean.float() - out_interleaved.float()).abs().max().item()}",
+        )
+
+    def test_cross_worker_prefix_restoration_is_bit_identical(self) -> None:
+        from shardiokv_vllm.turboquant_backend import (
+            ShardioTurboQuantAttentionImpl,
+            ShardioTurboQuantMetadata,
+        )
+        from shardiokv_vllm.turboquant_kernels import tq_slot_bytes
+
+        torch.manual_seed(29)
+        h_q, h_kv, d, bs = 4, 2, 64, 16
+        slot_b = tq_slot_bytes(d, "turboquant35")
+        scale = 1.0 / math.sqrt(d)
+
+        # Worker A prefills a 16-token prefix; Worker B runs an unrelated prefill first,
+        # then restores Worker A's raw packed uint8 prefix bytes and decodes token 17.
+        worker_a = ShardioTurboQuantAttentionImpl(num_heads=h_q, head_size=d, scale=scale, num_kv_heads=h_kv)
+        worker_b = ShardioTurboQuantAttentionImpl(num_heads=h_q, head_size=d, scale=scale, num_kv_heads=h_kv)
+        kv_a = torch.zeros((4, bs, h_kv, slot_b), dtype=torch.uint8)
+        kv_b = torch.zeros((4, bs, h_kv, slot_b), dtype=torch.uint8)
+
+        q_p = torch.randn((16, h_q, d), dtype=torch.bfloat16)
+        k_p = torch.randn((16, h_kv, d), dtype=torch.bfloat16) + 12.0
+        v_p = torch.randn((16, h_kv, d), dtype=torch.bfloat16)
+        meta_p = ShardioTurboQuantMetadata(
+            num_reqs=1,
+            num_actual_tokens=16,
+            max_query_len=16,
+            max_seq_len=16,
+            slot_mapping=torch.arange(0, 16, dtype=torch.long),
+            block_table=torch.tensor([[0]], dtype=torch.int32),
+            seq_lens=torch.tensor([16], dtype=torch.int32),
+            query_start_loc_cpu=[0, 16],
+            seq_lens_cpu=[16],
+            is_pure_decode=False,
+        )
+        worker_a.forward(None, q_p, k_p, v_p, kv_a, meta_p)
+
+        # Worker B runs a wildly different prefill into block 2 first.
+        worker_b.forward(
+            None,
+            torch.randn((16, h_q, d), dtype=torch.bfloat16),
+            torch.randn((16, h_kv, d), dtype=torch.bfloat16) - 40.0,
+            torch.randn((16, h_kv, d), dtype=torch.bfloat16),
+            kv_b,
+            ShardioTurboQuantMetadata(
+                num_reqs=1,
+                num_actual_tokens=16,
+                max_query_len=16,
+                max_seq_len=16,
+                slot_mapping=torch.arange(32, 48, dtype=torch.long),
+                block_table=torch.tensor([[2]], dtype=torch.int32),
+                seq_lens=torch.tensor([16], dtype=torch.int32),
+                query_start_loc_cpu=[0, 16],
+                seq_lens_cpu=[16],
+                is_pure_decode=False,
+            ),
+        )
+        # External restore: copy raw packed block 0 bytes from Worker A into Worker B block 0.
+        kv_b[0].copy_(kv_a[0])
+
+        q_d = torch.randn((1, h_q, d), dtype=torch.bfloat16)
+        k_d = torch.randn((1, h_kv, d), dtype=torch.bfloat16) + 12.0
+        v_d = torch.randn((1, h_kv, d), dtype=torch.bfloat16)
+        meta_d = ShardioTurboQuantMetadata(
+            num_reqs=1,
+            num_actual_tokens=1,
+            max_query_len=1,
+            max_seq_len=17,
+            slot_mapping=torch.tensor([16], dtype=torch.long),
+            block_table=torch.tensor([[0, 1]], dtype=torch.int32),
+            seq_lens=torch.tensor([17], dtype=torch.int32),
+            query_start_loc_cpu=[0, 1],
+            seq_lens_cpu=[17],
+            is_pure_decode=True,
+        )
+        out_a = worker_a.forward(None, q_d, k_d, v_d, kv_a, meta_d)
+        out_b = worker_b.forward(None, q_d, k_d, v_d, kv_b, meta_d)
+        self.assertTrue(torch.equal(out_a, out_b))
+
+    def test_chunked_prefill_sliding_window_matches_dense_reference(self) -> None:
+        from shardiokv_vllm.turboquant_kernels import (
+            tq_paged_prefill_with_history,
+            tq_quantize_and_store_paged,
+            tq_slot_bytes,
+        )
+
+        # Reproduce exact P1 #5 scenario: 1 historical token, 4 active tokens, sliding_window=2.
+        h_q, h_kv, d, bs = 2, 2, 64, 16
+        slot_b = tq_slot_bytes(d, "turboquant35")
+        kv = torch.zeros((2, bs, h_kv, slot_b), dtype=torch.uint8)
+        scale = 1.0 / math.sqrt(d)
+
+        q_hist = torch.zeros((1, h_q, d), dtype=torch.bfloat16)
+        k_hist = torch.zeros((1, h_kv, d), dtype=torch.bfloat16)
+        v_hist = torch.full((1, h_kv, d), 5.0, dtype=torch.bfloat16)
+        tq_quantize_and_store_paged(k_hist, v_hist, kv, torch.tensor([0], dtype=torch.long), mode="turboquant35")
+
+        q_cur = torch.zeros((4, h_q, d), dtype=torch.bfloat16)
+        k_cur = torch.zeros((4, h_kv, d), dtype=torch.bfloat16)
+        # Put non-zero value ONLY at active-chunk token 0 (absolute pos 1), which is OUTSIDE
+        # the window of 2 for the final query (absolute pos 4 -> sees only pos 3 and 4).
+        v_cur = torch.zeros((4, h_kv, d), dtype=torch.bfloat16)
+        v_cur[0] = 1.0
+
+        out = tq_paged_prefill_with_history(
+            q_cur,
+            k_cur,
+            v_cur,
+            kv,
+            torch.tensor([0], dtype=torch.int32),
+            seq_len=5,
+            scale=scale,
+            mode="turboquant35",
+            sliding_window=2,
+        )
+        # Final query (pos 4) may attend ONLY to pos 3 and pos 4 (both V=0), never pos 0 or 1!
+        self.assertLess(out[3].abs().max().item(), 1e-5)
+
+        # Compare chunked execution directly against dense masked reference using identical
+        # dequantized history + active chunk across realistic random tensors and sliding_window=6.
+        from shardiokv_vllm.turboquant_kernels import _cached_rotations, tq_dequantize_slots_rotated
+
+        torch.manual_seed(91)
+        past_len, cur_len, sw = 10, 12, 6
+        kv2 = torch.zeros((4, bs, h_kv, slot_b), dtype=torch.uint8)
+        k_p = torch.randn((past_len, h_kv, d), dtype=torch.bfloat16)
+        v_p = torch.randn((past_len, h_kv, d), dtype=torch.bfloat16)
+        tq_quantize_and_store_paged(
+            k_p, v_p, kv2, torch.arange(past_len, dtype=torch.long), mode="turboquant35"
+        )
+        q_c = torch.randn((cur_len, h_q, d), dtype=torch.bfloat16)
+        k_c = torch.randn((cur_len, h_kv, d), dtype=torch.bfloat16)
+        v_c = torch.randn((cur_len, h_kv, d), dtype=torch.bfloat16)
+        out_chunked = tq_paged_prefill_with_history(
+            q_c,
+            k_c,
+            v_c,
+            kv2,
+            torch.tensor([0, 1], dtype=torch.int32),
+            seq_len=past_len + cur_len,
+            scale=scale,
+            mode="turboquant35",
+            sliding_window=sw,
+        )
+        # Reconstruct exact dequantized history K/V in unrotated space for dense masked reference.
+        _, r_inv = _cached_rotations(d, "cpu", torch.float32)
+        kh_rot, vh_rot = tq_dequantize_slots_rotated(kv2[0, :past_len], d, mode="turboquant35")
+        k_all = torch.cat([torch.matmul(kh_rot, r_inv), k_c.float()], dim=0).transpose(0, 1).unsqueeze(0)
+        v_all = torch.cat([torch.matmul(vh_rot, r_inv), v_c.float()], dim=0).transpose(0, 1).unsqueeze(0)
+        q_all = q_c.float().transpose(0, 1).unsqueeze(0)
+        qi = (past_len + torch.arange(cur_len))[:, None]
+        ki = torch.arange(past_len + cur_len)[None, :]
+        mask = ((ki <= qi) & (ki > qi - sw)).unsqueeze(0).unsqueeze(0)
+        out_dense = F.scaled_dot_product_attention(q_all, k_all, v_all, attn_mask=mask, scale=scale)[0].transpose(0, 1)
+        self.assertLess((out_chunked.float() - out_dense.float()).abs().max().item(), 2e-2)
+        _ = q_hist
+
+    def test_head_dim_alignment_and_validation(self) -> None:
+        from shardiokv_vllm.turboquant_backend import (
+            AttentionCGSupport,
+            ShardioTurboQuantAttentionBackend,
+            ShardioTurboQuantAttentionImpl,
+            ShardioTurboQuantMetadataBuilder,
+        )
+        from shardiokv_vllm.turboquant_kernels import (
+            tq_dequantize_slots_rotated,
+            tq_paged_decode_attention,
+            tq_quantize_and_store_paged,
+            tq_slot_bytes,
+        )
+
+        # P1 #11: CUDA graph advertisement must be UNIFORM_SINGLE_TOKEN_DECODE.
+        self.assertEqual(
+            ShardioTurboQuantMetadataBuilder._cudagraph_support,
+            AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE,
+        )
+
+        # P1 #12: D=16 rejected; D=32, 64, 128, 256 roundtrip singleton slots cleanly.
+        self.assertFalse(ShardioTurboQuantAttentionBackend.supports_head_size(16))
+        with self.assertRaises(ValueError):
+            tq_slot_bytes(16, "turboquant35")
+        with self.assertRaises(ValueError):
+            tq_slot_bytes(16, "turboquant25")
+
+        for d in (32, 64, 128, 256):
+            self.assertTrue(ShardioTurboQuantAttentionBackend.supports_head_size(d))
+            for mode in ("turboquant35", "turboquant25"):
+                sb = tq_slot_bytes(d, mode)
+                self.assertEqual(sb % 4, 0)
+                kv = torch.zeros((1, 16, 1, sb), dtype=torch.uint8)
+                k = torch.randn((1, 1, d), dtype=torch.bfloat16)
+                v = torch.randn((1, 1, d), dtype=torch.bfloat16)
+                tq_quantize_and_store_paged(k, v, kv, torch.tensor([0], dtype=torch.long), mode=mode)
+                kh, vh = tq_dequantize_slots_rotated(kv[0, 0], d, mode=mode)
+                self.assertEqual(kh.shape, (1, d))
+                self.assertEqual(vh.shape, (1, d))
+
+        # Invalid GQA / slot width rejected.
+        kv32 = torch.zeros((1, 16, 3, tq_slot_bytes(32, "turboquant35")), dtype=torch.uint8)
+        with self.assertRaises(ValueError):
+            tq_paged_decode_attention(
+                torch.randn((1, 4, 32), dtype=torch.bfloat16),
+                kv32,
+                torch.zeros((1, 1), dtype=torch.int32),
+                torch.tensor([1], dtype=torch.int32),
+                scale=1.0,
+            )
+        with self.assertRaises(ValueError):
+            ShardioTurboQuantAttentionImpl(num_heads=4, head_size=16, scale=1.0, num_kv_heads=2)
+
+    def test_backend_rejects_unsupported_attention_semantics(self) -> None:
+        from shardiokv_vllm.turboquant_backend import (
+            ShardioTurboQuantAttentionBackend,
+            ShardioTurboQuantAttentionImpl,
+        )
+
+        self.assertFalse(ShardioTurboQuantAttentionBackend.supports_alibi_sqrt())
+        self.assertFalse(ShardioTurboQuantAttentionBackend.supports_sink())
+
+        base = dict(num_heads=8, head_size=64, scale=0.125, num_kv_heads=2)
+        for bad_kw in (
+            {"alibi_slopes": [0.5] * 8},
+            {"use_alibi_sqrt": True},
+            {"logits_soft_cap": 30.0},
+            {"sinks": torch.zeros(8)},
+            {"kv_sharing_target_layer_name": "model.layers.0.self_attn"},
+            {"chunk_lookback": 1},
+        ):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad_kw}"):
+                ShardioTurboQuantAttentionImpl(**base, **bad_kw)
+
+    def test_batched_sparse_3zone_decode_validation_and_empty_row(self) -> None:
+        from shardiokv_vllm.lse_merge import triton_sparse_batched_decode
+
+        b, h_q, h_kv, d = 2, 4, 2, 32
+        scale = 1.0 / math.sqrt(d)
+        q = torch.randn((b, h_q, d), dtype=torch.bfloat16)
+        sk = torch.randn((1, h_kv, 4, d), dtype=torch.bfloat16)
+        sv = torch.randn((1, h_kv, 4, d), dtype=torch.bfloat16)
+
+        # All-empty request must overwrite supplied output sentinel (42) with 0!
+        out_sentinel = torch.full_like(q, 42.0)
+        triton_sparse_batched_decode(
+            q,
+            [(sk, sv, None, None, None, None), (None, None, None, None, None, None)],
+            num_kv_heads=h_kv,
+            scale=scale,
+            out=out_sentinel,
+        )
+        self.assertTrue(torch.all(out_sentinel[1] == 0.0).item())
+
+        # Batch cardinality mismatch raises ValueError.
+        with self.assertRaises(ValueError):
+            triton_sparse_batched_decode(q, [(sk, sv, None, None, None, None)], num_kv_heads=h_kv, scale=scale)
+
+        # Half-missing pair raises ValueError.
+        with self.assertRaises(ValueError):
+            triton_sparse_batched_decode(
+                q,
+                [(sk, None, None, None, None, None), (None, None, None, None, None, None)],
+                num_kv_heads=h_kv,
+                scale=scale,
+            )
+
+        # Mismatched K/V head strides on CUDA/CPU still compute exact result via fallback.
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        qd = q[:1].to(device)
+        k_cap = torch.randn((1, h_kv, 12, d), device=device, dtype=torch.bfloat16)
+        v_cap = torch.randn((1, h_kv, 20, d), device=device, dtype=torch.bfloat16)
+        k_view = k_cap[:, :, :4, :]
+        v_view = v_cap[:, :, :4, :]
+        out_mm = triton_sparse_batched_decode(
+            qd, [(k_view, v_view, None, None, None, None)], num_kv_heads=h_kv, scale=scale
+        )
+        ref = F.scaled_dot_product_attention(
+            qd.transpose(0, 1).unsqueeze(0),
+            k_view.repeat_interleave(h_q // h_kv, dim=1),
+            v_view.repeat_interleave(h_q // h_kv, dim=1),
+            scale=scale,
+        )[0, :, 0, :]
+        self.assertLess((out_mm[0].float() - ref.float()).abs().max().item(), 2e-2)
+
+    def test_sparse_cache_single_kv_head_rolling_eviction_and_active_bytes(self) -> None:
+        from shardiokv_vllm.sparse_cache import ShardioSparseCache
+
+        offloaded: list[torch.Tensor] = []
+
+        class _FakeSparseClient:
+            def append_cold_blocks(self, *, kv_blocks: torch.Tensor, **_kw):
+                offloaded.append(kv_blocks.clone())
+                return int(kv_blocks.shape[0]), int(kv_blocks.numel() * 2), int(kv_blocks.numel())
+
+        # Reproduce exact P1 #4 & P2 #1 case: H_kv=1, recent_window=4, block_size=2, sink=0.
+        cache = ShardioSparseCache(
+            sparse_client=_FakeSparseClient(),  # type: ignore[arg-type]
+            session_id="mqa-1h",
+            num_hidden_layers=1,
+            sink_tokens=0,
+            recent_window=4,
+            block_size=2,
+        )
+        d = 16
+        # Prefill 2 tokens (values 0, 1), then single-token decode tokens 2, 3, 4, 5.
+        k01 = torch.stack([torch.full((d,), 0.0), torch.full((d,), 1.0)], dim=0).view(1, 1, 2, d).to(torch.bfloat16)
+        cache.update(k01, k01, layer_idx=0)
+        for tok_val in (2.0, 3.0, 4.0, 5.0):
+            kt = torch.full((1, 1, 1, d), tok_val, dtype=torch.bfloat16)
+            cache.update(kt, kt, layer_idx=0)
+
+        # Must have evicted tokens [0, 1], NOT [2, 3]!
+        self.assertEqual(len(offloaded), 1)
+        evicted_vals = offloaded[0][0, 0, 0, :, 0].float().tolist()
+        self.assertEqual(evicted_vals, [0.0, 1.0])
+        lb = cache._layers[0]
+        assert lb.recent_k is not None and lb.recent_k_cap is not None
+        recent_vals = lb.recent_k[0, 0, :, 0].float().tolist()
+        self.assertEqual(recent_vals, [2.0, 3.0, 4.0, 5.0])
+
+        # active_gpu_kv_bytes must count full backing capacity buffers, not just logical views.
+        expected_cap_bytes = lb.recent_k_cap.untyped_storage().nbytes() + lb.recent_v_cap.untyped_storage().nbytes()
+        self.assertEqual(cache.active_gpu_kv_bytes(), expected_cap_bytes)
+
+    def test_cuda_graph_replay_across_changing_seq_lens(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA not available")
+        from shardiokv_vllm.turboquant_backend import (
+            ShardioTurboQuantAttentionImpl,
+            ShardioTurboQuantMetadata,
+        )
+        from shardiokv_vllm.turboquant_kernels import tq_slot_bytes
+
+        torch.manual_seed(55)
+        h_q, h_kv, d, bs = 8, 2, 64, 16
+        slot_b = tq_slot_bytes(d, "turboquant35")
+        scale = 1.0 / math.sqrt(d)
+        impl = ShardioTurboQuantAttentionImpl(num_heads=h_q, head_size=d, scale=scale, num_kv_heads=h_kv)
+        kv = torch.zeros((4, bs, h_kv, slot_b), dtype=torch.uint8, device="cuda")
+
+        q_buf = torch.randn((1, h_q, d), dtype=torch.bfloat16, device="cuda")
+        k_buf = torch.randn((1, h_kv, d), dtype=torch.bfloat16, device="cuda")
+        v_buf = torch.randn((1, h_kv, d), dtype=torch.bfloat16, device="cuda")
+        out_buf = torch.empty_like(q_buf)
+        slot_map = torch.tensor([0], dtype=torch.long, device="cuda")
+        bt = torch.tensor([[0, 1]], dtype=torch.int32, device="cuda")
+        seq_lens = torch.tensor([1], dtype=torch.int32, device="cuda")
+        meta = ShardioTurboQuantMetadata(
+            num_reqs=1,
+            num_actual_tokens=1,
+            max_query_len=1,
+            max_seq_len=32,
+            slot_mapping=slot_map,
+            block_table=bt,
+            seq_lens=seq_lens,
+            query_start_loc_cpu=[0, 1],
+            seq_lens_cpu=[],
+            is_pure_decode=True,
+        )
+
+        # Warmup before capture
+        impl.forward(None, q_buf, k_buf, v_buf, kv, meta, output=out_buf)
+        torch.cuda.synchronize()
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            impl.forward(None, q_buf, k_buf, v_buf, kv, meta, output=out_buf)
+        torch.cuda.synchronize()
+
+        # Replay across increasing sequence lengths (1 -> 2 -> 18) and compare against eager!
+        for step in (1, 2, 18):
+            q_buf.copy_(torch.randn_like(q_buf))
+            k_buf.copy_(torch.randn_like(k_buf))
+            v_buf.copy_(torch.randn_like(v_buf))
+            slot_map.fill_(step - 1)
+            seq_lens.fill_(step)
+            g.replay()
+            torch.cuda.synchronize()
+            graph_out = out_buf.clone()
+            eager_out = impl.forward(None, q_buf, k_buf, v_buf, kv, meta)
+            self.assertLess((graph_out.float() - eager_out.float()).abs().max().item(), 1e-3)
 
 
 if __name__ == "__main__":

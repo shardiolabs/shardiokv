@@ -145,6 +145,7 @@ class AttnGroupSpec:
     is_mla: bool = False
     is_draft: bool = False
     kv_dtype: str = "bf16"
+    packed_format: Optional[str] = None
     n_kv_heads: int = 0
     head_dim: int = 0
     slot_bytes: int = 0
@@ -233,6 +234,33 @@ def _normalize_dtype_tag(raw_dtype: Any, fallback: str = "bf16") -> str:
     if "float32" in s or "fp32" in s:
         return "fp32"
     return fallback
+
+
+def _resolve_packed_format_tag(
+    spec: Any,
+    cache_kv_dtype_cfg: str,
+    state_cb: Optional[int],
+    head_dim: int,
+) -> Optional[str]:
+    """Build an unambiguous packed-KV format identity for scheduler/worker layout fingerprints."""
+    if state_cb is None:
+        return None
+    explicit = getattr(spec, "packed_format", None)
+    if explicit:
+        return f"{explicit}:sb{state_cb}"
+    inline_env = os.environ.get("SHARDIOKV_INLINE_KV", "").strip()
+    if inline_env:
+        try:
+            from .turboquant_kernels import normalize_tq_mode, tq_slot_bytes
+
+            tq_mode = normalize_tq_mode(inline_env)
+            if tq_slot_bytes(head_dim, tq_mode) == state_cb:
+                return f"inline_tq:{tq_mode}:v2:sb{state_cb}:center=none"
+        except Exception:
+            pass
+    spec_cls = type(spec).__name__ if spec is not None else "unknown"
+    quant_mode = getattr(spec, "kv_quant_mode", None) or cache_kv_dtype_cfg or "auto"
+    return f"packed_u8:{str(quant_mode).lower()}:{spec_cls}:sb{state_cb}"
 
 
 def _is_draft_layer_name(layer_name: str) -> bool:
@@ -486,8 +514,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     or "ultraquant" in cache_kv_dtype_cfg.lower()
                 ):
                     g_dtype = "packed_u8"
+                    g_packed_format = _resolve_packed_format_tag(spec, cache_kv_dtype_cfg, state_cb, g_hd)
                     est_slot_bytes = bs * max(1, g_kvh) * state_cb
                 else:
+                    g_packed_format = None
                     elem_b = 1 if g_dtype in ("fp8", "nvfp4") else (4 if g_dtype == "fp32" else 2)
                     est_slot_bytes = (
                         bs * g_hd * elem_b if is_mla else 2 * bs * max(1, g_kvh) * g_hd * elem_b
@@ -502,6 +532,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     is_mla=is_mla,
                     is_draft=is_draft,
                     kv_dtype=g_dtype,
+                    packed_format=g_packed_format,
                     n_kv_heads=g_kvh,
                     head_dim=g_hd,
                     slot_bytes=est_slot_bytes,
@@ -594,6 +625,9 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         self.n_kv_heads = int(n_kv_heads)
         self.head_dim = int(head_dim)
         self.dtype = str(dtype)
+        self.packed_format: Optional[str] = (
+            self._primary_attn_group.packed_format if self._primary_attn_group is not None else None
+        )
         self.slot_bytes = int(slot_bytes)
         self.preferred_codec = str(preferred_codec)
         self.tp_size = resolved_tp_size
@@ -921,7 +955,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     if sb > 0:
                         grp.slot_bytes = sb
                         if det_dtype is not None:
-                            if grp.kv_dtype != "nvfp4":
+                            if grp.kv_dtype not in ("nvfp4", "packed_u8"):
                                 grp.kv_dtype = det_dtype
                         if is_mla:
                             grp.is_mla = True
@@ -1319,12 +1353,17 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 flush=True,
             )
 
-    def _build_layout(self, kv_rank: int, pp_rank: int = 0) -> Dict[str, Any]:
+    def _build_layout(
+        self, kv_rank: int, pp_rank: int = 0, packed_format: Optional[str] = None
+    ) -> Dict[str, Any]:
         layout_tag = (
             "K_THEN_V_NHD"
             if self.pp_size <= 1
             else f"K_THEN_V_NHD:pp{int(pp_rank)}of{self.pp_size}"
         )
+        eff_pf = getattr(self, "packed_format", None) if packed_format is None else packed_format
+        if eff_pf:
+            layout_tag = f"{layout_tag}:pf={eff_pf}"
         return {
             "engine_kind": "vllm",
             "dtype": self.dtype,
@@ -1335,8 +1374,10 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             "n_kv_heads": self.n_kv_heads,
         }
 
-    def _layout_digest_for_rank(self, kv_rank: int, pp_rank: int = 0) -> bytes:
-        layout = self._build_layout(kv_rank, pp_rank)
+    def _layout_digest_for_rank(
+        self, kv_rank: int, pp_rank: int = 0, packed_format: Optional[str] = None
+    ) -> bytes:
+        layout = self._build_layout(kv_rank, pp_rank, packed_format=packed_format)
         return hashlib.sha256(repr(sorted(layout.items())).encode("utf-8")).digest()
 
     def _get_prefix_digests(
@@ -1376,7 +1417,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             n_full = min(n_full, max_chunks)
         if n_full <= 0:
             return []
-        eff_layout_digest = self.layout_digest if layout_digest is None else layout_digest
+        self_pf = getattr(self, "packed_format", None)
+        eff_layout_digest = (
+            self._layout_digest_for_rank(self.kv_rank, self.pp_rank, packed_format=grp.packed_format)
+            if (layout_digest is None and grp is not None and grp.packed_format != self_pf)
+            else (self.layout_digest if layout_digest is None else layout_digest)
+        )
         digests = (
             prefix_digests
             if (prefix_digests is not None and len(prefix_digests) >= n_full)
@@ -1420,7 +1466,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             n_full = min(n_full, max_chunks)
         if n_full <= 0:
             return []
-        eff_layout_digest = self.layout_digest if layout_digest is None else layout_digest
+        self_pf = getattr(self, "packed_format", None)
+        eff_layout_digest = (
+            self._layout_digest_for_rank(self.kv_rank, self.pp_rank, packed_format=grp.packed_format)
+            if (layout_digest is None and grp is not None and grp.packed_format != self_pf)
+            else (self.layout_digest if layout_digest is None else layout_digest)
+        )
         digests = (
             prefix_digests[:n_full]
             if (prefix_digests is not None and len(prefix_digests) >= n_full)
@@ -1526,7 +1577,13 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         hex_mode = self._use_hex_wire_keys() if use_hex is None else use_hex
         flat_keys: List[Any] = []
         n_series = 0
-        for pp_r, _tp_r, ld in self._probe_rank_specs:
+        self_pf = getattr(self, "packed_format", None)
+        for pp_r, tp_r, ld in self._probe_rank_specs:
+            eff_ld = (
+                self._layout_digest_for_rank(tp_r, pp_r, packed_format=grp.packed_format)
+                if (grp is not None and grp.packed_format != self_pf)
+                else ld
+            )
             lids = stage_layer_ids.get(pp_r, [])
             for lid in lids:
                 keys: Sequence[Any] = (
@@ -1537,7 +1594,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         channel=channel,
                         max_chunks=n_chunks,
                         grp=grp,
-                        layout_digest=ld,
+                        layout_digest=eff_ld,
                         prefix_digests=digests,
                     )
                     if hex_mode
@@ -1548,7 +1605,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         channel=channel,
                         max_chunks=n_chunks,
                         grp=grp,
-                        layout_digest=ld,
+                        layout_digest=eff_ld,
                         prefix_digests=digests,
                     )
                 )
@@ -1755,7 +1812,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         if swa_grp.sink_len > 0
                         else 0
                     )
-                    hybrid_slices.append(("swa", (win_chunks, sink_chunks), len(hybrid_keys), ns))
+                    partial_sink_chunk = (
+                        swa_grp.sink_len > 0 and (swa_grp.sink_len % self.chunk_tokens) != 0
+                    )
+                    hybrid_slices.append(
+                        ("swa", (win_chunks, sink_chunks, partial_sink_chunk), len(hybrid_keys), ns)
+                    )
                     hybrid_keys.extend(sk)
 
                 for _m_gid, _m_bs, m_lnames in self._mamba_groups:
@@ -1790,7 +1852,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     hybrid_slices.append(("indexer", None, len(hybrid_keys), ns))
                     hybrid_keys.extend(ik)
 
-                swa_constraints: List[Tuple[int, int, List[bool]]] = []
+                swa_constraints: List[Tuple[int, int, bool, List[bool]]] = []
                 mamba_constraints: List[List[bool]] = []
                 indexer_present: Optional[List[bool]] = None
                 if hybrid_slices:
@@ -1804,8 +1866,8 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 for c in range(attn_matched)
                             ]
                         if kind == "swa":
-                            win_c, sink_c = meta_val
-                            swa_constraints.append((int(win_c), int(sink_c), vec))
+                            win_c, sink_c, partial_sink = meta_val
+                            swa_constraints.append((int(win_c), int(sink_c), bool(partial_sink), vec))
                         elif kind == "mamba":
                             mamba_constraints.append(vec)
                         elif kind == "indexer":
@@ -1818,16 +1880,29 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
             if swa_constraints or mamba_constraints or indexer_present is not None:
                 best_c = 0
-                for c in range(attn_matched, 0, -1):
-                    if indexer_present is not None and not all(indexer_present[:c]):
+                for c in range(attn_matched, local_chunks, -1):
+                    if indexer_present is not None and not all(indexer_present[local_chunks:c]):
                         continue
                     if any(not mp[c - 1] for mp in mamba_constraints):
                         continue
-                    if any(
-                        not all(sp[max(0, c - win_c) : c])
-                        or (sink_c > 0 and not all(sp[: min(c, sink_c)]))
-                        for win_c, sink_c, sp in swa_constraints
-                    ):
+                    swa_ok = True
+                    for win_c, sink_c, partial_sink, sp in swa_constraints:
+                        # Only chunks >= local_chunks require external restore; leading chunks
+                        # already covered by an aligned local prefix are locally satisfied.
+                        ext_win_start = max(local_chunks, c - win_c)
+                        if not all(sp[ext_win_start:c]):
+                            swa_ok = False
+                            break
+                        if sink_c > 0 and local_chunks < min(c, sink_c):
+                            # Fail closed if an unaligned sink chunk would mix live sink blocks
+                            # with null evicted SWA blocks on the worker (which skips partial chunks).
+                            if partial_sink and c > win_c:
+                                swa_ok = False
+                                break
+                            if not all(sp[local_chunks : min(c, sink_c)]):
+                                swa_ok = False
+                                break
+                    if not swa_ok:
                         continue
                     best_c = c
                     break

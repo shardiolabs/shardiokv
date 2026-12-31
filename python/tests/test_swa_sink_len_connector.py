@@ -182,6 +182,166 @@ class TestSwaSinkLenConnector(unittest.TestCase):
         matched_no_sink, _ = conn.get_num_new_matched_tokens(req, num_computed_tokens=0)
         self.assertEqual(matched_no_sink, 0)
 
+    def test_partial_sink_chunk_fails_closed_and_locally_satisfied_sink_hits(self) -> None:
+        # 1. Partial sink chunk (sink_len=16, chunk_tokens=64) on a long SWA prefix (c=8 > win_c=2)
+        #    cannot be restored because worker skips chunks containing null evicted blocks.
+        conn_partial = _build_lastkv_style_connector(sink_len=16, sliding_window=128)
+        donor, consumer = conn_partial._attn_groups
+        fake: _FakeClient = conn_partial.client  # type: ignore[assignment]
+        token_ids = list(range(1, 514))  # 8 chunks * 64 + 1
+        salt = b"tenant-partial"
+        donor_lid = conn_partial._attn_layer_id(donor.layer_names[0], donor)
+        for k in conn_partial._chunk_keys_hex_for_request(
+            token_ids, cache_salt=salt, layer_group_id=donor_lid, max_chunks=8, grp=donor
+        ):
+            fake.stored[k] = "AttentionKv"
+        for ln in consumer.layer_names:
+            lid = conn_partial._attn_layer_id(ln, consumer)
+            ks = conn_partial._chunk_keys_hex_for_request(
+                token_ids, cache_salt=salt, layer_group_id=lid, max_chunks=8, grp=consumer
+            )
+            for ci in (0, 6, 7):
+                fake.stored[ks[ci]] = conn_partial._chunk_channel_for_group(ci, consumer)
+        req = SimpleNamespace(
+            request_id="req-partial",
+            prompt_token_ids=token_ids,
+            all_token_ids=token_ids,
+            cache_salt=salt,
+        )
+        # At local_chunks=0, c=8..3 all have c > win_c=2 and partial_sink=True -> must reject them!
+        # At c=2, chunk 1 is missing (only 0, 6, 7 stored) -> falls back to c=1 (within window, all blocks live).
+        matched_partial, _ = conn_partial.get_num_new_matched_tokens(req, num_computed_tokens=0)
+        self.assertEqual(matched_partial, 64)
+
+        # 2. If chunk 0 (the sink chunk) is ALREADY locally satisfied (num_computed_tokens=64),
+        #    the worker starts at load_start_chunk=1 and only needs trailing window [6, 7] externally!
+        matched_local_sink, _ = conn_partial.get_num_new_matched_tokens(req, num_computed_tokens=64)
+        self.assertEqual(matched_local_sink, 7 * 64)
+
+        # 3. Aligned sink_len=64, chunk_tokens=64: even if external daemon evicted chunk 0,
+        #    locally satisfied num_computed_tokens=64 still hits [1..8), AND for local_chunks=0
+        #    worker's valid_cis filter selects live sink chunk 0 and live window chunks [6, 7].
+        conn_aligned = _build_lastkv_style_connector(sink_len=64, sliding_window=128)
+        d2, c2 = conn_aligned._attn_groups
+        fake2: _FakeClient = conn_aligned.client  # type: ignore[assignment]
+        d2_lid = conn_aligned._attn_layer_id(d2.layer_names[0], d2)
+        for k in conn_aligned._chunk_keys_hex_for_request(
+            token_ids, cache_salt=salt, layer_group_id=d2_lid, max_chunks=8, grp=d2
+        ):
+            fake2.stored[k] = "AttentionKv"
+        for ln in c2.layer_names:
+            lid = conn_aligned._attn_layer_id(ln, c2)
+            ks = conn_aligned._chunk_keys_hex_for_request(
+                token_ids, cache_salt=salt, layer_group_id=lid, max_chunks=8, grp=c2
+            )
+            # Only trailing window [6, 7] stored externally (sink chunk 0 missing externally).
+            for ci in (6, 7):
+                fake2.stored[ks[ci]] = "AttentionKv"
+        # local_chunks=0 must fail closed because sink chunk 0 is missing externally.
+        self.assertEqual(conn_aligned.get_num_new_matched_tokens(req, num_computed_tokens=0)[0], 0)
+        # local_chunks=1 has chunk 0 locally -> hits all remaining 7 chunks (448 new tokens)!
+        self.assertEqual(conn_aligned.get_num_new_matched_tokens(req, num_computed_tokens=64)[0], 7 * 64)
+
+        # Verify worker valid_cis filtering matches aligned sink + null middle + live window blocks:
+        # 8 chunks * 4 blocks/chunk = 32 blocks; chunk 0 live (1..4), chunks 1..5 null (0), chunks 6..7 live.
+        cb = c2.chunk_blocks
+        grp_blocks = [1, 2, 3, 4] + [0] * (5 * cb) + [25, 26, 27, 28, 29, 30, 31, 32]
+        valid_cis = [
+            ci
+            for ci in range(0, 8)
+            if all(b != 0 for b in grp_blocks[ci * cb : (ci + 1) * cb])
+        ]
+        self.assertEqual(valid_cis, [0, 6, 7])
+
+    def test_packed_kv_formats_have_distinct_layout_digests_and_preserve_dtype(self) -> None:
+        import os
+        import tempfile
+        from pathlib import Path
+        import shardiokv_vllm.connector as cmod
+
+        def _make_packed_conn(state_cb: int, *, inline_env: str = "", packed_fmt: str | None = None):
+            spec = SimpleNamespace(
+                block_size=16,
+                sliding_window=None,
+                num_kv_heads=8,
+                head_size=128,
+                dtype="uint8",
+                state_content_bytes=state_cb,
+                packed_format=packed_fmt,
+            )
+            grp = SimpleNamespace(
+                kv_cache_spec=spec,
+                layer_names=["model.layers.0.self_attn"],
+                manager_config=SimpleNamespace(params=SimpleNamespace()),
+            )
+            kv_cfg = SimpleNamespace(kv_cache_groups=[grp], prefix_cacheable_group_ids=(0,))
+            tmp_tok = tempfile.NamedTemporaryFile("w", delete=False)
+            tmp_tok.write("00" * 32)
+            tmp_tok.close()
+            kv_tcfg = SimpleNamespace(
+                kv_connector_extra_config={
+                    "socket_path": "/tmp/fake-packed.sock",
+                    "token_file": tmp_tok.name,
+                    "codec": "Passthrough",
+                    "chunk_blocks": 4,
+                }
+            )
+            hf = SimpleNamespace(
+                num_hidden_layers=1,
+                num_attention_heads=16,
+                num_key_value_heads=8,
+                head_dim=128,
+                hidden_size=2048,
+            )
+            vcfg = SimpleNamespace(
+                model_config=SimpleNamespace(
+                    model="test/packed-model", hf_config=hf, hf_text_config=hf, dtype="bfloat16"
+                ),
+                cache_config=SimpleNamespace(block_size=16, cache_dtype="auto"),
+                parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+                kv_transfer_config=kv_tcfg,
+            )
+            old_env = os.environ.get("SHARDIOKV_INLINE_KV")
+            orig_cls = cmod.ShardioKvClient
+            try:
+                if inline_env:
+                    os.environ["SHARDIOKV_INLINE_KV"] = inline_env
+                else:
+                    os.environ.pop("SHARDIOKV_INLINE_KV", None)
+                cmod.ShardioKvClient = lambda *a, **kw: _FakeClient()  # type: ignore[assignment]
+                conn = ShardioKVConnector.__new__(ShardioKVConnector)
+                conn._kv_transfer_config = kv_tcfg
+                conn.__init__(vllm_config=vcfg, role=0, kv_cache_config=kv_cfg)
+                return conn
+            finally:
+                cmod.ShardioKvClient = orig_cls
+                if old_env is None:
+                    os.environ.pop("SHARDIOKV_INLINE_KV", None)
+                else:
+                    os.environ["SHARDIOKV_INLINE_KV"] = old_env
+                Path(tmp_tok.name).unlink(missing_ok=True)
+
+        c35 = _make_packed_conn(152, inline_env="turboquant35")
+        c25 = _make_packed_conn(88, inline_env="turboquant25")
+        c_alt = _make_packed_conn(152, packed_fmt="alt_packed:v2")
+
+        self.assertEqual(c35.dtype, "packed_u8")
+        self.assertEqual(c25.dtype, "packed_u8")
+        self.assertNotEqual(c35.layout_digest, c25.layout_digest)
+        self.assertNotEqual(c35.layout_digest, c_alt.layout_digest)
+
+        # Verify live tensor discovery in register_kv_caches preserves `packed_u8`!
+        try:
+            import torch
+
+            kv_t = torch.zeros((4, 8, 16, 152), dtype=torch.uint8)
+            c35.register_kv_caches({"model.layers.0.self_attn": kv_t})
+            self.assertEqual(c35._attn_groups[0].kv_dtype, "packed_u8")
+            self.assertFalse(c35._attn_groups[0].use_compressed)
+            c35.unregister_kv_caches()
+        except ImportError:
+            pass
+
 
 if __name__ == "__main__":
     unittest.main()

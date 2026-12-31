@@ -702,7 +702,19 @@ fn run_serve(args: &[String]) {
             "--l2-durable" => l2_durable = true,
             "--sparse-ram-mib" => {
                 i += 1;
-                sparse_ram_mib = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let Some(raw) = args.get(i) else {
+                    eprintln!("--sparse-ram-mib requires a non-negative integer MiB value");
+                    std::process::exit(2);
+                };
+                let parsed: u64 = raw.parse().unwrap_or_else(|_| {
+                    eprintln!("invalid --sparse-ram-mib value {raw:?}");
+                    std::process::exit(2);
+                });
+                if parsed.checked_mul(1024 * 1024).is_none() {
+                    eprintln!("--sparse-ram-mib value {parsed} overflows bytes");
+                    std::process::exit(2);
+                }
+                sparse_ram_mib = parsed;
             }
             "--peer-listen" => {
                 i += 1;
@@ -915,7 +927,10 @@ fn run_serve(args: &[String]) {
         l2_dir,
         l2_max_bytes: l2_max_mib.map(|m| m * 1024 * 1024),
         l2_durable,
-        sparse_ram_tier_bytes: sparse_ram_mib * 1024 * 1024,
+        sparse_ram_tier_bytes: sparse_ram_mib.checked_mul(1024 * 1024).unwrap_or_else(|| {
+            eprintln!("--sparse-ram-mib value {sparse_ram_mib} overflows bytes");
+            std::process::exit(2);
+        }),
         retention,
         max_ttl: effective_max_ttl,
         allow_swap,

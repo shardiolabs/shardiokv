@@ -169,12 +169,20 @@ class ShardioSparseCache(_HfCache):
         return self.num_hidden_layers
 
     def active_gpu_kv_bytes(self) -> int:
-        """Exact byte footprint of all KV tensors currently resident in GPU VRAM."""
+        """Exact byte footprint of all unique KV backing allocations resident in GPU VRAM."""
         total = 0
+        seen_storages: set[tuple[str, int]] = set()
         for lb in self._layers.values():
-            for t in (lb.sink_k, lb.sink_v, lb.recent_k, lb.recent_v, lb.cold_k, lb.cold_v):
-                if t is not None:
-                    total += t.numel() * t.element_size()
+            rec_k = lb.recent_k_cap if lb.recent_k_cap is not None else lb.recent_k
+            rec_v = lb.recent_v_cap if lb.recent_v_cap is not None else lb.recent_v
+            for t in (lb.sink_k, lb.sink_v, rec_k, rec_v, lb.cold_k, lb.cold_v):
+                if t is None:
+                    continue
+                st = t.untyped_storage()
+                key = (str(t.device), int(st.data_ptr()))
+                if key not in seen_storages:
+                    seen_storages.add(key)
+                    total += int(st.nbytes())
         return total
 
     def update(
@@ -240,8 +248,11 @@ class ShardioSparseCache(_HfCache):
             n_evict_blocks = overflow // self.block_size
             evict_toks = n_evict_blocks * self.block_size
             if evict_toks > 0:
-                ev_k = lb.recent_k[:, :, :evict_toks, :].contiguous()
-                ev_v = lb.recent_v[:, :, :evict_toks, :].contiguous()
+                # Always `.clone()` before shifting the rolling capacity buffer: for `H_kv == 1`,
+                # `lb.recent_k[:, :, :evict_toks, :]` is already contiguous so `.contiguous()` alone
+                # would preserve an alias into `lb.recent_k_cap` and get overwritten by the shift.
+                ev_k = lb.recent_k[:, :, :evict_toks, :].contiguous().clone()
+                ev_v = lb.recent_v[:, :, :evict_toks, :].contiguous().clone()
                 rem_after = int(lb.recent_k.shape[2]) - evict_toks
                 if lb.recent_k_cap is not None and lb.recent_v_cap is not None:
                     # Shift surviving recent tokens in-place inside the static rolling buffer.
@@ -268,8 +279,8 @@ class ShardioSparseCache(_HfCache):
                 n_evict_blocks = overflow // self.block_size
                 evict_toks = n_evict_blocks * self.block_size
                 if evict_toks > 0:
-                    ev_k = lb.recent_k[:, :, :evict_toks, :].contiguous()
-                    ev_v = lb.recent_v[:, :, :evict_toks, :].contiguous()
+                    ev_k = lb.recent_k[:, :, :evict_toks, :].contiguous().clone()
+                    ev_v = lb.recent_v[:, :, :evict_toks, :].contiguous().clone()
                     lb.recent_k_cap = None
                     lb.recent_v_cap = None
                     lb.recent_k = lb.recent_k[:, :, evict_toks:, :].contiguous()

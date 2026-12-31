@@ -216,13 +216,59 @@ impl KvtcCalibration {
         let head_dim = u16::from_le_bytes(bytes[12..14].try_into().unwrap()) as usize;
         let use_unrope = bytes[14] != 0;
         let group_size = if version == 2 {
-            usize::from(bytes[15]).max(1)
+            let g = usize::from(bytes[15]);
+            if g == 0 {
+                return Err(CodecError::Backend(
+                    "invalid .skvcalib v2 group_size 0".into(),
+                ));
+            }
+            g
         } else {
             1
         };
         let rope_theta = f64::from_le_bytes(bytes[16..24].try_into().unwrap());
         let target_ratio = f32::from_le_bytes(bytes[24..28].try_into().unwrap());
-        let d_cat = n_kv_heads * head_dim;
+        if n_layers == 0 || n_kv_heads == 0 || head_dim == 0 {
+            return Err(CodecError::Backend(format!(
+                "invalid .skvcalib dimensions: n_layers={n_layers}, n_kv_heads={n_kv_heads}, head_dim={head_dim}"
+            )));
+        }
+        if use_unrope
+            && (!head_dim.is_multiple_of(2) || !rope_theta.is_finite() || rope_theta <= 0.0)
+        {
+            return Err(CodecError::Backend(format!(
+                "invalid .skvcalib RoPE parameters: head_dim={head_dim}, rope_theta={rope_theta}"
+            )));
+        }
+        if !target_ratio.is_finite() || target_ratio <= 0.0 {
+            return Err(CodecError::Backend(format!(
+                "invalid .skvcalib target_ratio {target_ratio}"
+            )));
+        }
+        let d_cat = n_kv_heads
+            .checked_mul(head_dim)
+            .ok_or_else(|| CodecError::Backend("overflow computing d_cat".into()))?;
+
+        let validate_bits = |bit_alloc: &[u8]| -> Result<usize, CodecError> {
+            let mut active = 0usize;
+            for &b in bit_alloc {
+                match b {
+                    0 => {}
+                    1 | 2 | 3 | 4 | 6 | 8 => active += 1,
+                    other => {
+                        return Err(CodecError::Backend(format!(
+                            "unsupported .skvcalib bit width {other}"
+                        )));
+                    }
+                }
+            }
+            if active == 0 {
+                return Err(CodecError::Backend(
+                    "invalid .skvcalib layer with zero active bit allocations".into(),
+                ));
+            }
+            Ok(active)
+        };
 
         let mut pos = 28usize;
         let mut layers_k = Vec::with_capacity(n_layers);
@@ -231,34 +277,65 @@ impl KvtcCalibration {
         if version == 1 {
             for _layer in 0..n_layers {
                 for is_v in 0..2 {
-                    if pos + 2 > bytes.len() {
+                    if pos.checked_add(2).is_none_or(|end| end > bytes.len()) {
                         return Err(CodecError::Backend("truncated layer header".into()));
                     }
                     let rank = u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
                     pos += 2;
+                    if rank == 0 || rank > d_cat {
+                        return Err(CodecError::Backend(format!(
+                            "invalid .skvcalib rank {rank} for d_cat={d_cat}"
+                        )));
+                    }
 
-                    let need = d_cat * 4 + rank * 4 + rank + d_cat * rank * 2;
-                    if pos + need > bytes.len() {
+                    let need = d_cat
+                        .checked_mul(4)
+                        .and_then(|v| rank.checked_mul(4).and_then(|r4| v.checked_add(r4)))
+                        .and_then(|v| v.checked_add(rank))
+                        .and_then(|v| {
+                            d_cat
+                                .checked_mul(rank)
+                                .and_then(|dr| dr.checked_mul(2))
+                                .and_then(|b| v.checked_add(b))
+                        })
+                        .ok_or_else(|| {
+                            CodecError::Backend("overflow computing v1 layer size".into())
+                        })?;
+                    if pos.checked_add(need).is_none_or(|end| end > bytes.len()) {
                         return Err(CodecError::Backend("truncated layer calibration".into()));
                     }
 
                     let mut mean = Vec::with_capacity(d_cat);
                     for _ in 0..d_cat {
-                        mean.push(f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()));
+                        let m = f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+                        if !m.is_finite() {
+                            return Err(CodecError::Backend("non-finite .skvcalib mean".into()));
+                        }
+                        mean.push(m);
                         pos += 4;
                     }
                     let mut stds = Vec::with_capacity(rank);
                     for _ in 0..rank {
-                        stds.push(f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()));
+                        let s = f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+                        if !s.is_finite() || s < 0.0 {
+                            return Err(CodecError::Backend("invalid .skvcalib std".into()));
+                        }
+                        stds.push(s);
                         pos += 4;
                     }
                     let bit_alloc = bytes[pos..pos + rank].to_vec();
                     pos += rank;
+                    validate_bits(&bit_alloc)?;
 
-                    let mut basis = Vec::with_capacity(d_cat * rank);
-                    for _ in 0..(d_cat * rank) {
+                    let basis_elems = d_cat * rank;
+                    let mut basis = Vec::with_capacity(basis_elems);
+                    for _ in 0..basis_elems {
                         let bf = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
-                        basis.push(bf16_to_f32(bf));
+                        let bv = bf16_to_f32(bf);
+                        if !bv.is_finite() {
+                            return Err(CodecError::Backend("non-finite .skvcalib basis".into()));
+                        }
+                        basis.push(bv);
                         pos += 2;
                     }
                     let mut basis_t = vec![0.0f32; rank * d_cat];
@@ -292,23 +369,50 @@ impl KvtcCalibration {
                 let g_end = (g_start + group_size).min(n_layers);
                 let g_len = g_end - g_start;
                 for is_v in 0..2 {
-                    if pos + 2 > bytes.len() {
+                    if pos.checked_add(2).is_none_or(|end| end > bytes.len()) {
                         return Err(CodecError::Backend("truncated v2 group header".into()));
                     }
                     let rank = u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
                     pos += 2;
+                    if rank == 0 || rank > d_cat {
+                        return Err(CodecError::Backend(format!(
+                            "invalid .skvcalib v2 rank {rank} for d_cat={d_cat}"
+                        )));
+                    }
 
-                    let basis_bytes = d_cat * rank * 2;
-                    let per_layer_bytes = d_cat * 4 + rank * 4 + rank;
-                    let need = basis_bytes + g_len * per_layer_bytes;
-                    if pos + need > bytes.len() {
+                    let basis_bytes = d_cat
+                        .checked_mul(rank)
+                        .and_then(|v| v.checked_mul(2))
+                        .ok_or_else(|| {
+                            CodecError::Backend("overflow computing v2 basis size".into())
+                        })?;
+                    let per_layer_bytes = d_cat
+                        .checked_mul(4)
+                        .and_then(|v| rank.checked_mul(4).and_then(|r4| v.checked_add(r4)))
+                        .and_then(|v| v.checked_add(rank))
+                        .ok_or_else(|| {
+                            CodecError::Backend("overflow computing v2 per-layer size".into())
+                        })?;
+                    let need = g_len
+                        .checked_mul(per_layer_bytes)
+                        .and_then(|v| basis_bytes.checked_add(v))
+                        .ok_or_else(|| {
+                            CodecError::Backend("overflow computing v2 group size".into())
+                        })?;
+                    if pos.checked_add(need).is_none_or(|end| end > bytes.len()) {
                         return Err(CodecError::Backend("truncated v2 group calibration".into()));
                     }
 
                     let mut shared_basis = Vec::with_capacity(d_cat * rank);
                     for _ in 0..(d_cat * rank) {
                         let bf = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
-                        shared_basis.push(bf16_to_f32(bf));
+                        let bv = bf16_to_f32(bf);
+                        if !bv.is_finite() {
+                            return Err(CodecError::Backend(
+                                "non-finite .skvcalib v2 basis".into(),
+                            ));
+                        }
+                        shared_basis.push(bv);
                         pos += 2;
                     }
                     let mut shared_basis_t = vec![0.0f32; rank * d_cat];
@@ -321,16 +425,27 @@ impl KvtcCalibration {
                     for _ in 0..g_len {
                         let mut mean = Vec::with_capacity(d_cat);
                         for _ in 0..d_cat {
-                            mean.push(f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()));
+                            let m = f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+                            if !m.is_finite() {
+                                return Err(CodecError::Backend(
+                                    "non-finite .skvcalib v2 mean".into(),
+                                ));
+                            }
+                            mean.push(m);
                             pos += 4;
                         }
                         let mut stds = Vec::with_capacity(rank);
                         for _ in 0..rank {
-                            stds.push(f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()));
+                            let s = f32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+                            if !s.is_finite() || s < 0.0 {
+                                return Err(CodecError::Backend("invalid .skvcalib v2 std".into()));
+                            }
+                            stds.push(s);
                             pos += 4;
                         }
                         let bit_alloc = bytes[pos..pos + rank].to_vec();
                         pos += rank;
+                        validate_bits(&bit_alloc)?;
 
                         // Prune zero-bit components per layer so per-layer encode/decode only
                         // touches active components with zero wasted FLOPs.
@@ -374,6 +489,13 @@ impl KvtcCalibration {
                 }
                 g_start = g_end;
             }
+        }
+
+        if pos != bytes.len() {
+            return Err(CodecError::Backend(format!(
+                "trailing bytes in .skvcalib: parsed {pos}, total {}",
+                bytes.len()
+            )));
         }
 
         Ok(Self {
@@ -832,5 +954,161 @@ impl KvtcPerLayerRustCodec {
             });
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_calib(
+        version: u32,
+        n_layers: u16,
+        n_kv_heads: u16,
+        head_dim: u16,
+        group_size: u8,
+        rank: u16,
+        bit_alloc: &[u8],
+        mean_val: f32,
+        std_val: f32,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"SKVC");
+        buf.extend_from_slice(&version.to_le_bytes());
+        buf.extend_from_slice(&n_layers.to_le_bytes());
+        buf.extend_from_slice(&n_kv_heads.to_le_bytes());
+        buf.extend_from_slice(&head_dim.to_le_bytes());
+        buf.push(0); // use_unrope = false
+        buf.push(group_size);
+        buf.extend_from_slice(&1_000_000.0f64.to_le_bytes());
+        buf.extend_from_slice(&8.0f32.to_le_bytes());
+        let d_cat = usize::from(n_kv_heads) * usize::from(head_dim);
+        let r = usize::from(rank);
+        if version == 1 {
+            for _ in 0..n_layers {
+                for _ in 0..2 {
+                    buf.extend_from_slice(&rank.to_le_bytes());
+                    for _ in 0..d_cat {
+                        buf.extend_from_slice(&mean_val.to_le_bytes());
+                    }
+                    for _ in 0..r {
+                        buf.extend_from_slice(&std_val.to_le_bytes());
+                    }
+                    buf.extend_from_slice(bit_alloc);
+                    for _ in 0..(d_cat * r) {
+                        buf.extend_from_slice(&f32_to_bf16(0.5).to_le_bytes());
+                    }
+                }
+            }
+        } else {
+            let gs = usize::from(group_size.max(1));
+            let mut g_start = 0usize;
+            while g_start < usize::from(n_layers) {
+                let g_end = (g_start + gs).min(usize::from(n_layers));
+                let g_len = g_end - g_start;
+                for _ in 0..2 {
+                    buf.extend_from_slice(&rank.to_le_bytes());
+                    for _ in 0..(d_cat * r) {
+                        buf.extend_from_slice(&f32_to_bf16(0.5).to_le_bytes());
+                    }
+                    for _ in 0..g_len {
+                        for _ in 0..d_cat {
+                            buf.extend_from_slice(&mean_val.to_le_bytes());
+                        }
+                        for _ in 0..r {
+                            buf.extend_from_slice(&std_val.to_le_bytes());
+                        }
+                        buf.extend_from_slice(bit_alloc);
+                    }
+                }
+                g_start = g_end;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn rejects_malformed_v1_and_v2_calibrations() {
+        // Valid baselines parse cleanly.
+        assert!(
+            KvtcCalibration::from_bytes(&build_calib(1, 2, 1, 4, 0, 2, &[4, 2], 0.0, 1.0)).is_ok()
+        );
+        assert!(
+            KvtcCalibration::from_bytes(&build_calib(2, 2, 1, 4, 2, 2, &[4, 0], 0.0, 1.0)).is_ok()
+        );
+
+        // v2 group_size == 0 must be rejected (never silently clamped to 1).
+        assert!(
+            KvtcCalibration::from_bytes(&build_calib(2, 2, 1, 4, 0, 2, &[4, 2], 0.0, 1.0)).is_err()
+        );
+
+        // All-zero bit_alloc must be rejected in both v1 and v2 (prevents eff_rank == 0 panic).
+        assert!(
+            KvtcCalibration::from_bytes(&build_calib(1, 1, 1, 4, 0, 2, &[0, 0], 0.0, 1.0)).is_err()
+        );
+        assert!(
+            KvtcCalibration::from_bytes(&build_calib(2, 2, 1, 4, 2, 2, &[0, 0], 0.0, 1.0)).is_err()
+        );
+
+        // Unsupported bit widths (5, 7, 9) must be rejected.
+        for bad_b in [5u8, 7u8, 9u8, 255u8] {
+            assert!(
+                KvtcCalibration::from_bytes(&build_calib(1, 1, 1, 4, 0, 2, &[bad_b, 2], 0.0, 1.0))
+                    .is_err()
+            );
+            assert!(
+                KvtcCalibration::from_bytes(&build_calib(2, 2, 1, 4, 2, 2, &[bad_b, 2], 0.0, 1.0))
+                    .is_err()
+            );
+        }
+
+        // rank == 0 or rank > d_cat must be rejected.
+        assert!(
+            KvtcCalibration::from_bytes(&build_calib(1, 1, 1, 4, 0, 0, &[], 0.0, 1.0)).is_err()
+        );
+        assert!(
+            KvtcCalibration::from_bytes(&build_calib(2, 2, 1, 4, 2, 5, &[2; 5], 0.0, 1.0)).is_err()
+        );
+
+        // Zero dimensions must be rejected.
+        assert!(
+            KvtcCalibration::from_bytes(&build_calib(1, 0, 1, 4, 0, 2, &[4, 2], 0.0, 1.0)).is_err()
+        );
+        assert!(
+            KvtcCalibration::from_bytes(&build_calib(2, 2, 0, 4, 2, 2, &[4, 2], 0.0, 1.0)).is_err()
+        );
+        assert!(
+            KvtcCalibration::from_bytes(&build_calib(2, 2, 1, 0, 2, 2, &[4, 2], 0.0, 1.0)).is_err()
+        );
+
+        // Non-finite mean/std and negative std must be rejected.
+        assert!(
+            KvtcCalibration::from_bytes(&build_calib(2, 2, 1, 4, 2, 2, &[4, 2], f32::NAN, 1.0))
+                .is_err()
+        );
+        assert!(
+            KvtcCalibration::from_bytes(&build_calib(2, 2, 1, 4, 2, 2, &[4, 2], 0.0, -1.0))
+                .is_err()
+        );
+        assert!(
+            KvtcCalibration::from_bytes(&build_calib(
+                1,
+                1,
+                1,
+                4,
+                0,
+                2,
+                &[4, 2],
+                0.0,
+                f32::INFINITY
+            ))
+            .is_err()
+        );
+
+        // Trailing garbage bytes must be rejected.
+        let mut with_tail = build_calib(2, 2, 1, 4, 2, 2, &[4, 2], 0.0, 1.0);
+        with_tail.push(0xFF);
+        assert!(KvtcCalibration::from_bytes(&with_tail).is_err());
     }
 }
