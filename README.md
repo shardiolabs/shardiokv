@@ -8,12 +8,12 @@ The Python connector wheel has zero required dependencies and ships no compiled 
 
 ```bash
 # 1. Install native binary, C-ABI library, and llama.cpp slot CLI (~/.local)
-curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.9.0/install.sh \
-  | sh -s -- --version v0.9.0
+curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.9.1/install.sh \
+  | sh -s -- --version v0.9.1
 
 # 2. vLLM / SGLang only: install the pure-Python connector wheel in your engine venv
 python -m pip install --no-deps \
-  https://github.com/shardiolabs/shardiokv/releases/download/v0.9.0/shardiokv-0.9.0-py3-none-any.whl
+  https://github.com/shardiolabs/shardiokv/releases/download/v0.9.1/shardiokv-0.9.1-py3-none-any.whl
 
 # 3. Verify and launch (or use `shardiokv serve --l2-dir ... --l2-durable` + `shardiokv run --attach`)
 shardiokv doctor
@@ -24,10 +24,10 @@ shardiokv run -- vllm serve Qwen/Qwen3-0.6B --host 127.0.0.1
 
 ## Architecture
 
-![Shardio KV v0.9.0 architecture](docs/assets/shardiokv-architecture.svg)
+![Shardio KV v0.9.1 architecture](docs/assets/shardiokv-architecture.svg)
 
 - **Control plane:** Authenticated Unix domain socket (`AF_UNIX`) with peer UID verification, `0600` launch token, and connection-scoped pools. Zero network listeners open by default; optional multi-node peer serving (`--peer-listen` / `--peer`) supports constant-time shared-token auth with built-in pure-Rust TLS / mutual TLS (`--peer-tls-cert`, `--peer-tls-key`, `--peer-tls-ca`).
-- **Data plane:** Multi-bank (`4 × 32 MiB`) Linux `memfd` pools transferred via `SCM_RIGHTS` and page-locked via stdlib `ctypes` `cudaHostRegister` (`10.8 GB/s` H2D on a 16 GiB discrete GPU, matching `torch.empty(..., pin_memory=True)`), compact `FP8M` GPU dequantization (`~2×` less PCIe H2D traffic), multi-layer bank batching, layer-wise `_copy_stream` overlap (`wait_for_layer_load`), batched CUDA-pinned Mamba/GDN DMA, O(1) LRU `Arc<Vec<u8>>` L1 arena with lazy L2 BLAKE3 hashing, negotiated 64-char hex wire keys with combined hybrid probing, parallel direct-into-`memfd` Rayon decode, plus opt-in `CUDA IPC`. Optional L2 spills to `0600` files (`POSIX_FADV_DONTNEED`, parallel lock-free NVMe reads); `--l2-durable` adds a BLAKE3-checksummed binary snapshot (`manifest.v2.bin`) + WAL (`manifest.v2.wal`) surviving graceful daemon restarts.
+- **Data plane:** Multi-bank (`4 × 32 MiB`) Linux `memfd` pools transferred via `SCM_RIGHTS` and page-locked via stdlib `ctypes` `cudaHostRegister` (`10.8 GB/s` H2D on a 16 GiB discrete GPU, matching `torch.empty(..., pin_memory=True)`), greedy compact `FP8M` bank packing with GPU dequantization (`~2×` less PCIe H2D traffic), multi-layer bank batching, layer-wise `_copy_stream` overlap (`wait_for_layer_load`), batched CUDA-pinned Mamba/GDN DMA, O(1) LRU `Arc<Vec<u8>>` L1 arena with lazy L2 BLAKE3 hashing, negotiated 64-char hex wire keys with combined hybrid probing, parallel direct-into-`memfd` Rayon decode, plus opt-in `CUDA IPC`. Optional L2 spills to `0600` files (`POSIX_FADV_DONTNEED`, parallel lock-free NVMe reads); `--l2-durable` adds a BLAKE3-checksummed binary snapshot (`manifest.v2.bin`) + WAL (`manifest.v2.wal`) surviving graceful daemon restarts.
 - **Channel-enforced codecs:** Lossy codecs (`fp8e4m3`, `turboquant35`, `turboquant25`, calibrated `kvtc` v1/v2) apply only to attention KV. On `RecurrentState` (Mamba/GDN/PLE) and `SinkTailVerbatim`, the daemon automatically forces `passthrough` storage and Rust key derivation rejects lossy codecs with `LossyCodecOnLosslessChannel`.
 - **Three vLLM paths:** Standard `shardiokv run` wires the V1 KV connector for cross-request prefix reuse (supporting `TP >= 2`, `PP >= 2`, chunked prefill, `sink_len` SWA, and `SupportsHMA`). `shardiokv run --inline-kv turboquant35|turboquant25` adds in-HBM Triton TurboQuant paged attention (`3.37×` GPU KV capacity with CUDA Graphs ON for `turboquant35`, `5.83×` with `--enforce-eager` for `turboquant25`, and full `ShardioKVConnector` compatibility). `shardiokv run --sparse` installs a separate vLLM `CUSTOM` attention backend (`vllm.general_plugins`), disables prefix caching (`--no-enable-prefix-caching`), supports an opt-in L1-RAM cold tier (`--sparse-ram-mib`) and batched 3-zone Triton decode, fails closed on NoPE full-attention architectures unless `--sparse-allow-nope` is passed, and bounds active GPU KV per sequence with approximate retrieval (no cross-request prefix reuse).
 
@@ -35,10 +35,12 @@ shardiokv run -- vllm serve Qwen/Qwen3-0.6B --host 127.0.0.1
 
 ## Measured Results
 
-### Standard External Prefix Caching & Inline TurboQuant (`v0.6.0`–`v0.9.0`)
+### Standard External Prefix Caching & Inline TurboQuant (`v0.6.0`–`v0.9.1`)
 
 | Workload | Measurement | Outcome & Caveats |
 |---|---|---|
+| **16 GiB discrete GPU (RTX 4090 Mobile), vLLM `0.36.0`, `Qwen3-0.6B` (`v0.9.1` greedy `FP8M` packing & `LMCache 0.6.0rc2` MP, 7,962 tok chat)** | Stock `0.2396–0.2423 s`; **LMCache MP** (`chunk=256`, `3.02 GiB` boot / `4.87 GiB` 4×8K RSS): `0.1430–0.1453 s` warm (`0.2901 s` post-restart); **Shardio KV `Fp8E4m3 cb=4`** (`v0.9.1` greedy `FP8M` packing): **`0.1277–0.1335 s`** (`overlap_on`) / **`0.1300–0.1308 s`** (`overlap_off`, **`0.1417 s` Warm1**, **`0.1502 s`** post-restart); **`Fp8E4m3 cb=16`** (`#20`, `4.27 MiB` boot / `1,932 MiB` 4×8K RSS, `2.58×` less RAM): **`0.1286–0.1304 s`** warm (`0.1887 s` post-restart); **`Passthrough cb=4`**: `0.1455–0.1459 s` warm (**`0.1614 s`** post-restart). | 100% exact needle recall across all arms; beats `LMCache 0.6.0rc2` MP warm TTFT even at default `cb=4` with zero compiled PyTorch extensions. Receipts: [rtx4090-fp8-bank-packing-ablation.json](bench/e2e_before_after/results/rtx4090-fp8-bank-packing-ablation.json), [rtx4090-shardiokv-vs-lmcache-060rc2-v090-chat.json](bench/e2e_before_after/results/rtx4090-shardiokv-vs-lmcache-060rc2-v090-chat.json). |
+| **GB10 (`121.7 GiB`), vLLM `0.35.0`, `Qwen4-35B-A3B-NVFP4` (`#20` hybrid 30-GDN + 10-QSA Standard & ZDR, 15.5K tok, `704 MiB` GPU KV)** | `0.0%` GPU prefix hit rate (`14,784/15,511` tokens restored from RAM). Post-eviction warm TTFT (`T4 / T5`): Stock `3.241 / 3.249 s` → Standard **`0.250 / 0.247 s`** (`13.0–13.2×`) → ZDR **`0.242 / 0.242 s`** (**`13.4×` faster than stock**). Cold prefill+save dropped `-160.7 ms` (Standard) / `-56.0 ms` (ZDR) vs `v0.8.0`. | `20/20` exact passkeys, `PIECEWISE` CUDA graphs (`-1.5%` decode), ZDR `4.13 GiB VmLck` / `0 kB` swap / `0` disk logs, `HTTP 400` unsalted refusal (`0.6 ms` stream / `14.6 ms` non-stream), `0` cross-salt hits, `0` orphans. Receipt: [gb10-qwen4-35b-a3b-zdr-v090.json](bench/e2e_before_after/results/gb10-qwen4-35b-a3b-zdr-v090.json). |
 | **16 GiB discrete GPU (RTX 4090 Laptop), vLLM `0.36.0`, `Qwen3-0.6B` (`v0.9.0` warm TTFT, KVTC v2, ZDR, & inline TurboQuant)** | **Warm TTFT (7,966 tok chat):** Stock `0.301 s` / `0.242 s` → `Fp8E4m3` (`4.14 MiB` boot, `1.91×`) `0.312 s` / **`0.176 s` Turn 2 / `0.148 s` Turn 1 (`1.63×` vs stock, `decode_p50 = 444 µs`, `0.186 s` post-restart)**; `Passthrough` **`0.153 s / 0.153 s`** (`0.182 s` post-restart). **Grouped KVTC v2 (`--group-size 4 --shared-basis`, `15.35 MiB` artifact):** **`11.14×`** stored KV (`3.50 GiB → 321.7 MiB`, `2,604/2,604` hits). **Inline `--inline-kv turboquant35` (2 GiB KV, CUDA Graphs ON):** **`63,040` GPU KV tokens (`3.37×` vs stock `18,688`)**, `B=8` **`8/8` recall** at **`179.3` agg tok/s**. **`--retention memory-only` ZDR:** unsalted bypassed (`0` B), salted warm `0.169 s` (`868` hits) + combined with `--inline-kv turboquant35` (`63,040` KV tok, `924` hits). | 100% exact bare-code recall across Stock, `Fp8E4m3`, `Passthrough`, KVTC v2, ZDR, and inline `turboquant35` (`B=8`). Receipt: [rtx4090-v090-qual.json](bench/e2e_before_after/results/rtx4090-v090-qual.json). `--inline-kv turboquant25` (`5.83×`, `108,928` KV tok) hit `1/4` at `B=4` (expected 2.5-bit tradeoff on 0.6B). |
 | **GB10, vLLM `0.35.0`, `Muse-Glimmer-1.5-30B-fp8` (27,960 tok, HMA)** | Stock `19.33 s` cold / `19.38–19.42 s` warm → `Passthrough` `19.88 s` / **`0.296–0.326 s`** (**`65×`**); `Fp8E4m3` (`1.95×`) **`19.33 s` / `0.310–0.319 s`** (**`63×`**, `37 µs` decode p50); `TurboQuant35` (`4.14×`) `19.21 s` / `0.344–0.350 s` (`2.14 GiB` vs `7.04 GiB` 5×28K RSS); Durable NVMe L2 (`--l1-mib 64 --l2-durable` across `SIGTERM`) **`0.445 s`** (**`44×`**) | `2.8 MiB` boot RSS, `3,458/3,458` hits (`0` cross-tenant). `Passthrough` and `Fp8E4m3` passed 100% of needle turns; under aggressive 3.5-bit `TurboQuant35` on Glimmer's NoPE `head_dim=512` layers, Turn 1 passed while Turn 2 missed on raw completions. |
 | **16 GiB discrete GPU (RTX 4090 Mobile), vLLM `0.36.0`, `Qwen3-0.6B` (7,962 tok, chat) vs. `LMCache 0.6.0rc2 MP`** | Stock `0.300 s` / `0.251–0.252 s`; **LMCache MP** (`2.43 GiB` boot / `4.87 GiB` loaded RSS): `0.313 s` / **`0.152–0.156 s`** (`0.297 s` post-restart); **Shardio KV `Fp8E4m3`** (`3.89 MiB` boot / `2.42 GiB` 4×8K RSS): **`0.339 s`** (`0.291 s` cross-tenant cold) / **`0.160–0.168 s`** (`1.58×` vs stock on Turn 2, **`0.182 s`** post-restart); `Passthrough`: `0.364 s` / **`0.161–0.224 s`** (`0.191 s` post-restart); `TurboQuant35` (`3.86×`, `1.26 GiB` 4×8K RSS): `0.404 s` / `0.370–0.423 s` | **100% exact needle containment** on all recorded turns (`3/3` Stock without restart; `4/4` including post-engine-restart for LMCache and all three Shardio KV codecs; `TurboQuant35` wrapped Turn 2 / restart in a short sentence) over `/v1/chat/completions` (`enable_thinking=false`), `1,736` hits, zero compiled PyTorch extensions and zero required wheel dependencies. |
@@ -84,14 +86,14 @@ Full hardware configs, standalone Hugging Face full-KV vs. sparse comparisons, a
 | Codec | Calibration | Observed Ratio / Scope |
 |---|---|---|
 | `passthrough` | None | `1.00×`, bit-exact (`0.296 s` warm on GB10 Glimmer 1.5; forced for `RecurrentState`, `SinkTailVerbatim`, and `llama.cpp` slots) |
-| `fp8e4m3` | None | `1.91×–1.97×`, `cos = 0.99966` (fastest compressed codec: `0.160 s` warm on 16 GiB discrete GPU, `0.310 s` warm & exact recall on GB10 Glimmer 1.5) |
+| `fp8e4m3` | None | `1.91×–1.97×`, `cos = 0.99966` (fastest compressed codec: `0.128–0.134 s` warm on 16 GiB discrete GPU, `0.310 s` warm & exact recall on GB10 Glimmer 1.5) |
 | `turboquant35` *(default)* | None | `2.91×–4.33×` (`4.14×` on GB10 Glimmer 1.5, `3.86×` on 16 GiB discrete GPU Qwen3-0.6B; see NoPE raw-completion caveat in `benchmarks.md`) |
 | `turboquant25` | None | `5.44×`, `cos = 0.98253` (synthetic GPU tensor test) |
 | `kvtc` | Per-model `.skvcalib` (v1 or grouped v2) | `7.63×` overall (`17.04×` non-sink) on `Qwen3-1.7B` v1; **`11.14×`** overall on `Qwen3-0.6B` grouped v2 (`--group-size 4 --shared-basis`, `2.68×` smaller artifact) |
 
 ---
 
-## `v0.9.0` Support Matrix
+## `v0.9.1` Support Matrix
 
 CPU and synthetic daemon tests do not establish live GPU engine qualification.
 
