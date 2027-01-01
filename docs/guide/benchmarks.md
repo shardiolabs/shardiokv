@@ -27,7 +27,7 @@ Verified live end-to-end on `#20` (`6a7a141`) via Keystone `v0.8.1` + `vLLM 0.35
 | Arm | Cold Prefill+Save (`T1–T3b` avg) | Post-Eviction Warm TTFT (`T4 / T5`) | Speedup vs. Stock | Recall & ZDR Checks |
 |---|---:|---:|---:|---|
 | **Stock vLLM `0.35.0`** | — | `3.241 s / 3.249 s` | `1.0×` | Exact passkeys |
-| **Shardio KV Standard** (`#20`, `6a7a141`) | `3.410 s` (`-160.7 ms` vs `v0.8.0` `3.570 s`) | **`0.250 s / 0.247 s`** (down from `0.271 / 0.250 s`) | **`13.0–13.2×`** | Exact passkeys; batched 30-GDN recurrent saves + `PIECEWISE` CUDA graphs (`-1.5%` decode `36.4–37.1` vs `37.0–37.8 tok/s`) |
+| **Shardio KV Standard** (`#20`, `6a7a141`) | `3.410 s` (`-160.7 ms` vs `v0.8.0` `3.570 s`) | **`0.250 s / 0.247 s`** (down from `0.271 / 0.250 s`) | **`13.0–13.2×`** | Exact passkeys; batched 30-GDN recurrent saves + `PIECEWISE` CUDA graphs (`36.4–37.0 tok/s`; pooled Standard + ZDR `-1.5%` decode, `36.4–37.1` vs `37.0–37.8 tok/s`) |
 | **Shardio KV ZDR** (`retention: zero`, `#20`, `6a7a141`) | `3.483 s` (`-56.0 ms` vs `v0.8.0` `3.539 s`) | **`0.242 s / 0.242 s`** (down from `0.257 / 0.253 s`) | **`13.4×`** | `20/20` exact passkeys across all arms; `4.13 GiB VmLck`, `0 kB VmSwap`, `0` disk logs, `HTTP 400 cache_salt_required` on unsalted (`0.6 ms` stream / `14.6 ms` non-stream), `0` cross-salt hits (`T6`), `0` orphans |
 
 ### 0-I. 16 GiB Discrete GPU (`RTX 4090 Laptop`): Warm-Hit TTFT, Grouped KVTC v2 & `--retention memory-only` ZDR (`vLLM 0.36.0`, `Qwen/Qwen3-0.6B`)
