@@ -2,6 +2,18 @@
 
 All notable changes to `shardiokv` are documented in this file.
 
+## [0.9.1] - 2027-01-01
+
+### Performance
+- **Greedy compact `FP8M` staging-bank packing (`python/shardiokv_vllm/connector.py`, `#23`):**
+  - Replaced fixed uncompressed `bank_chunks` slicing in `start_load_kv()` when `_can_use_gpu_fp8_dequant()` is active with greedy capacity packing against `bank_slot_stride` (`raw_n * chunk_blocks + ceil(fp8_n * fp8m_bytes / slot_bytes) <= bank_slot_stride`), halving per-layer GPU dequantization and scatter launches on long prompts while preserving strict bank byte bounds.
+  - Added CUDA regression test `test_greedy_fp8m_bank_packing_fits_more_chunks_per_bank_and_stays_in_bounds` confirming `6` chunks (`1` verbatim sink + `5` compact `FP8M`) pack into `1` `StartLoad` RPC per layer inside an 8-slot bank (`bank_chunks = 4`) and produce bit-identical tensors to CPU FP8 decode.
+
+### Live GPU Verification (`RTX 4090 Mobile` & `NVIDIA GB10 121.7 GiB`)
+- **RTX 4090 Mobile greedy `FP8M` bank packing (`vLLM 0.36.0`, `Qwen/Qwen3-0.6B`, `7,962` chat tokens, `rtx4090-fp8-bank-packing-ablation.json`):** `Fp8E4m3 cb=4` steady-state warm TTFT dropped from `0.1553–0.1607 s` (`#20`, `6a7a141`) to **`0.1277–0.1335 s`** (`overlap_on`) / **`0.1300–0.1308 s`** (`overlap_off`, **`0.1417 s` Warm1**, **`0.1502 s` post-restart** — beating `LMCache 0.6.0rc2` MP even at default `cb=4`), with `100%` exact recall across all 4 arms.
+- **RTX 4090 Mobile vs. `LMCache 0.6.0rc2` MP (`vLLM 0.36.0`, `Qwen/Qwen3-0.6B`, `7,962` chat tokens, `rtx4090-shardiokv-vs-lmcache-060rc2-v090-chat.json`):** Stock vLLM `0.2396–0.2423 s` warm; LMCache MP (`chunk=256`, `3,095 MiB` boot / `4,985 MiB` 4×8K RSS) `0.1430–0.1453 s` warm / `0.2901 s` post-restart; Shardio KV `#20` (`6a7a141`) `Fp8E4m3 cb=16` (`chunk=256`, `4.27 MiB` boot / `1,932 MiB` 4×8K RSS — `2.58×` less RAM) **`0.1286–0.1304 s`** steady-state warm (~10% faster than LMCache) / **`0.1887 s`** post-restart; `Passthrough cb=4` `0.1455–0.1459 s` warm / **`0.1614 s`** post-restart (`100%` exact recall).
+- **NVIDIA GB10 hybrid 30-GDN + 10-QSA ZDR (`aarch64`, Keystone `v0.8.1` + `vLLM 0.35.0`, `Qwen4-35B-A3B-NVFP4`, `15.5K` prompts, `704 MiB` GPU KV forcing `0.0%` GPU prefix hits, `gb10-qwen4-35b-a3b-zdr-v090.json`):** Verified `#20` (`6a7a141`) live end-to-end (`14,784/15,511` tokens restored from RAM, `20/20` exact passkeys). Post-eviction warm TTFT (`T4 / T5`): Stock `3.241 / 3.249 s` → Standard **`0.250 / 0.247 s`** (`13.0–13.2×`) → ZDR **`0.242 / 0.242 s`** (**`13.4×` faster than stock**). Cold prefill + save (`T1–T3b` avg) dropped **`-160.7 ms`** in Standard (`3.570 → 3.410 s`) and **`-56.0 ms`** in ZDR (`3.539 → 3.483 s`) via batched 30-GDN recurrent saves. Verified `PIECEWISE` CUDA graph override (`-1.5%` decode delta `36.4–37.1` vs `37.0–37.8 tok/s`), ZDR `4.13 GiB VmLck` / `0 kB VmSwap` / `0` disk logs, `HTTP 400 cache_salt_required` on unsalted requests (`0.6 ms` streaming / `14.6 ms` non-streaming), `0` cached tokens on cross-salt `T6`, and `0` orphan processes on stop.
+
 ## [0.9.0] - 2026-12-31
 
 ### Added

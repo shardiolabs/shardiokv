@@ -4,7 +4,31 @@
 
 ---
 
-## 0. `v0.9.0` Live GPU Benchmarks (Warm-Hit TTFT, Inline TurboQuant, Batched RAM-Tiered `--sparse`, Grouped KVTC v2 & Live ZDR)
+## 0. `v0.9.0`–`v0.9.1` Live GPU Benchmarks (Greedy `FP8M` Packing, GB10 Hybrid ZDR, LMCache Comparison, Inline TurboQuant, Batched RAM-Tiered `--sparse` & Grouped KVTC v2)
+
+### 0-0. `v0.9.1` Greedy Compact `FP8M` Bank Packing & `LMCache 0.6.0rc2` MP Comparison (`RTX 4090 Mobile`, `vLLM 0.36.0`, `Qwen/Qwen3-0.6B`, `7,962` Tokens)
+
+Verified end-to-end over `/v1/chat/completions` (`chat_template_kwargs.enable_thinking=false`) on `16 GiB discrete GPU (RTX 4090 Mobile)` with `100%` exact needle recall across all recorded arms. Receipts: [rtx4090-fp8-bank-packing-ablation.json](../../bench/e2e_before_after/results/rtx4090-fp8-bank-packing-ablation.json) (`#23` greedy `FP8M` packing) and [rtx4090-shardiokv-vs-lmcache-060rc2-v090-chat.json](../../bench/e2e_before_after/results/rtx4090-shardiokv-vs-lmcache-060rc2-v090-chat.json) (`#20` `6a7a141` vs `LMCache 0.6.0rc2` MP).
+
+| Setup | Boot RSS | Steady-State Warm TTFT | Warm1 / Post-Restart | 4×8K RSS | Recall & Notes |
+|---|---:|---:|---:|---:|---|
+| **Stock vLLM `0.36.0`** | `0 MiB` | `0.2396–0.2423 s` | — | `0 MiB` | `100%` exact needle recall |
+| **LMCache `0.6.0rc2` MP** (`chunk=256`) | `3,095 MiB` | `0.1430–0.1453 s` | `0.2901 s` post-restart | `4,985 MiB` | `100%` exact needle recall |
+| **Shardio KV `Fp8E4m3 cb=4`** (`#20`, `6a7a141`, pre-packing) | `~4 MiB` | `0.1553–0.1607 s` | — | — | Baseline before `#23` greedy `FP8M` bank packing |
+| **Shardio KV `Fp8E4m3 cb=4`** (`v0.9.1` greedy packing, `overlap_on`) | `~4 MiB` | **`0.1277–0.1335 s`** | — | — | `100%` exact recall; halves per-layer `_dequant_fp8m_gpu` + scatter launches |
+| **Shardio KV `Fp8E4m3 cb=4`** (`v0.9.1` greedy packing, `overlap_off`) | `~4 MiB` | **`0.1300–0.1308 s`** | **`0.1417 s` Warm1 / `0.1502 s` post-restart** | — | `100%` exact recall; beats `LMCache 0.6.0rc2` MP even at default `cb=4` |
+| **Shardio KV `Fp8E4m3 cb=16`** (`#20`, `6a7a141`, `chunk=256`) | **`4.27 MiB`** | **`0.1286–0.1304 s`** (~10% faster than LMCache) | **`0.1887 s`** post-restart | **`1,932 MiB`** (`2.58×` less than LMCache) | `100%` exact recall |
+| **Shardio KV `Passthrough cb=4`** (`#20`, `6a7a141`) | `~4 MiB` | `0.1455–0.1459 s` | **`0.1614 s`** post-restart | — | `100%` exact recall |
+
+### 0-0B. NVIDIA GB10 (`121.7 GiB`, `aarch64`): Hybrid 30-GDN + 10-QSA Standard & ZDR (`vLLM 0.35.0`, `Qwen4-35B-A3B-NVFP4`, `15.5K` Prompts)
+
+Verified live end-to-end on `#20` (`6a7a141`) via Keystone `v0.8.1` + `vLLM 0.35.0` with a `704 MiB` GPU KV budget forcing `0.0%` GPU prefix hit rate across intervening prompts (`14,784/15,511` tokens restored from RAM, `20/20` exact passkeys). Receipt: [gb10-qwen4-35b-a3b-zdr-v090.json](../../bench/e2e_before_after/results/gb10-qwen4-35b-a3b-zdr-v090.json).
+
+| Arm | Cold Prefill+Save (`T1–T3b` avg) | Post-Eviction Warm TTFT (`T4 / T5`) | Speedup vs. Stock | Recall & ZDR Checks |
+|---|---:|---:|---:|---|
+| **Stock vLLM `0.35.0`** | — | `3.241 s / 3.249 s` | `1.0×` | Exact passkeys |
+| **Shardio KV Standard** (`#20`, `6a7a141`) | `3.410 s` (`-160.7 ms` vs `v0.8.0` `3.570 s`) | **`0.250 s / 0.247 s`** (down from `0.271 / 0.250 s`) | **`13.0–13.2×`** | Exact passkeys; batched 30-GDN recurrent saves + `PIECEWISE` CUDA graphs (`-1.5%` decode `36.4–37.1` vs `37.0–37.8 tok/s`) |
+| **Shardio KV ZDR** (`retention: zero`, `#20`, `6a7a141`) | `3.483 s` (`-56.0 ms` vs `v0.8.0` `3.539 s`) | **`0.242 s / 0.242 s`** (down from `0.257 / 0.253 s`) | **`13.4×`** | `20/20` exact passkeys across all arms; `4.13 GiB VmLck`, `0 kB VmSwap`, `0` disk logs, `HTTP 400 cache_salt_required` on unsalted (`0.6 ms` stream / `14.6 ms` non-stream), `0` cross-salt hits (`T6`), `0` orphans |
 
 ### 0-I. 16 GiB Discrete GPU (`RTX 4090 Laptop`): Warm-Hit TTFT, Grouped KVTC v2 & `--retention memory-only` ZDR (`vLLM 0.36.0`, `Qwen/Qwen3-0.6B`)
 

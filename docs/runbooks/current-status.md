@@ -6,6 +6,24 @@ live under [docs/changes/](../changes/README.md).
 **CPU and synthetic unit tests are not live GPU qualification.** Every item
 below states explicitly what was proved live on GPU vs. unit-tested.
 
+## 0.9.1 Greedy Compact `FP8M` Bank Packing & Live GB10 Hybrid ZDR / RTX 4090 LMCache Receipts — 2027-01-01
+
+### Live-GPU Verified (`16 GiB discrete GPU (RTX 4090 Mobile)` & `NVIDIA GB10 121.7 GiB`)
+- **Greedy compact `FP8M` staging-bank packing (`python/shardiokv_vllm/connector.py`, `#23`):**
+  - Replaced fixed uncompressed `bank_chunks` slicing in `start_load_kv()` when `_can_use_gpu_fp8_dequant()` is active with greedy capacity packing against `bank_slot_stride` (`raw_n * chunk_blocks + ceil(fp8_n * fp8m_bytes / slot_bytes) <= bank_slot_stride`), cutting per-layer `_dequant_fp8m_gpu` + scatter launches in half on long prompts while preserving strict bank byte bounds.
+  - **RTX 4090 Mobile ablation (`vLLM 0.36.0`, `Qwen/Qwen3-0.6B`, `7,962`-token chat, receipt `bench/e2e_before_after/results/rtx4090-fp8-bank-packing-ablation.json`):** `Fp8E4m3 cb=4` steady-state warm TTFT dropped from `0.1553–0.1607 s` (`#20`, `6a7a141`) to **`0.1277–0.1335 s`** (`overlap_on`) / **`0.1300–0.1308 s`** (`overlap_off`, **`0.1417 s` Warm1**, **`0.1502 s` post-restart** — beating `LMCache 0.6.0rc2` MP even at default `cb=4`), with `100%` exact recall across all 4 arms.
+- **RTX 4090 Mobile apples-to-apples vs. `LMCache 0.6.0rc2` MP (`vLLM 0.36.0`, `Qwen/Qwen3-0.6B`, `7,962`-token chat, receipt `bench/e2e_before_after/results/rtx4090-shardiokv-vs-lmcache-060rc2-v090-chat.json`):**
+  - Stock vLLM `0.2396–0.2423 s` warm; LMCache `0.6.0rc2` MP (`chunk=256`, `3,095 MiB` boot / `4,985 MiB` 4×8K RSS) `0.1430–0.1453 s` warm / `0.2901 s` post-restart; Shardio KV `#20` (`6a7a141`) `Fp8E4m3 cb=16` (`chunk=256`, `4.27 MiB` boot / `1,932 MiB` 4×8K RSS — `2.58×` less RAM) **`0.1286–0.1304 s`** steady-state warm (~10% faster than LMCache) / **`0.1887 s`** post-restart; `Passthrough cb=4` `0.1455–0.1459 s` warm / **`0.1614 s`** post-restart (`100%` exact needle recall).
+- **NVIDIA GB10 hybrid 30-GDN + 10-QSA ZDR qualification (`aarch64`, Keystone `v0.8.1` + `vLLM 0.35.0`, `Qwen4-35B-A3B-NVFP4`, receipt `bench/e2e_before_after/results/gb10-qwen4-35b-a3b-zdr-v090.json`):**
+  - Live-GPU verified `#20` (`6a7a141`) batched 30-GDN recurrent saves, combined hybrid probing, `requires_piecewise_for_cudagraph()` (`PIECEWISE` override, `-1.5%` decode delta `36.4–37.1` vs `37.0–37.8 tok/s`), and `--retention memory-only` ZDR on `15.5K` prompts under a `704 MiB` GPU KV budget (`0.0%` GPU prefix hit rate, `14,784/15,511` tokens restored from RAM, `20/20` exact passkeys).
+  - Post-eviction warm TTFT (`T4 / T5`): Stock `3.241 / 3.249 s` → Standard **`0.250 / 0.247 s`** (`13.0–13.2×`, down from `0.271 / 0.250 s` in `v0.8.0`) → ZDR (`retention: zero`) **`0.242 / 0.242 s`** (**`13.4×` faster than stock**, down from `0.257 / 0.253 s` in `v0.8.0`).
+  - Cold prefill + save (`T1–T3b` avg): dropped **`-160.7 ms`** in Standard (`3.570 → 3.410 s`) and **`-56.0 ms`** in ZDR (`3.539 → 3.483 s`).
+  - ZDR guards verified live: `4.13 GiB VmLck`, `0 kB VmSwap`, `0` disk logs, `HTTP 400 cache_salt_required` on unsalted requests (`0.6 ms` streaming / `14.6 ms` non-streaming), `0` cached tokens on cross-salt `T6`, and `0` orphan processes on stop.
+
+### CPU / Synthetic Tested (Not Yet Live-GPU Qualified)
+- **Unit & CUDA regression test (`#23`):** `test_greedy_fp8m_bank_packing_fits_more_chunks_per_bank_and_stays_in_bounds` (`python/tests/test_multi_engine_warm_ttft_optimizations.py`) plus full `scripts/ci-local.sh`.
+- **Still pending live GPU qualification:** `sink_len`-pinned SWA checkpoint (`#21`), GB10 (`aarch64` / `vLLM 0.35.0`) inline TurboQuant + batched `--sparse` + two-host mTLS peer pool (`#16`) + `PP=2` chunked-prefill re-check + native `HiSparseConnector` (`QSAIndexer`) on Qwen4, SGLang multi-rank `TP >= 2`, and live TensorFold/TensorRT-LLM/MLX GPU runs.
+
 ## 0.9.0 Inline TurboQuant Paged Attention, Warm-Hit TTFT Optimizations, Batched RAM-Tiered `--sparse`, Grouped KVTC v2 & Live ZDR Qualification — 2026-12-31
 
 ### Live-GPU Verified (`16 GiB discrete GPU (RTX 4090 Laptop)`, `vLLM 0.36.0`, `Qwen/Qwen3-0.6B`)
