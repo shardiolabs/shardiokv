@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Sequence
 from unittest.mock import patch
 
-from shardiokv_vllm.connector import AttnGroupSpec, ShardioKVConnector
+from shardiokv_vllm.connector import AttnGroupSpec, ShardioKVConnector, _HAS_VLLM
 
 try:
     import torch
@@ -19,6 +19,8 @@ try:
 except Exception:
     torch = None  # type: ignore[assignment]
     _HAS_TORCH = False
+
+_HAS_TORCH_AND_VLLM = _HAS_TORCH and _HAS_VLLM
 
 
 class _FakeClient:
@@ -80,6 +82,10 @@ def _build_hybrid_gdn_connector(
     codec: str = "Passthrough",
     chunk_blocks: int = 1,
     num_blocks: int = 16,
+    n_kv_heads: int = 4,
+    head_dim: int = 16,
+    kv_head_major_slots: bool = False,
+    tokens_per_state: int = 1,
     shared_store: Dict[Any, Any] | None = None,
     retention_mode: str = "standard",
 ) -> tuple[ShardioKVConnector, _FakeClient, str]:
@@ -93,9 +99,11 @@ def _build_hybrid_gdn_connector(
     attn_spec = SimpleNamespace(
         block_size=block_size,
         sliding_window=None,
-        num_kv_heads=4,
-        head_size=16,
+        num_kv_heads=n_kv_heads,
+        head_size=head_dim,
         dtype="float8_e4m3fn" if kv_dtype == "fp8" else "bfloat16",
+        kv_head_major_slots=kv_head_major_slots,
+        tokens_per_state=tokens_per_state,
     )
     mamba_grp = SimpleNamespace(
         kv_cache_spec=mamba_spec,
@@ -137,10 +145,10 @@ def _build_hybrid_gdn_connector(
             dtype="bfloat16",
             hf_text_config=SimpleNamespace(
                 num_hidden_layers=4,
-                num_key_value_heads=4,
-                num_attention_heads=16,
-                head_dim=16,
-                hidden_size=256,
+                num_key_value_heads=n_kv_heads,
+                num_attention_heads=max(16, n_kv_heads),
+                head_dim=head_dim,
+                hidden_size=max(256, n_kv_heads * head_dim),
             ),
         ),
     )
@@ -197,6 +205,33 @@ class TestVllmKernelBlockSplittingAndMambaCheckpoints(unittest.TestCase):
         # Fallback via kv_cache_config.num_blocks when dim sizes do not match n_kv_heads.
         t_fallback = SimpleNamespace(ndim=4, shape=(400, 99, 99, 512))
         self.assertEqual(conn._infer_kernel_block_splitting(t_fallback, grp), (64, 25))
+
+        # Compressed MLA (e.g. DeepSeek-V4.1 tokens_per_state=4): unsplit [128, 1, 16, C]
+        # with mgr block_size=64 MUST stay ratio=1 (both with and without num_blocks!).
+        conn_mla, _, tok_mla = _build_hybrid_gdn_connector(
+            block_size=64, num_blocks=128, n_kv_heads=1, head_dim=512, tokens_per_state=4
+        )
+        self.addCleanup(lambda: os.path.exists(tok_mla) and os.unlink(tok_mla))
+        mla_grp = AttnGroupSpec(
+            group_id=1,
+            block_size=64,
+            layer_names=["model.layers.3.self_attn"],
+            n_kv_heads=1,
+            head_dim=512,
+            tokens_per_state=4,
+        )
+        t_mla_unsplit = SimpleNamespace(ndim=4, shape=(128, 1, 16, 512))
+        self.assertEqual(conn_mla._infer_kernel_block_splitting(t_mla_unsplit, mla_grp), (64, 1))
+        # Also without kv_cache_config.num_blocks: tokens_per_state=4 prevents false ratio=4!
+        conn_mla._kv_cache_config.num_blocks = 0
+        self.assertEqual(conn_mla._infer_kernel_block_splitting(t_mla_unsplit, mla_grp), (64, 1))
+        # Split compressed MLA (num_blocks=128 -> 256 kernel blocks, 8 states per kernel block):
+        conn_mla._kv_cache_config.num_blocks = 128
+        t_mla_split = SimpleNamespace(ndim=4, shape=(256, 1, 8, 512))
+        self.assertEqual(conn_mla._infer_kernel_block_splitting(t_mla_split, mla_grp), (32, 2))
+        # Non-divisible / smaller capacity fails safe to ratio=1.
+        t_mla_small = SimpleNamespace(ndim=4, shape=(64, 1, 16, 512))
+        self.assertEqual(conn_mla._infer_kernel_block_splitting(t_mla_small, mla_grp), (64, 1))
 
         # Manager -> kernel block ID expansion.
         self.assertEqual(conn._expand_kernel_block_ids([1, 3], 1), [1, 3])
@@ -306,7 +341,7 @@ class TestVllmKernelBlockSplittingAndMambaCheckpoints(unittest.TestCase):
         mw = conn.build_connector_meta(warm_step)
         self.assertEqual(mw.requests, [])
 
-    @unittest.skipUnless(_HAS_TORCH, "requires torch")
+    @unittest.skipUnless(_HAS_TORCH_AND_VLLM, "requires torch and vllm")
     def test_split_kernel_blocks_and_detached_mamba_roundtrip_bit_exact(self) -> None:
         """End-to-end tensor save/load with ratio=4 kernel block splitting + detached Mamba ckpt."""
         shared_store: Dict[Any, Any] = {"stored": {}, "payloads": {}}
@@ -416,7 +451,7 @@ class TestVllmKernelBlockSplittingAndMambaCheckpoints(unittest.TestCase):
         self.assertTrue(torch.equal(m1_conv[7], m1_conv[10]))
         self.assertTrue(torch.equal(m1_ssm[7], m1_ssm[10]))
 
-    @unittest.skipUnless(_HAS_TORCH, "requires torch")
+    @unittest.skipUnless(_HAS_TORCH_AND_VLLM, "requires torch and vllm")
     def test_split_kernel_blocks_bf16_4d_ktv_roundtrip(self) -> None:
         """Verify 4D NHD BF16 canonical K-then-V round-trip under kernel block splitting."""
         shared_store: Dict[Any, Any] = {"stored": {}, "payloads": {}}
@@ -497,6 +532,188 @@ class TestVllmKernelBlockSplittingAndMambaCheckpoints(unittest.TestCase):
 
         self.assertTrue(torch.equal(attn_kv[4 * ratio : 5 * ratio], src_blk))
         self.assertEqual(float(attn_kv[0:ratio].abs().sum().item()), 0.0)
+
+    @unittest.skipUnless(_HAS_TORCH_AND_VLLM, "requires torch and vllm")
+    def test_split_4d_hnd_and_5d_axis1_raw_interoperate_with_unsplit_consumer(self) -> None:
+        """Split 4D HND and 5D axis-1 raw producers must match unsplit consumers bit-for-bit."""
+        block_size = 64
+        kbs = 16
+        ratio = 4
+        num_mgr_blocks = 8
+        prompt = list(range(80))
+
+        # --- Case A: 4D HND split [B*4, H=4, kbs=16, C=32] -> unsplit [B, H=4, N=64, C=32] ---
+        store_hnd: Dict[Any, Any] = {"stored": {}, "payloads": {}}
+        prod_hnd, _, t1 = _build_hybrid_gdn_connector(
+            block_size=block_size, kv_dtype="fp8", num_blocks=num_mgr_blocks,
+            n_kv_heads=4, head_dim=16, kv_head_major_slots=True, shared_store=store_hnd,
+        )
+        cons_hnd, _, t2 = _build_hybrid_gdn_connector(
+            block_size=block_size, kv_dtype="fp8", num_blocks=num_mgr_blocks,
+            n_kv_heads=4, head_dim=16, kv_head_major_slots=True, shared_store=store_hnd,
+        )
+        self.addCleanup(lambda: os.path.exists(t1) and os.unlink(t1))
+        self.addCleanup(lambda: os.path.exists(t2) and os.unlink(t2))
+
+        torch.manual_seed(101)
+        # Logical manager block 1: [H=4, N=64, C=32] split into [ratio=4, H=4, kbs=16, C=32].
+        logical_hnd = torch.randint(1, 250, (4, block_size, 32), dtype=torch.uint8)
+        split_hnd_kv = torch.zeros((num_mgr_blocks * ratio, 4, kbs, 32), dtype=torch.uint8)
+        split_hnd_kv[1 * ratio : 2 * ratio] = (
+            logical_hnd.reshape(4, ratio, kbs, 32).permute(1, 0, 2, 3).contiguous()
+        )
+        unsplit_hnd_kv = torch.zeros((num_mgr_blocks, 4, block_size, 32), dtype=torch.uint8)
+
+        m_dummy = (
+            torch.zeros((num_mgr_blocks, 3, 128), dtype=torch.bfloat16),
+            torch.zeros((num_mgr_blocks, 4, 8, 8), dtype=torch.float32),
+        )
+        prod_hnd.register_kv_caches(
+            {"model.layers.3.self_attn": split_hnd_kv, "model.layers.0.linear_attn": m_dummy, "model.layers.1.linear_attn": m_dummy}
+        )
+        cons_hnd.register_kv_caches(
+            {"model.layers.3.self_attn": unsplit_hnd_kv, "model.layers.0.linear_attn": m_dummy, "model.layers.1.linear_attn": m_dummy}
+        )
+        req_s = SimpleNamespace(request_id="hnd-s", prompt_token_ids=prompt, cache_salt="hnd")
+        prod_hnd.get_num_new_matched_tokens(req_s, 0)
+        sched_s = SimpleNamespace(
+            scheduled_new_reqs=[SimpleNamespace(req_id="hnd-s", prompt_token_ids=prompt, block_ids=[[1], [1]], num_computed_tokens=0)],
+            scheduled_cached_reqs=None, num_scheduled_tokens={"hnd-s": 80},
+            finished_req_ids=set(), preempted_req_ids=None,
+            kv_connector_block_state=None, mamba_prefill_checkpoints=None,
+        )
+        prod_hnd.bind_connector_metadata(prod_hnd.build_connector_meta(sched_s))
+        prod_hnd.save_kv_layer("model.layers.3.self_attn", split_hnd_kv)
+        prod_hnd.wait_for_save()
+        prod_hnd.clear_connector_metadata()
+
+        req_l = SimpleNamespace(request_id="hnd-l", prompt_token_ids=prompt, cache_salt="hnd")
+        matched, _ = cons_hnd.get_num_new_matched_tokens(req_l, 0)
+        self.assertEqual(matched, 64)
+        cons_hnd.update_state_after_alloc(req_l, SimpleNamespace(get_block_ids=lambda: [[3], [3]]), matched)
+        cons_hnd.bind_connector_metadata(cons_hnd.build_connector_meta(None))
+        cons_hnd.start_load_kv(None)
+        cons_hnd.clear_connector_metadata()
+        self.assertTrue(torch.equal(unsplit_hnd_kv[3], logical_hnd))
+
+        # --- Case B: 5D axis-1 split [B*4, 2, kbs=16, H=4, D=16] -> unsplit [B, 2, N=64, H=4, D=16] ---
+        store_5d: Dict[Any, Any] = {"stored": {}, "payloads": {}}
+        prod_5d, _, t3 = _build_hybrid_gdn_connector(
+            block_size=block_size, kv_dtype="fp8", num_blocks=num_mgr_blocks,
+            n_kv_heads=4, head_dim=16, shared_store=store_5d,
+        )
+        cons_5d, _, t4 = _build_hybrid_gdn_connector(
+            block_size=block_size, kv_dtype="fp8", num_blocks=num_mgr_blocks,
+            n_kv_heads=4, head_dim=16, shared_store=store_5d,
+        )
+        self.addCleanup(lambda: os.path.exists(t3) and os.unlink(t3))
+        self.addCleanup(lambda: os.path.exists(t4) and os.unlink(t4))
+
+        logical_5d = torch.randint(1, 250, (2, block_size, 4, 16), dtype=torch.uint8)
+        split_5d_kv = torch.zeros((num_mgr_blocks * ratio, 2, kbs, 4, 16), dtype=torch.uint8)
+        split_5d_kv[1 * ratio : 2 * ratio] = (
+            logical_5d.reshape(2, ratio, kbs, 4, 16).permute(1, 0, 2, 3, 4).contiguous()
+        )
+        unsplit_5d_kv = torch.zeros((num_mgr_blocks, 2, block_size, 4, 16), dtype=torch.uint8)
+        prod_5d.register_kv_caches(
+            {"model.layers.3.self_attn": split_5d_kv, "model.layers.0.linear_attn": m_dummy, "model.layers.1.linear_attn": m_dummy}
+        )
+        cons_5d.register_kv_caches(
+            {"model.layers.3.self_attn": unsplit_5d_kv, "model.layers.0.linear_attn": m_dummy, "model.layers.1.linear_attn": m_dummy}
+        )
+        req_s5 = SimpleNamespace(request_id="5d-s", prompt_token_ids=prompt, cache_salt="5d")
+        prod_5d.get_num_new_matched_tokens(req_s5, 0)
+        sched_s5 = SimpleNamespace(
+            scheduled_new_reqs=[SimpleNamespace(req_id="5d-s", prompt_token_ids=prompt, block_ids=[[1], [1]], num_computed_tokens=0)],
+            scheduled_cached_reqs=None, num_scheduled_tokens={"5d-s": 80},
+            finished_req_ids=set(), preempted_req_ids=None,
+            kv_connector_block_state=None, mamba_prefill_checkpoints=None,
+        )
+        prod_5d.bind_connector_metadata(prod_5d.build_connector_meta(sched_s5))
+        prod_5d.save_kv_layer("model.layers.3.self_attn", split_5d_kv)
+        prod_5d.wait_for_save()
+        prod_5d.clear_connector_metadata()
+
+        req_l5 = SimpleNamespace(request_id="5d-l", prompt_token_ids=prompt, cache_salt="5d")
+        matched5, _ = cons_5d.get_num_new_matched_tokens(req_l5, 0)
+        self.assertEqual(matched5, 64)
+        cons_5d.update_state_after_alloc(req_l5, SimpleNamespace(get_block_ids=lambda: [[4], [4]]), matched5)
+        cons_5d.bind_connector_metadata(cons_5d.build_connector_meta(None))
+        cons_5d.start_load_kv(None)
+        cons_5d.clear_connector_metadata()
+        self.assertTrue(torch.equal(unsplit_5d_kv[4], logical_5d))
+
+    @unittest.skipUnless(_HAS_TORCH_AND_VLLM, "requires torch and vllm")
+    def test_square_4d_hnd_bf16_interoperates_with_5d_canonical_consumer(self) -> None:
+        """Split 4D HND with dim1==dim2==kvh==16 must not swap heads/tokens vs a 5D consumer."""
+        block_size = 64
+        kbs = 16
+        ratio = 4
+        n_heads = 16  # Equals kbs (square 4D dims!)
+        head_dim = 8
+        num_mgr_blocks = 6
+        prompt = list(range(80))
+
+        store: Dict[Any, Any] = {"stored": {}, "payloads": {}}
+        prod, _, t1 = _build_hybrid_gdn_connector(
+            block_size=block_size, kv_dtype="bf16", num_blocks=num_mgr_blocks,
+            n_kv_heads=n_heads, head_dim=head_dim, kv_head_major_slots=False, shared_store=store,
+        )
+        cons, _, t2 = _build_hybrid_gdn_connector(
+            block_size=block_size, kv_dtype="bf16", num_blocks=num_mgr_blocks,
+            n_kv_heads=n_heads, head_dim=head_dim, kv_head_major_slots=False, shared_store=store,
+        )
+        self.addCleanup(lambda: os.path.exists(t1) and os.unlink(t1))
+        self.addCleanup(lambda: os.path.exists(t2) and os.unlink(t2))
+
+        torch.manual_seed(2027)
+        # Ground truth logical [2(K/V), N=64, H=16, D=8]
+        logical_kv = torch.randn((2, block_size, n_heads, head_dim), dtype=torch.bfloat16)
+        # Pack into split 4D HND: [B*4, H=16, kbs=16, 2*D=16]
+        split_4d_hnd = torch.zeros((num_mgr_blocks * ratio, n_heads, kbs, 2 * head_dim), dtype=torch.bfloat16)
+        # logical [2, ratio, kbs, H, D] -> [ratio, H, kbs, 2, D] -> [ratio, H, kbs, 2*D]
+        split_4d_hnd[1 * ratio : 2 * ratio] = (
+            logical_kv.reshape(2, ratio, kbs, n_heads, head_dim)
+            .permute(1, 3, 2, 0, 4)
+            .reshape(ratio, n_heads, kbs, 2 * head_dim)
+            .contiguous()
+        )
+        # Consumer is unsplit 5D axis-0: [2, B, N=64, H=16, D=8]
+        unsplit_5d = torch.zeros((2, num_mgr_blocks, block_size, n_heads, head_dim), dtype=torch.bfloat16)
+        m_dummy = (
+            torch.zeros((num_mgr_blocks, 3, 128), dtype=torch.bfloat16),
+            torch.zeros((num_mgr_blocks, 4, 8, 8), dtype=torch.float32),
+        )
+        prod.register_kv_caches(
+            {"model.layers.3.self_attn": split_4d_hnd, "model.layers.0.linear_attn": m_dummy, "model.layers.1.linear_attn": m_dummy}
+        )
+        cons.register_kv_caches(
+            {"model.layers.3.self_attn": unsplit_5d, "model.layers.0.linear_attn": m_dummy, "model.layers.1.linear_attn": m_dummy}
+        )
+
+        with patch.dict(os.environ, {"VLLM_KV_CACHE_LAYOUT": "HND"}):
+            req_s = SimpleNamespace(request_id="sq-s", prompt_token_ids=prompt, cache_salt="sq")
+            prod.get_num_new_matched_tokens(req_s, 0)
+            sched_s = SimpleNamespace(
+                scheduled_new_reqs=[SimpleNamespace(req_id="sq-s", prompt_token_ids=prompt, block_ids=[[1], [1]], num_computed_tokens=0)],
+                scheduled_cached_reqs=None, num_scheduled_tokens={"sq-s": 80},
+                finished_req_ids=set(), preempted_req_ids=None,
+                kv_connector_block_state=None, mamba_prefill_checkpoints=None,
+            )
+            prod.bind_connector_metadata(prod.build_connector_meta(sched_s))
+            prod.save_kv_layer("model.layers.3.self_attn", split_4d_hnd)
+            prod.wait_for_save()
+            prod.clear_connector_metadata()
+
+            req_l = SimpleNamespace(request_id="sq-l", prompt_token_ids=prompt, cache_salt="sq")
+            matched, _ = cons.get_num_new_matched_tokens(req_l, 0)
+            self.assertEqual(matched, 64)
+            cons.update_state_after_alloc(req_l, SimpleNamespace(get_block_ids=lambda: [[2], [2]]), matched)
+            cons.bind_connector_metadata(cons.build_connector_meta(None))
+            cons.start_load_kv(None)
+            cons.clear_connector_metadata()
+
+        self.assertTrue(torch.equal(unsplit_5d[:, 2], logical_kv))
 
 
 if __name__ == "__main__":
