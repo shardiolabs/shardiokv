@@ -709,7 +709,13 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
                 time.sleep(0.05)
             self.assertTrue(sock.exists())
 
-            obs: Dict[str, Any] = {"cache_prompt": None, "save_calls": 0, "erase_calls": 0}
+            obs: Dict[str, Any] = {
+                "cache_prompt": None,
+                "save_calls": 0,
+                "erase_calls": 0,
+                "slots_500": False,
+                "responses_calls": 0,
+            }
 
             class MockBrokenEraseLlamaServer(http.server.BaseHTTPRequestHandler):
                 def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -717,6 +723,10 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
 
                 def do_GET(self) -> None:
                     if self.path == "/slots":
+                        if obs["slots_500"]:
+                            self.send_response(500)
+                            self.end_headers()
+                            return
                         resp = json.dumps([{"id": 0, "n_prompt_tokens": 512}]).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
@@ -745,6 +755,9 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
                     elif self.path == "/v1/chat/completions":
                         obs["cache_prompt"] = body.get("cache_prompt")
                         resp = json.dumps({"timings": {"cache_n": 0}}).encode("utf-8")
+                    elif self.path == "/v1/responses":
+                        obs["responses_calls"] += 1
+                        resp = json.dumps({"id": "resp_1"}).encode("utf-8")
                     else:
                         self.send_response(404)
                         self.end_headers()
@@ -812,6 +825,23 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
                 self.assertEqual(obs["erase_calls"], 1)
                 self.assertIs(obs["cache_prompt"], False)
                 self.assertEqual(obs["save_calls"], 0)
+
+                # When upstream /slots inventory is unavailable (500 -> Unknown), non-completion
+                # slot routes like /v1/responses MUST fail closed with 503 instead of forwarding.
+                obs["slots_500"] = True
+                resp_req = urllib.request.Request(
+                    f"http://127.0.0.1:{proxy_port}/v1/responses",
+                    data=json.dumps({"input": "hello"}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": "Bearer tenant-b",
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(resp_req, timeout=10)
+                self.assertEqual(ctx.exception.code, 503)
+                self.assertEqual(obs["responses_calls"], 0)
             finally:
                 proxy.terminate()
                 proxy.wait(timeout=5)

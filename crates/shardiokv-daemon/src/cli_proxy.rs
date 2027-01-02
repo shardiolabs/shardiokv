@@ -872,7 +872,7 @@ fn parse_llama_slot_inventory(body: &Value, managed_slots: &[u32]) -> SlotInvent
             map.insert(id_u32, classify_slot_entry_occupancy(s));
         }
     }
-    if map.is_empty() {
+    if !slots.is_empty() && map.is_empty() {
         return SlotInventory::Unknown;
     }
     let missing: Vec<u32> = managed_slots
@@ -1252,7 +1252,17 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
                     ids.sort_unstable();
                     ids
                 }
-                SlotInventory::Unknown => managed_slots.clone(),
+                SlotInventory::Unknown => {
+                    if !is_comp {
+                        send_json_error(
+                            &mut client_stream,
+                            "503 Service Unavailable",
+                            "cannot verify upstream llama-server slot inventory before uncached slot route",
+                        );
+                        return;
+                    }
+                    managed_slots.clone()
+                }
                 SlotInventory::OutOfRange { .. } => unreachable!(),
             };
             for sid in slots_to_erase {
@@ -1856,6 +1866,21 @@ mod tests {
         assert_eq!(
             parse_llama_slot_inventory(&unknown_schema, &[0]),
             SlotInventory::Valid(HashMap::from([(0, SlotOccupancy::Unknown)]))
+        );
+
+        // Empty `/slots` array means every configured slot is absent -> OutOfRange, never Unknown.
+        assert_eq!(
+            parse_llama_slot_inventory(&json!([]), &[0]),
+            SlotInventory::OutOfRange {
+                missing: vec![0],
+                available: vec![],
+            }
+        );
+
+        // Non-empty `/slots` array with unrecognized objects -> Unknown.
+        assert_eq!(
+            parse_llama_slot_inventory(&json!([{ "foo": "bar" }]), &[0]),
+            SlotInventory::Unknown
         );
 
         // Managed slot 1 missing from 1-slot upstream must report OutOfRange.

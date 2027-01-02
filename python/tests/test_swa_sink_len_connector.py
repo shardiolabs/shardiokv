@@ -1025,7 +1025,10 @@ class TestSwaSinkLenConnector(unittest.TestCase):
                 prefix_cacheable_group_ids=(0, 1),
             )
 
-            # Case 2: missing/None KVCacheSpec dimensions -> exercises real fallback precedence!
+            # Case 2: missing/None KVCacheSpec dimensions across multiple layers -> exercises
+            # per-layer index resolution from `_PerLayerConfigView` (layer 0 -> (8, 256),
+            # layer 1 -> (2, 512)) and `model_config` fallback precedence when `per_layer_config`
+            # is absent!
             sparse_spec = SimpleNamespace(
                 block_size=64,
                 sliding_window=None,
@@ -1037,21 +1040,49 @@ class TestSwaSinkLenConnector(unittest.TestCase):
                 kv_cache_groups=[
                     SimpleNamespace(
                         kv_cache_spec=sparse_spec,
-                        layer_names=["model.layers.0.self_attn"],
+                        layer_names=["model.layers.0.self_attn", "model.layers.1.self_attn"],
                         manager_config=SimpleNamespace(params=SimpleNamespace()),
                     )
                 ],
                 prefix_cacheable_group_ids=(0,),
             )
 
-            for with_per_layer, omit_n_layers, cfg_obj, exp_layers, exp_kvh, exp_hd in (
+            for with_per_layer, omit_n_layers, cfg_obj, exp_layers, exp_by_layer in (
                 # Full specs + _PerLayerConfigView
-                (True, False, kv_cfg, 30, 2, 512),
-                # Missing spec fields + _PerLayerConfigView (must read Sequence view: 8, 256, 30)
-                (True, True, sparse_kv_cfg, 30, 8, 256),
-                # Missing spec fields + NO per_layer_config (must prefer get_total_num_hidden_layers,
+                (
+                    True,
+                    False,
+                    kv_cfg,
+                    30,
+                    {
+                        "model.layers.0.self_attn": (8, 256),
+                        "model.layers.5.self_attn": (2, 512),
+                    },
+                ),
+                # Missing spec fields + _PerLayerConfigView: layer 0 MUST get (8, 256) and
+                # layer 1 MUST get (2, 512) from `per_layer_config[layer_idx]`, not layer 0 for both!
+                (
+                    True,
+                    True,
+                    sparse_kv_cfg,
+                    30,
+                    {
+                        "model.layers.0.self_attn": (8, 256),
+                        "model.layers.1.self_attn": (2, 512),
+                    },
+                ),
+                # Missing spec fields + NO per_layer_config (must prefer get_total_num_hidden_layers=42,
                 # get_total_num_kv_heads=4, get_head_size=256 over num_attention_heads=16 / 2816//16=176!)
-                (False, True, sparse_kv_cfg, 42, 4, 256),
+                (
+                    False,
+                    True,
+                    sparse_kv_cfg,
+                    42,
+                    {
+                        "model.layers.0.self_attn": (4, 256),
+                        "model.layers.1.self_attn": (4, 256),
+                    },
+                ),
             ):
                 tmp_tok = tempfile.NamedTemporaryFile("w", delete=False)
                 tmp_tok.write("00" * 32)
@@ -1088,8 +1119,13 @@ class TestSwaSinkLenConnector(unittest.TestCase):
                     conn._kv_transfer_config = kv_tcfg
                     conn.__init__(vllm_config=vcfg, role=0, kv_cache_config=cfg_obj)
                     self.assertEqual(conn.n_layers, exp_layers)
-                    self.assertEqual(conn.n_kv_heads, exp_kvh)
-                    self.assertEqual(conn.head_dim, exp_hd)
+                    for ln, (exp_kvh, exp_hd) in exp_by_layer.items():
+                        grp = conn._layer_to_group[ln]
+                        self.assertEqual(
+                            (grp.n_kv_heads, grp.head_dim),
+                            (exp_kvh, exp_hd),
+                            f"mismatch on {ln} (with_per_layer={with_per_layer})",
+                        )
                     self.assertFalse(conn._layer_overlap_enabled)
                 finally:
                     cmod.ShardioKvClient = orig_cls

@@ -342,20 +342,57 @@ def _safe_hf_positive_int(obj: Any, attr: str) -> Optional[int]:
     return iv if iv > 0 else None
 
 
+def _hf_per_layer_config(hf: Any) -> Optional[AbcSequence[Any]]:
+    per_layer = _safe_hf_attr(hf, "per_layer_config", None)
+    if (
+        isinstance(per_layer, AbcSequence)
+        and not isinstance(per_layer, (str, bytes, bytearray))
+        and len(per_layer) > 0
+    ):
+        return per_layer
+    return None
+
+
+def _resolve_layer_hf_dims(
+    per_layer: Optional[AbcSequence[Any]],
+    layer_name: str,
+    fallback_kvh: int,
+    fallback_hd: int,
+) -> Tuple[int, int]:
+    """Resolve per-layer `(num_kv_heads, head_dim)` from `hf.per_layer_config[layer_idx]` when available."""
+    if per_layer is None:
+        return fallback_kvh, fallback_hd
+    layer_idx: Optional[int] = None
+    for part in layer_name.split("."):
+        if part.isdigit():
+            layer_idx = int(part)
+            break
+    if layer_idx is None or not (0 <= layer_idx < len(per_layer)):
+        return fallback_kvh, fallback_hd
+    lc = per_layer[layer_idx]
+    kvh = (
+        _safe_hf_positive_int(lc, "num_key_value_heads")
+        or _safe_hf_positive_int(lc, "num_attention_heads")
+        or fallback_kvh
+    )
+    hd = _safe_hf_positive_int(lc, "head_dim")
+    if hd is None:
+        hs = _safe_hf_positive_int(lc, "hidden_size")
+        ah = _safe_hf_positive_int(lc, "num_attention_heads")
+        if hs is not None and ah is not None and (hs // ah) > 0:
+            hd = hs // ah
+    return kvh, (hd if hd is not None else fallback_hd)
+
+
 def _resolve_hf_dims(
     mc: Any, hf: Any, parallel_config: Any = None
 ) -> Tuple[int, int, int]:
     """Resolve fallback `(n_layers, n_kv_heads, head_dim)` without crashing on heterogeneous configs."""
-    per_layer = _safe_hf_attr(hf, "per_layer_config", None)
-    has_per_layer = (
-        isinstance(per_layer, AbcSequence)
-        and not isinstance(per_layer, (str, bytes, bytearray))
-        and len(per_layer) > 0
-    )
-    first_layer = per_layer[0] if has_per_layer else None
+    per_layer = _hf_per_layer_config(hf)
+    first_layer = per_layer[0] if per_layer is not None else None
 
     n_layers = _safe_hf_positive_int(hf, "num_hidden_layers")
-    if n_layers is None and has_per_layer:
+    if n_layers is None and per_layer is not None:
         n_layers = len(per_layer)
     if n_layers is None and hasattr(mc, "get_total_num_hidden_layers"):
         try:
@@ -572,6 +609,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             mc = vllm_config.model_config
             model_id = str(mc.model)
             hf = _safe_hf_attr(mc, "hf_text_config", None) or _safe_hf_attr(mc, "hf_config", None)
+            hf_per_layer = _hf_per_layer_config(hf)
             n_layers, hf_n_kv_heads, hf_head_dim = _resolve_hf_dims(mc, hf, parallel_config=pc)
             cache_kv_dtype_cfg = str(getattr(vllm_config.cache_config, "cache_dtype", "auto"))
             model_dtype_tag = _normalize_dtype_tag(getattr(mc, "dtype", None), "bf16")
@@ -681,8 +719,13 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     l_spec_name = type(l_spec).__name__.lower() if l_spec is not None else spec_name
                     l_is_mla = ("mla" in l_spec_name) or bool(getattr(l_spec, "use_mla", False))
                     l_is_draft = _is_draft_layer_name(ln)
-                    l_kvh = int(getattr(l_spec, "num_kv_heads", None) or hf_n_kv_heads)
-                    l_hd = int(getattr(l_spec, "head_size", None) or hf_head_dim)
+                    l_fallback_kvh, l_fallback_hd = (
+                        (hf_n_kv_heads, hf_head_dim)
+                        if l_is_draft
+                        else _resolve_layer_hf_dims(hf_per_layer, ln, hf_n_kv_heads, hf_head_dim)
+                    )
+                    l_kvh = int(getattr(l_spec, "num_kv_heads", None) or l_fallback_kvh)
+                    l_hd = int(getattr(l_spec, "head_size", None) or l_fallback_hd)
                     raw_tps = getattr(l_spec, "tokens_per_state", 1)
                     l_tps = (
                         int(raw_tps)
