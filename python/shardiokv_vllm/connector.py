@@ -2683,15 +2683,15 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             return t.permute(0, 3, 1, 4, 2, 5).reshape(n_chunks * cb, 2, n, h, d).contiguous()
         raise ValueError(f"Unsupported attention KV cache tensor shape: {layer_shape}")
 
+    @staticmethod
     def _pack_tensor_raw(
-        self,
         kv_t: Any,
         n_chunks: int,
         cb: int,
         kv_axis: Optional[int] = None,
         *,
         k_ratio: int = 1,
-        grp: Optional[AttnGroupSpec] = None,
+        is_hnd: bool = False,
     ) -> Any:
         """Bit-exact manager-block-normalized tensor packing (GPU or CPU) into flat uint8.
 
@@ -2715,7 +2715,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     .contiguous()
                 )
                 return t.view(torch.uint8).reshape(-1)
-            if kv_t.ndim == 4 and self._is_4d_hnd_layout(tuple(kv_t.shape), grp=grp):
+            if kv_t.ndim == 4 and is_hnd:
                 _, h, n, c = kv_t.shape
                 t = (
                     kv_t.reshape(n_chunks, mgr_cb, k_ratio, h, n, c)
@@ -2725,8 +2725,8 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 return t.view(torch.uint8).reshape(-1)
         return kv_t.contiguous().view(torch.uint8).reshape(-1)
 
+    @staticmethod
     def _unpack_tensor_raw(
-        self,
         flat_u8: Any,
         n_chunks: int,
         cb: int,
@@ -2734,7 +2734,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         dtype: Any,
         *,
         k_ratio: int = 1,
-        grp: Optional[AttnGroupSpec] = None,
+        is_hnd: bool = False,
     ) -> Any:
         if len(layer_shape) == 5 and layer_shape[0] == 2:
             _, _, n, h, d = layer_shape
@@ -2750,7 +2750,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     .reshape(n_chunks * cb, 2, n, h, d)
                     .contiguous()
                 )
-            if len(layer_shape) == 4 and self._is_4d_hnd_layout(layer_shape, grp=grp):
+            if len(layer_shape) == 4 and is_hnd:
                 _, h, n, c = layer_shape
                 t = flat_u8.view(dtype).reshape(n_chunks, mgr_cb, h, k_ratio, n, c)
                 return (
@@ -2792,16 +2792,18 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
         flat_u8 = torch.frombuffer(bytearray(raw_joined), dtype=torch.uint8)
         return self._unpack_tensor_k_then_v(flat_u8, n_chunks, cb, layer_shape, dtype, grp=grp)
 
-    def _pack_chunks_raw(self, kv_all_cpu: Any, n_chunks: int, cb: int) -> List[bytes]:
+    @staticmethod
+    def _pack_chunks_raw(kv_all_cpu: Any, n_chunks: int, cb: int) -> List[bytes]:
         """Bit-exact layout-agnostic packing for FP8, NVFP4, 3D MLA, or heterogeneous lossless groups."""
-        arr = self._pack_tensor_raw(kv_all_cpu, n_chunks, cb).reshape(n_chunks, -1).numpy()
+        arr = ShardioKVConnector._pack_tensor_raw(kv_all_cpu, n_chunks, cb).reshape(n_chunks, -1).numpy()
         return [arr[i].tobytes() for i in range(n_chunks)]
 
+    @staticmethod
     def _unpack_chunks_raw(
-        self, raw_joined: bytes, n_chunks: int, cb: int, layer_shape: Tuple[int, ...], dtype: Any
+        raw_joined: bytes, n_chunks: int, cb: int, layer_shape: Tuple[int, ...], dtype: Any
     ) -> Any:
         flat_u8 = torch.frombuffer(bytearray(raw_joined), dtype=torch.uint8)
-        return self._unpack_tensor_raw(flat_u8, n_chunks, cb, layer_shape, dtype)
+        return ShardioKVConnector._unpack_tensor_raw(flat_u8, n_chunks, cb, layer_shape, dtype)
 
     def _gather_attn_blocks_cpu(self, kv_layer: Any, block_ids: List[int]) -> Any:
         with gpu_sync_allowed():
@@ -3239,7 +3241,13 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                     )
                                     if grp.use_canonical_ktv
                                     else self._unpack_tensor_raw(
-                                        gpu_u8, raw_n, eff_cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, k_ratio=k_ratio, grp=grp
+                                        gpu_u8,
+                                        raw_n,
+                                        eff_cb,
+                                        tuple(kv_cache_layer.shape),
+                                        kv_cache_layer.dtype,
+                                        k_ratio=k_ratio,
+                                        is_hnd=(kv_cache_layer.ndim == 4 and self._is_4d_hnd_layout(tuple(kv_cache_layer.shape), grp=grp)),
                                     )
                                 )
                                 if kv_cache_layer.ndim == 5 and kv_cache_layer.shape[0] == 2:
@@ -3266,7 +3274,13 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                         )
                                         if grp.use_canonical_ktv
                                         else self._unpack_tensor_raw(
-                                            gpu_u8, raw_n, eff_cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, k_ratio=k_ratio, grp=grp
+                                            gpu_u8,
+                                            raw_n,
+                                            eff_cb,
+                                            tuple(kv_cache_layer.shape),
+                                            kv_cache_layer.dtype,
+                                            k_ratio=k_ratio,
+                                            is_hnd=(kv_cache_layer.ndim == 4 and self._is_4d_hnd_layout(tuple(kv_cache_layer.shape), grp=grp)),
                                         )
                                     )
                                     if kv_cache_layer.ndim == 5 and kv_cache_layer.shape[0] == 2:
@@ -3303,7 +3317,13 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 )
                                 if grp.use_canonical_ktv
                                 else self._unpack_tensor_raw(
-                                    host_u8, raw_n, eff_cb, tuple(kv_cache_layer.shape), kv_cache_layer.dtype, k_ratio=k_ratio, grp=grp
+                                    host_u8,
+                                    raw_n,
+                                    eff_cb,
+                                    tuple(kv_cache_layer.shape),
+                                    kv_cache_layer.dtype,
+                                    k_ratio=k_ratio,
+                                    is_hnd=(kv_cache_layer.ndim == 4 and self._is_4d_hnd_layout(tuple(kv_cache_layer.shape), grp=grp)),
                                 )
                             )
                             if kv_cache_layer.ndim == 5 and kv_cache_layer.shape[0] == 2:
@@ -3970,7 +3990,14 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                             packed_u8 = (
                                 self._pack_tensor_k_then_v(kv_gpu, batch_n, eff_cb, grp=grp, kv_axis=kv_axis)
                                 if use_canonical_ktv
-                                else self._pack_tensor_raw(kv_gpu, batch_n, eff_cb, kv_axis=kv_axis, k_ratio=k_ratio, grp=grp)
+                                else self._pack_tensor_raw(
+                                    kv_gpu,
+                                    batch_n,
+                                    eff_cb,
+                                    kv_axis=kv_axis,
+                                    k_ratio=k_ratio,
+                                    is_hnd=(kv_gpu.ndim == 4 and self._is_4d_hnd_layout(tuple(kv_gpu.shape), grp=grp)),
+                                )
                             )
                             packed_u8.record_stream(copy_stream)
                             pool_u8[byte_off : byte_off + nbytes].copy_(packed_u8, non_blocking=True)
@@ -3998,7 +4025,14 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                         packed_u8 = (
                             self._pack_tensor_k_then_v(kv_sel, batch_n, eff_cb, grp=grp, kv_axis=kv_axis)
                             if use_canonical_ktv
-                            else self._pack_tensor_raw(kv_sel, batch_n, eff_cb, kv_axis=kv_axis, k_ratio=k_ratio, grp=grp)
+                            else self._pack_tensor_raw(
+                                kv_sel,
+                                batch_n,
+                                eff_cb,
+                                kv_axis=kv_axis,
+                                k_ratio=k_ratio,
+                                is_hnd=(kv_sel.ndim == 4 and self._is_4d_hnd_layout(tuple(kv_sel.shape), grp=grp)),
+                            )
                         )
                         pool_u8[:nbytes].copy_(packed_u8, non_blocking=False)
                         if is_cuda_layer and isinstance(pool, CudaIpcPool):
