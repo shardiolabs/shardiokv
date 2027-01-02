@@ -398,6 +398,18 @@ pub(crate) fn build_injection_plan(
             if !has_flag(&argv, "--slots") {
                 argv.push("--slots".to_owned());
             }
+            if !has_flag(&argv, "--cache-ram")
+                && !has_flag(&argv, "--cache_ram")
+                && !has_flag(&argv, "-cram")
+            {
+                argv.push("--cache-ram".to_owned());
+                argv.push("0".to_owned());
+            } else {
+                notes.push(
+                    "keeping explicit --cache-ram from command line (note: non-zero --cache-ram is unsalted across tenants)"
+                        .to_owned(),
+                );
+            }
             if !has_flag(&argv, "--slot-save-path")
                 && let Some(dir) = slot_dir
             {
@@ -1497,5 +1509,117 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn injects_llamacpp_cache_ram_zero_unless_explicitly_set() {
+        let sock = Path::new("/tmp/skv/s.sock");
+        let tok = Path::new("/tmp/skv/launch.token");
+        let slot_dir = Path::new("/tmp/skv/slots");
+
+        let plan = build_injection_plan(
+            EngineKind::LlamaCpp,
+            &["llama-server".into(), "-m".into(), "model.gguf".into()],
+            sock,
+            tok,
+            CodecId::Passthrough,
+            4,
+            Some(slot_dir),
+            SparseRunOpts::default(),
+        );
+        assert!(plan.argv.iter().any(|a| a == "--slots"));
+        assert!(plan.argv.windows(2).any(|w| w == ["--cache-ram", "0"]));
+        assert!(
+            plan.argv
+                .windows(2)
+                .any(|w| w == ["--slot-save-path", "/tmp/skv/slots"])
+        );
+
+        let plan_explicit = build_injection_plan(
+            EngineKind::LlamaCpp,
+            &[
+                "llama-server".into(),
+                "-m".into(),
+                "model.gguf".into(),
+                "--cache-ram".into(),
+                "4096".into(),
+            ],
+            sock,
+            tok,
+            CodecId::Passthrough,
+            4,
+            Some(slot_dir),
+            SparseRunOpts::default(),
+        );
+        assert_eq!(
+            plan_explicit
+                .argv
+                .iter()
+                .filter(|a| *a == "--cache-ram")
+                .count(),
+            1
+        );
+        assert!(
+            plan_explicit
+                .argv
+                .windows(2)
+                .any(|w| w == ["--cache-ram", "4096"])
+        );
+        assert!(
+            plan_explicit
+                .notes
+                .iter()
+                .any(|n| n.contains("--cache-ram"))
+        );
+
+        let plan_eq = build_injection_plan(
+            EngineKind::LlamaCpp,
+            &[
+                "llama-server".into(),
+                "-m".into(),
+                "model.gguf".into(),
+                "--cache-ram=2048".into(),
+            ],
+            sock,
+            tok,
+            CodecId::Passthrough,
+            4,
+            Some(slot_dir),
+            SparseRunOpts::default(),
+        );
+        assert!(
+            !plan_eq.argv.windows(2).any(|w| w == ["--cache-ram", "0"]),
+            "must not inject --cache-ram 0 when --cache-ram=<val> is already provided"
+        );
+
+        for alias in ["--cache_ram", "-cram"] {
+            let plan_alias = build_injection_plan(
+                EngineKind::LlamaCpp,
+                &[
+                    "llama-server".into(),
+                    "-m".into(),
+                    "model.gguf".into(),
+                    alias.into(),
+                    "4096".into(),
+                ],
+                sock,
+                tok,
+                CodecId::Passthrough,
+                4,
+                Some(slot_dir),
+                SparseRunOpts::default(),
+            );
+            assert!(
+                !plan_alias
+                    .argv
+                    .windows(2)
+                    .any(|w| w == ["--cache-ram", "0"]),
+                "must not inject --cache-ram 0 when {alias} is already provided"
+            );
+            assert!(
+                plan_alias.notes.iter().any(|n| n.contains("--cache-ram")),
+                "expected note when {alias} is provided"
+            );
+        }
     }
 }
