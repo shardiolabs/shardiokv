@@ -39,6 +39,7 @@ import hashlib
 import math
 import os
 import threading
+from collections.abc import Sequence as AbcSequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -341,23 +342,33 @@ def _safe_hf_positive_int(obj: Any, attr: str) -> Optional[int]:
     return iv if iv > 0 else None
 
 
-def _resolve_hf_dims(mc: Any, hf: Any) -> Tuple[int, int, int]:
+def _resolve_hf_dims(
+    mc: Any, hf: Any, parallel_config: Any = None
+) -> Tuple[int, int, int]:
     """Resolve fallback `(n_layers, n_kv_heads, head_dim)` without crashing on heterogeneous configs."""
     per_layer = _safe_hf_attr(hf, "per_layer_config", None)
-    first_layer = (
-        per_layer[0]
-        if isinstance(per_layer, (list, tuple)) and len(per_layer) > 0
-        else None
+    has_per_layer = (
+        isinstance(per_layer, AbcSequence)
+        and not isinstance(per_layer, (str, bytes, bytearray))
+        and len(per_layer) > 0
     )
+    first_layer = per_layer[0] if has_per_layer else None
 
     n_layers = _safe_hf_positive_int(hf, "num_hidden_layers")
-    if n_layers is None and isinstance(per_layer, (list, tuple)) and len(per_layer) > 0:
+    if n_layers is None and has_per_layer:
         n_layers = len(per_layer)
+    if n_layers is None and hasattr(mc, "get_total_num_hidden_layers"):
+        try:
+            v = int(mc.get_total_num_hidden_layers())
+            if v > 0:
+                n_layers = v
+        except Exception:
+            pass
     if n_layers is None:
         n_layers = _safe_hf_positive_int(mc, "num_hidden_layers")
     if n_layers is None and hasattr(mc, "get_num_layers"):
         try:
-            v = int(mc.get_num_layers(getattr(mc, "parallel_config", None)))
+            v = int(mc.get_num_layers(parallel_config))
             if v > 0:
                 n_layers = v
         except Exception:
@@ -372,7 +383,6 @@ def _resolve_hf_dims(mc: Any, hf: Any) -> Tuple[int, int, int]:
     hf_n_kv_heads = (
         _safe_hf_positive_int(hf, "num_key_value_heads")
         or _safe_hf_positive_int(first_layer, "num_key_value_heads")
-        or n_attn_heads
     )
     if hf_n_kv_heads is None and hasattr(mc, "get_total_num_kv_heads"):
         try:
@@ -382,13 +392,23 @@ def _resolve_hf_dims(mc: Any, hf: Any) -> Tuple[int, int, int]:
         except Exception:
             pass
     if hf_n_kv_heads is None:
+        hf_n_kv_heads = n_attn_heads
+    if hf_n_kv_heads is None:
         hf_n_kv_heads = 1
 
     hf_head_dim = (
         _safe_hf_positive_int(hf, "head_dim")
         or _safe_hf_positive_int(first_layer, "head_dim")
-        or _safe_hf_positive_int(hf, "global_head_dim")
     )
+    if hf_head_dim is None and hasattr(mc, "get_head_size"):
+        try:
+            v = int(mc.get_head_size())
+            if v > 0:
+                hf_head_dim = v
+        except Exception:
+            pass
+    if hf_head_dim is None:
+        hf_head_dim = _safe_hf_positive_int(hf, "global_head_dim")
     if hf_head_dim is None:
         hidden_size = (
             _safe_hf_positive_int(hf, "hidden_size")
@@ -398,13 +418,6 @@ def _resolve_hf_dims(mc: Any, hf: Any) -> Tuple[int, int, int]:
             q = hidden_size // n_attn_heads
             if q > 0:
                 hf_head_dim = q
-    if hf_head_dim is None and hasattr(mc, "get_head_size"):
-        try:
-            v = int(mc.get_head_size())
-            if v > 0:
-                hf_head_dim = v
-        except Exception:
-            pass
     if hf_head_dim is None:
         hf_head_dim = 128
 
@@ -559,7 +572,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             mc = vllm_config.model_config
             model_id = str(mc.model)
             hf = _safe_hf_attr(mc, "hf_text_config", None) or _safe_hf_attr(mc, "hf_config", None)
-            n_layers, hf_n_kv_heads, hf_head_dim = _resolve_hf_dims(mc, hf)
+            n_layers, hf_n_kv_heads, hf_head_dim = _resolve_hf_dims(mc, hf, parallel_config=pc)
             cache_kv_dtype_cfg = str(getattr(vllm_config.cache_config, "cache_dtype", "auto"))
             model_dtype_tag = _normalize_dtype_tag(getattr(mc, "dtype", None), "bf16")
             default_kv_dtype = (
@@ -770,16 +783,20 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
             self._attn_layer_names = [ln for g in self._attn_groups for ln in g.layer_names]
 
-            # Align chunk_tokens across all attention groups and recurrent groups.
-            min_unit = self._attn_block_size
-            for g in self._attn_groups:
-                if g.block_size > 0:
-                    min_unit = math.lcm(min_unit, g.block_size)
-            for _, mbs, _ in self._mamba_groups:
-                if mbs > 0:
-                    min_unit = math.lcm(min_unit, mbs)
+            # Align chunk_tokens across all attention groups and recurrent groups
+            # independently of KV-cache group enumeration order.
+            all_block_sizes = [g.block_size for g in self._attn_groups if g.block_size > 0]
+            all_block_sizes.extend(mbs for _, mbs, _ in self._mamba_groups if mbs > 0)
+            min_unit = math.lcm(*all_block_sizes) if all_block_sizes else self._attn_block_size
 
-            base_chunk = math.lcm(self._attn_block_size * self._chunk_blocks, min_unit)
+            full_block_sizes = [g.block_size for g in full_target_groups if g.block_size > 0]
+            attn_block_sizes = [g.block_size for g in self._attn_groups if g.block_size > 0]
+            chunk_base_bs = (
+                max(full_block_sizes)
+                if full_block_sizes
+                else (max(attn_block_sizes) if attn_block_sizes else self._attn_block_size)
+            )
+            base_chunk = math.lcm(chunk_base_bs * self._chunk_blocks, min_unit)
             # Reduce chunk_tokens when needed so every SWA group whose sliding_window is a
             # multiple of `min_unit` lands on an exact chunk boundary (`sw % chunk_tokens == 0`).
             # Otherwise `evict_end = c * chunk_tokens - sw` can never align to a chunk boundary

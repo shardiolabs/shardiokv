@@ -398,7 +398,10 @@ pub(crate) fn build_injection_plan(
             if !has_flag(&argv, "--slots") {
                 argv.push("--slots".to_owned());
             }
-            if !has_flag(&argv, "--cache-ram") {
+            if !has_flag(&argv, "--cache-ram")
+                && !has_flag(&argv, "--cache_ram")
+                && !has_flag(&argv, "-cram")
+            {
                 argv.push("--cache-ram".to_owned());
                 argv.push("0".to_owned());
             } else {
@@ -1588,5 +1591,35 @@ mod tests {
             !plan_eq.argv.windows(2).any(|w| w == ["--cache-ram", "0"]),
             "must not inject --cache-ram 0 when --cache-ram=<val> is already provided"
         );
+
+        for alias in ["--cache_ram", "-cram"] {
+            let plan_alias = build_injection_plan(
+                EngineKind::LlamaCpp,
+                &[
+                    "llama-server".into(),
+                    "-m".into(),
+                    "model.gguf".into(),
+                    alias.into(),
+                    "4096".into(),
+                ],
+                sock,
+                tok,
+                CodecId::Passthrough,
+                4,
+                Some(slot_dir),
+                SparseRunOpts::default(),
+            );
+            assert!(
+                !plan_alias
+                    .argv
+                    .windows(2)
+                    .any(|w| w == ["--cache-ram", "0"]),
+                "must not inject --cache-ram 0 when {alias} is already provided"
+            );
+            assert!(
+                plan_alias.notes.iter().any(|n| n.contains("--cache-ram")),
+                "expected note when {alias} is provided"
+            );
+        }
     }
 }

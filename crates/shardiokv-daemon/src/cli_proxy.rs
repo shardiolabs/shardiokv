@@ -152,12 +152,53 @@ fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a st
         .map(|(_, v)| v.as_str())
 }
 
-fn is_completion_endpoint(path: &str) -> bool {
+fn normalized_route_path(path: &str) -> &str {
     let clean = path.split('?').next().unwrap_or(path);
+    let trimmed = clean.trim_end_matches('/');
+    if trimmed.is_empty() { "/" } else { trimmed }
+}
+
+fn is_completion_endpoint(path: &str) -> bool {
     matches!(
-        clean,
-        "/v1/chat/completions" | "/v1/completions" | "/completion" | "/chat/completions"
+        normalized_route_path(path),
+        "/v1/chat/completions"
+            | "/v1/completions"
+            | "/completion"
+            | "/completions"
+            | "/chat/completions"
     )
+}
+
+/// Every `llama-server` route that consumes or mutates a KV slot.
+fn is_llama_slot_route(path: &str) -> bool {
+    is_completion_endpoint(path)
+        || matches!(
+            normalized_route_path(path),
+            "/responses" | "/v1/responses" | "/v1/messages" | "/messages" | "/infill"
+        )
+}
+
+/// Client-facing `llama-server` slot management routes (`/slots` and `/slots/{id}`).
+fn is_llama_slots_control_route(path: &str) -> bool {
+    let clean = normalized_route_path(path);
+    clean == "/slots" || clean.starts_with("/slots/")
+}
+
+fn parse_json_body(body: &[u8]) -> Option<Value> {
+    // Upstream `llama-server` (nlohmann::json) accepts UTF-8 BOMs; strip BOM before parsing
+    // so BOM-prefixed payloads cannot bypass JSON rewriting and cache isolation.
+    let stripped = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body);
+    serde_json::from_slice::<Value>(stripped).ok()
+}
+
+fn send_json_error(stream: &mut TcpStream, status_line: &str, message: &str) {
+    let payload = json!({ "error": { "message": message } }).to_string();
+    let resp = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
 }
 
 /// Extract a stable prefix string from an OpenAI chat/completion JSON payload.
@@ -569,6 +610,12 @@ impl LlamaSlotState {
     fn clear_all_slot_keys(&mut self) {
         self.slot_keys.clear();
     }
+
+    fn managed_slots(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = self.slot_lru.iter().copied().collect();
+        out.sort_unstable();
+        out
+    }
 }
 
 struct ProxyMetrics {
@@ -758,28 +805,94 @@ fn erase_llama_slot(addr: &str, host_hdr: &str, slot_id: u32) -> Result<(), Stri
     }
 }
 
-fn llama_slot_is_empty(addr: &str, host_hdr: &str, slot_id: u32) -> bool {
-    let Ok((200, Value::Array(slots))) = http_json_call(addr, host_hdr, "GET", "/slots", None)
-    else {
-        return true;
-    };
-    for s in slots {
-        if s.get("id").and_then(Value::as_u64) == Some(u64::from(slot_id)) {
-            let n_ctx = s
-                .get("next_token")
-                .and_then(|nt| nt.get(0))
-                .and_then(|t| t.get("n_past"))
-                .and_then(Value::as_u64);
-            let n_past = s
-                .get("n_past")
-                .and_then(Value::as_u64)
-                .or(n_ctx)
-                .unwrap_or(0);
-            // llama-server reports empty slots with n_past == 0 or empty prompt_tokens.
-            return n_past == 0;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotOccupancy {
+    Empty,
+    Occupied,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SlotInventory {
+    /// Upstream `/slots` returned a valid inventory containing all managed slots.
+    Valid(HashMap<u32, SlotOccupancy>),
+    /// Upstream `/slots` returned a valid inventory, but at least one managed slot ID is absent
+    /// (llama-server wraps out-of-range `id_slot` modulo `n_slots`, aliasing logical slots).
+    OutOfRange {
+        missing: Vec<u32>,
+        available: Vec<u32>,
+    },
+    /// Upstream `/slots` was unreachable or returned an unrecognized format.
+    Unknown,
+}
+
+fn classify_slot_entry_occupancy(slot: &Value) -> SlotOccupancy {
+    if slot.get("is_processing").and_then(Value::as_bool) == Some(true) {
+        return SlotOccupancy::Occupied;
+    }
+
+    let mut saw_counter = false;
+    let n_prompt_tokens = slot.get("n_prompt_tokens").and_then(Value::as_u64);
+    let n_past = slot.get("n_past").and_then(Value::as_u64);
+    let next_n_past = slot
+        .get("next_token")
+        .and_then(|nt| nt.get(0))
+        .and_then(|t| t.get("n_past"))
+        .and_then(Value::as_u64);
+    for counter in [n_prompt_tokens, n_past, next_n_past].into_iter().flatten() {
+        saw_counter = true;
+        if counter > 0 {
+            return SlotOccupancy::Occupied;
         }
     }
-    true
+
+    if let Some(tokens) = slot.get("cache_tokens").and_then(Value::as_array) {
+        saw_counter = true;
+        if !tokens.is_empty() {
+            return SlotOccupancy::Occupied;
+        }
+    }
+
+    if saw_counter {
+        SlotOccupancy::Empty
+    } else {
+        SlotOccupancy::Unknown
+    }
+}
+
+fn parse_llama_slot_inventory(body: &Value, managed_slots: &[u32]) -> SlotInventory {
+    let Value::Array(slots) = body else {
+        return SlotInventory::Unknown;
+    };
+    let mut map = HashMap::with_capacity(slots.len());
+    for s in slots {
+        if let Some(id) = s.get("id").and_then(Value::as_u64)
+            && let Ok(id_u32) = u32::try_from(id)
+        {
+            map.insert(id_u32, classify_slot_entry_occupancy(s));
+        }
+    }
+    if map.is_empty() {
+        return SlotInventory::Unknown;
+    }
+    let missing: Vec<u32> = managed_slots
+        .iter()
+        .copied()
+        .filter(|id| !map.contains_key(id))
+        .collect();
+    if !missing.is_empty() {
+        let mut available: Vec<u32> = map.keys().copied().collect();
+        available.sort_unstable();
+        return SlotInventory::OutOfRange { missing, available };
+    }
+    SlotInventory::Valid(map)
+}
+
+fn query_llama_slot_inventory(addr: &str, host_hdr: &str, managed_slots: &[u32]) -> SlotInventory {
+    let Ok((200, body)) = http_json_call(addr, host_hdr, "GET", "/slots", None) else {
+        return SlotInventory::Unknown;
+    };
+    parse_llama_slot_inventory(&body, managed_slots)
 }
 
 fn render_prometheus_metrics(cfg: &ProxyConfig) -> String {
@@ -879,21 +992,63 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
         return;
     }
 
+    // Block client-initiated `/slots` mutations while shardiokv proxy manages llama-server slot
+    // isolation so external callers cannot save, restore, or erase slots behind ownership tracking.
+    if cfg.engine == ProxyEngine::LlamaCpp
+        && is_llama_slots_control_route(&req.target)
+        && !req.method.eq_ignore_ascii_case("GET")
+        && !req.method.eq_ignore_ascii_case("HEAD")
+    {
+        send_json_error(
+            &mut client_stream,
+            "403 Forbidden",
+            "direct /slots mutations are disabled while shardiokv proxy manages llama-server slot isolation",
+        );
+        return;
+    }
+
     cfg.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
 
     let mut body = req.body;
-    let is_comp = req.method.eq_ignore_ascii_case("POST") && is_completion_endpoint(&req.target);
+    let is_post = req.method.eq_ignore_ascii_case("POST");
+    let is_comp = is_post && is_completion_endpoint(&req.target);
+    let is_llama_slot =
+        cfg.engine == ProxyEngine::LlamaCpp && is_post && is_llama_slot_route(&req.target);
     let resolved_salt = resolve_request_salt(&req.headers, cfg.salt_from_bearer);
     let mut salt_applied = false;
     let mut cache_status = "BYPASS";
 
     // Optional llama.cpp slot restore/save metadata for this request.
     let mut llama_key_salt: Option<([u8; 32], Vec<u8>)> = None;
-    let mut parsed_json: Option<Value> = if is_comp {
-        serde_json::from_slice::<Value>(&body).ok()
+    let mut parsed_json: Option<Value> = if is_comp || is_llama_slot {
+        parse_json_body(&body)
     } else {
         None
     };
+
+    // Fail closed on unparseable or non-object bodies for slot-consuming llama-server routes
+    // (and salted completion routes) so malformed, multipart, or non-object payloads cannot
+    // bypass cache_salt / cache_prompt enforcement.
+    if is_llama_slot && !matches!(parsed_json, Some(Value::Object(_))) {
+        send_json_error(
+            &mut client_stream,
+            "400 Bad Request",
+            "shardiokv proxy requires a JSON object body for llama-server slot routes to enforce cache isolation",
+        );
+        return;
+    }
+    if is_comp
+        && resolved_salt.is_some()
+        && cfg.engine != ProxyEngine::LlamaCpp
+        && !matches!(parsed_json, Some(Value::Object(_)))
+    {
+        send_json_error(
+            &mut client_stream,
+            "400 Bad Request",
+            "shardiokv proxy requires a JSON object body for salted completion requests",
+        );
+        return;
+    }
 
     if let Some(ref mut json_body) = parsed_json {
         if let Some(ref salt) = resolved_salt
@@ -908,7 +1063,7 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
             salt_applied = true;
         }
 
-        if cfg.engine == ProxyEngine::LlamaCpp {
+        if cfg.engine == ProxyEngine::LlamaCpp && is_llama_slot {
             let salt_bytes = resolved_salt
                 .as_deref()
                 .map(str::as_bytes)
@@ -917,12 +1072,14 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
             if resolved_salt.is_some() {
                 salt_applied = true;
             }
-            if let Some(prefix) = extract_cacheable_prefix(
-                json_body,
-                &req.headers,
-                cfg.prefix_chars,
-                cfg.min_prefix_chars,
-            ) {
+            if is_comp
+                && let Some(prefix) = extract_cacheable_prefix(
+                    json_body,
+                    &req.headers,
+                    cfg.prefix_chars,
+                    cfg.min_prefix_chars,
+                )
+            {
                 let key = derive_slot_blob_key(&cfg.model_id, &salt_bytes, &prefix);
                 llama_key_salt = Some((key, salt_bytes));
             }
@@ -935,9 +1092,9 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    // For llama.cpp completion requests, acquire the slot pool lock so cached slot restore/save
-    // and uncached short completions cannot race or reuse another tenant's resident slot KV.
-    let mut llama_guard = if cfg.engine == ProxyEngine::LlamaCpp && is_comp {
+    // For llama.cpp slot-consuming requests, acquire the slot pool lock so cached slot
+    // restore/save and uncached slot routes cannot race or reuse another tenant's live slot KV.
+    let mut llama_guard = if is_llama_slot {
         cfg.llama_state.as_ref().and_then(|m| m.lock().ok())
     } else {
         None
@@ -946,124 +1103,179 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
     let mut active_slot_id: u32 = 0;
     let mut llama_cache_prompt = true;
     let mut llama_erase_failed = false;
-    if let (Some(st), Some((key, salt))) = (llama_guard.as_deref_mut(), llama_key_salt.as_ref()) {
-        let (chosen_slot, was_resident_key) = st.select_slot_for_key(key);
-        active_slot_id = chosen_slot;
-        let slot_empty = llama_slot_is_empty(
+    if let Some(st) = llama_guard.as_deref_mut() {
+        let managed_slots = st.managed_slots();
+        let inventory = query_llama_slot_inventory(
             &cfg.upstream_addr,
             &cfg.upstream_host_header,
-            active_slot_id,
+            &managed_slots,
         );
-        let need_restore = slot_empty || !was_resident_key;
-        if need_restore {
-            match st.client.load_blob(key, salt) {
-                Ok(Some(blob)) => {
-                    let filename = format!("skv_slot_{active_slot_id}.bin");
-                    let full_path = st.slot_save_path.join(&filename);
-                    match fs::write(&full_path, &blob) {
-                        Ok(()) => {
-                            let restore_path = format!("/slots/{active_slot_id}?action=restore");
-                            match http_json_call(
-                                &cfg.upstream_addr,
-                                &cfg.upstream_host_header,
-                                "POST",
-                                &restore_path,
-                                Some(&json!({ "filename": filename })),
-                            ) {
-                                Ok((200, _)) => {
-                                    st.record_slot_key(active_slot_id, *key);
-                                    cache_status = "HIT";
-                                    cfg.metrics.cache_hits_total.fetch_add(1, Ordering::Relaxed);
+        if let SlotInventory::OutOfRange { missing, available } = inventory {
+            st.clear_all_slot_keys();
+            let msg = format!(
+                "configured shardiokv proxy slot IDs {missing:?} exceed upstream llama-server slots {available:?}; refusing to alias physical slots"
+            );
+            eprintln!("shardiokv proxy: {msg}");
+            send_json_error(&mut client_stream, "503 Service Unavailable", &msg);
+            return;
+        }
+
+        if let Some((key, salt)) = llama_key_salt.as_ref() {
+            let (chosen_slot, was_resident_key) = st.select_slot_for_key(key);
+            active_slot_id = chosen_slot;
+            let occupancy = match &inventory {
+                SlotInventory::Valid(map) => map
+                    .get(&active_slot_id)
+                    .copied()
+                    .unwrap_or(SlotOccupancy::Unknown),
+                SlotInventory::Unknown => SlotOccupancy::Unknown,
+                SlotInventory::OutOfRange { .. } => unreachable!(),
+            };
+            let need_restore = occupancy != SlotOccupancy::Occupied || !was_resident_key;
+            if need_restore {
+                match st.client.load_blob(key, salt) {
+                    Ok(Some(blob)) => {
+                        let filename = format!("skv_slot_{active_slot_id}.bin");
+                        let full_path = st.slot_save_path.join(&filename);
+                        match fs::write(&full_path, &blob) {
+                            Ok(()) => {
+                                let restore_path =
+                                    format!("/slots/{active_slot_id}?action=restore");
+                                match http_json_call(
+                                    &cfg.upstream_addr,
+                                    &cfg.upstream_host_header,
+                                    "POST",
+                                    &restore_path,
+                                    Some(&json!({ "filename": filename })),
+                                ) {
+                                    Ok((200, _)) => {
+                                        st.record_slot_key(active_slot_id, *key);
+                                        cache_status = "HIT";
+                                        cfg.metrics
+                                            .cache_hits_total
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Ok((code, resp)) => {
+                                        eprintln!(
+                                            "shardiokv proxy: llama-server restore returned {code}: {resp}"
+                                        );
+                                        cache_status = "MISS";
+                                        cfg.metrics
+                                            .cache_misses_total
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(e) => {
+                                        eprintln!(
+                                            "shardiokv proxy: llama-server restore error: {e}"
+                                        );
+                                        cache_status = "MISS";
+                                        cfg.metrics
+                                            .cache_misses_total
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
                                 }
-                                Ok((code, resp)) => {
-                                    eprintln!(
-                                        "shardiokv proxy: llama-server restore returned {code}: {resp}"
-                                    );
-                                    cache_status = "MISS";
-                                    cfg.metrics
-                                        .cache_misses_total
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
-                                Err(e) => {
-                                    eprintln!("shardiokv proxy: llama-server restore error: {e}");
-                                    cache_status = "MISS";
-                                    cfg.metrics
-                                        .cache_misses_total
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
+                                let _ = fs::remove_file(&full_path);
                             }
-                            let _ = fs::remove_file(&full_path);
-                        }
-                        Err(e) => {
-                            eprintln!(
-                                "shardiokv proxy: failed writing slot blob {}: {e}",
-                                full_path.display()
-                            );
-                            cache_status = "MISS";
-                            cfg.metrics
-                                .cache_misses_total
-                                .fetch_add(1, Ordering::Relaxed);
+                            Err(e) => {
+                                let _ = fs::remove_file(&full_path);
+                                eprintln!(
+                                    "shardiokv proxy: failed writing slot blob {}: {e}",
+                                    full_path.display()
+                                );
+                                cache_status = "MISS";
+                                cfg.metrics
+                                    .cache_misses_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
+                    Ok(None) => {
+                        cache_status = "MISS";
+                        cfg.metrics
+                            .cache_misses_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        eprintln!("shardiokv proxy: daemon load_blob error: {e}");
+                        cache_status = "MISS";
+                        cfg.metrics
+                            .cache_misses_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-                Ok(None) => {
-                    cache_status = "MISS";
-                    cfg.metrics
-                        .cache_misses_total
-                        .fetch_add(1, Ordering::Relaxed);
+
+                if cache_status == "MISS" {
+                    st.clear_slot_key(active_slot_id);
+                    if (occupancy != SlotOccupancy::Empty || !was_resident_key)
+                        && let Err(e) = erase_llama_slot(
+                            &cfg.upstream_addr,
+                            &cfg.upstream_host_header,
+                            active_slot_id,
+                        )
+                    {
+                        eprintln!(
+                            "shardiokv proxy: {e}; disabling cache_prompt on slot {active_slot_id} to prevent cross-tenant reuse"
+                        );
+                        llama_cache_prompt = false;
+                        llama_erase_failed = true;
+                    }
                 }
-                Err(e) => {
-                    eprintln!("shardiokv proxy: daemon load_blob error: {e}");
-                    cache_status = "MISS";
-                    cfg.metrics
-                        .cache_misses_total
-                        .fetch_add(1, Ordering::Relaxed);
-                }
+            } else {
+                cache_status = "HIT-RESIDENT";
+                cfg.metrics.cache_hits_total.fetch_add(1, Ordering::Relaxed);
             }
 
-            if cache_status == "MISS" {
-                st.clear_slot_key(active_slot_id);
-                if (!slot_empty || !was_resident_key)
-                    && let Err(e) = erase_llama_slot(
-                        &cfg.upstream_addr,
-                        &cfg.upstream_host_header,
-                        active_slot_id,
-                    )
-                {
-                    eprintln!(
-                        "shardiokv proxy: {e}; disabling cache_prompt on slot {active_slot_id} to prevent cross-tenant reuse"
-                    );
-                    llama_cache_prompt = false;
-                    llama_erase_failed = true;
+            if let Some(ref mut json_body) = parsed_json
+                && let Some(obj) = json_body.as_object_mut()
+            {
+                if llama_cache_prompt {
+                    obj.entry("cache_prompt".to_owned())
+                        .or_insert(Value::Bool(true));
+                } else {
+                    obj.insert("cache_prompt".to_owned(), Value::Bool(false));
                 }
+                obj.insert("id_slot".to_owned(), Value::Number(active_slot_id.into()));
             }
         } else {
-            cache_status = "HIT-RESIDENT";
-            cfg.metrics.cache_hits_total.fetch_add(1, Ordering::Relaxed);
-        }
-
-        if let Some(ref mut json_body) = parsed_json
-            && let Some(obj) = json_body.as_object_mut()
-        {
-            if llama_cache_prompt {
-                obj.entry("cache_prompt".to_owned())
-                    .or_insert(Value::Bool(true));
-            } else {
+            // Short completion or non-OpenAI slot-consuming route (`/responses`, `/v1/messages`,
+            // `/infill`, etc.) bypassing slot caching: disable `cache_prompt`, clear all tracked
+            // ownership, and erase any slot that is not confirmed empty so another tenant's live
+            // KV cannot be reused even on routes that ignore `cache_prompt`.
+            st.clear_all_slot_keys();
+            let slots_to_erase: Vec<u32> = match &inventory {
+                SlotInventory::Valid(map) => {
+                    let mut ids: Vec<u32> = map
+                        .iter()
+                        .filter(|(_, occ)| **occ != SlotOccupancy::Empty)
+                        .map(|(&id, _)| id)
+                        .collect();
+                    ids.sort_unstable();
+                    ids
+                }
+                SlotInventory::Unknown => managed_slots.clone(),
+                SlotInventory::OutOfRange { .. } => unreachable!(),
+            };
+            for sid in slots_to_erase {
+                if let Err(e) = erase_llama_slot(&cfg.upstream_addr, &cfg.upstream_host_header, sid)
+                {
+                    eprintln!(
+                        "shardiokv proxy: failed erasing slot {sid} before uncached slot route: {e}"
+                    );
+                    if !is_comp {
+                        send_json_error(
+                            &mut client_stream,
+                            "503 Service Unavailable",
+                            "failed to erase resident llama-server slot before uncached slot route",
+                        );
+                        return;
+                    }
+                }
+            }
+            if let Some(ref mut json_body) = parsed_json
+                && let Some(obj) = json_body.as_object_mut()
+            {
                 obj.insert("cache_prompt".to_owned(), Value::Bool(false));
             }
-            obj.insert("id_slot".to_owned(), Value::Number(active_slot_id.into()));
-        }
-    } else if cfg.engine == ProxyEngine::LlamaCpp && is_comp {
-        // Short or non-cacheable completion bypassing slot caching: disable llama-server
-        // prompt-cache reuse and invalidate cached slot-key assumptions while holding
-        // `llama_guard` so another tenant's live slot is never reused or silently clobbered.
-        if let Some(ref mut json_body) = parsed_json
-            && let Some(obj) = json_body.as_object_mut()
-        {
-            obj.insert("cache_prompt".to_owned(), Value::Bool(false));
-        }
-        if let Some(st) = llama_guard.as_deref_mut() {
-            st.clear_all_slot_keys();
         }
     }
 
@@ -1399,9 +1611,18 @@ pub(crate) fn run_proxy(args: &[String]) {
             eprintln!("shardiokv proxy: failed to connect to shardiokv daemon: {e}");
             std::process::exit(1);
         });
-        Some(Mutex::new(LlamaSlotState::new(
-            client, dir, slot_id, num_slots,
-        )))
+        let state = LlamaSlotState::new(client, dir, slot_id, num_slots);
+        if let SlotInventory::OutOfRange { missing, available } = query_llama_slot_inventory(
+            &upstream_addr,
+            &upstream_host_header,
+            &state.managed_slots(),
+        ) {
+            eprintln!(
+                "shardiokv proxy: configured slot IDs {missing:?} exceed upstream llama-server slots {available:?}; refusing to start with aliased slots"
+            );
+            std::process::exit(2);
+        }
+        Some(Mutex::new(state))
     } else {
         None
     };
@@ -1561,5 +1782,89 @@ mod tests {
         let err_req = err_rx.recv().unwrap();
         assert!(err_req.starts_with("POST /slots/0?action=erase HTTP/1.1\r\n"));
         err_h.join().unwrap();
+    }
+
+    #[test]
+    fn route_matching_and_bom_json_parsing_cover_llama_aliases() {
+        for route in [
+            "/v1/chat/completions",
+            "/v1/chat/completions/",
+            "/v1/completions",
+            "/completions",
+            "/completion",
+            "/chat/completions",
+        ] {
+            assert!(
+                is_completion_endpoint(route),
+                "expected completion: {route}"
+            );
+            assert!(
+                is_llama_slot_route(route),
+                "expected llama slot route: {route}"
+            );
+        }
+        for route in [
+            "/responses",
+            "/v1/responses",
+            "/v1/responses/",
+            "/v1/messages",
+            "/messages",
+            "/infill",
+        ] {
+            assert!(!is_completion_endpoint(route));
+            assert!(
+                is_llama_slot_route(route),
+                "expected llama slot route: {route}"
+            );
+        }
+        assert!(is_llama_slots_control_route("/slots"));
+        assert!(is_llama_slots_control_route("/slots/0?action=erase"));
+        assert!(!is_llama_slots_control_route("/slots-info"));
+
+        let mut bom_json = vec![0xEF, 0xBB, 0xBF];
+        bom_json.extend_from_slice(br#"{"prompt":"hello"}"#);
+        let parsed = parse_json_body(&bom_json).expect("BOM JSON must parse");
+        assert_eq!(parsed["prompt"], "hello");
+        assert!(parse_json_body(b"").is_none());
+        assert!(parse_json_body(b"--boundary\r\nContent-Disposition: form-data").is_none());
+    }
+
+    #[test]
+    fn slot_inventory_parses_v120_n_prompt_tokens_unknown_and_out_of_range() {
+        // llama-server v1.2.0 reports `n_prompt_tokens`.
+        let v120_occupied = json!([{ "id": 0, "n_prompt_tokens": 512, "is_processing": false }]);
+        assert_eq!(
+            parse_llama_slot_inventory(&v120_occupied, &[0]),
+            SlotInventory::Valid(HashMap::from([(0, SlotOccupancy::Occupied)]))
+        );
+
+        let v120_empty = json!([{ "id": 0, "n_prompt_tokens": 0, "is_processing": false }]);
+        assert_eq!(
+            parse_llama_slot_inventory(&v120_empty, &[0]),
+            SlotInventory::Valid(HashMap::from([(0, SlotOccupancy::Empty)]))
+        );
+
+        // Legacy n_past / next_token[0].n_past remain supported.
+        let legacy = json!([{ "id": 0, "next_token": [{ "n_past": 128 }] }]);
+        assert_eq!(
+            parse_llama_slot_inventory(&legacy, &[0]),
+            SlotInventory::Valid(HashMap::from([(0, SlotOccupancy::Occupied)]))
+        );
+
+        // Unrecognized slot schema must classify as Unknown, never Empty.
+        let unknown_schema = json!([{ "id": 0, "state": "idle" }]);
+        assert_eq!(
+            parse_llama_slot_inventory(&unknown_schema, &[0]),
+            SlotInventory::Valid(HashMap::from([(0, SlotOccupancy::Unknown)]))
+        );
+
+        // Managed slot 1 missing from 1-slot upstream must report OutOfRange.
+        assert_eq!(
+            parse_llama_slot_inventory(&v120_empty, &[0, 1]),
+            SlotInventory::OutOfRange {
+                missing: vec![1],
+                available: vec![0],
+            }
+        );
     }
 }

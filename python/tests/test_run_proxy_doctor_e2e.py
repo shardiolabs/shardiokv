@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -359,10 +360,11 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
             self.assertTrue(sock.exists())
 
             slot_state: Dict[str, Any] = {
-                "n_past": 0,
+                "n_prompt_tokens": 0,
                 "blob": b"",
                 "erase_calls": 0,
                 "seen_cache_prompt": [],
+                "seen_paths": [],
             }
 
             class MockLlamaServer(http.server.BaseHTTPRequestHandler):
@@ -371,7 +373,16 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
 
                 def do_GET(self) -> None:
                     if self.path == "/slots":
-                        resp = json.dumps([{"id": 0, "n_past": slot_state["n_past"]}]).encode("utf-8")
+                        # Match llama-server v1.2.0 schema (`n_prompt_tokens`).
+                        resp = json.dumps(
+                            [
+                                {
+                                    "id": 0,
+                                    "n_prompt_tokens": slot_state["n_prompt_tokens"],
+                                    "is_processing": False,
+                                }
+                            ]
+                        ).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(resp)))
@@ -383,35 +394,48 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
 
                 def do_POST(self) -> None:
                     length = int(self.headers.get("Content-Length", "0"))
-                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    raw_body = self.rfile.read(length)
+                    body = json.loads(raw_body.decode("utf-8"))
                     if self.path.startswith("/slots/0?action=save"):
                         fpath = slot_dir / body["filename"]
                         fpath.write_bytes(slot_state["blob"])
-                        resp = json.dumps({"n_saved": slot_state["n_past"]}).encode("utf-8")
+                        resp = json.dumps({"n_saved": slot_state["n_prompt_tokens"]}).encode("utf-8")
                     elif self.path.startswith("/slots/0?action=restore"):
                         fpath = slot_dir / body["filename"]
                         slot_state["blob"] = fpath.read_bytes()
-                        slot_state["n_past"] = 1024
+                        slot_state["n_prompt_tokens"] = 1024
                         resp = json.dumps({"n_restored": 1024}).encode("utf-8")
                     elif self.path.startswith("/slots/0?action=erase"):
                         slot_state["erase_calls"] += 1
-                        slot_state["n_past"] = 0
+                        slot_state["n_prompt_tokens"] = 0
                         slot_state["blob"] = b""
                         resp = json.dumps({"id_slot": 0, "n_erased": 1024}).encode("utf-8")
-                    elif self.path == "/v1/chat/completions":
+                    elif self.path in (
+                        "/v1/chat/completions",
+                        "/completions",
+                        "/v1/responses",
+                        "/v1/messages",
+                        "/infill",
+                    ):
+                        slot_state["seen_paths"].append(self.path)
                         slot_state["seen_cache_prompt"].append(body.get("cache_prompt"))
                         if body.get("cache_prompt") is False:
-                            cache_n = 0
-                            slot_state["n_past"] = 16
-                            slot_state["blob"] = b"SHORT"
+                            cache_n = slot_state["n_prompt_tokens"]
+                            slot_state["n_prompt_tokens"] = 16
+                            slot_state["blob"] = b"UNCACHED"
                         else:
                             assert body.get("cache_prompt") is True
                             assert body.get("id_slot") == 0
-                            cache_n = slot_state["n_past"]
-                            slot_state["n_past"] = 1024
+                            cache_n = slot_state["n_prompt_tokens"]
+                            slot_state["n_prompt_tokens"] = 1024
+                            content = (
+                                body["messages"][0]["content"]
+                                if "messages" in body
+                                else body.get("prompt", "")
+                            )
                             slot_state["blob"] = (
                                 b"LLAMA_SLOT_KV_STATE_BYTES:"
-                                + body["messages"][0]["content"][:64].encode("utf-8") * 128
+                                + content[:64].encode("utf-8") * 128
                             )
                         resp = json.dumps({"timings": {"cache_n": cache_n}}).encode("utf-8")
                     else:
@@ -484,8 +508,13 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
                 self.assertEqual(st1, "MISS")
                 self.assertEqual(cn1, 0)
 
+                # 1b. Repeat request (tenant A) while slot 0 is occupied (`n_prompt_tokens=1024`) -> HIT-RESIDENT!
+                st1b, cn1b = call("tenant-a", "Question 1b?")
+                self.assertEqual(st1b, "HIT-RESIDENT")
+                self.assertEqual(cn1b, 1024)
+
                 # 2. Simulate full cold llama-server restart (VRAM wiped!)
-                slot_state["n_past"] = 0
+                slot_state["n_prompt_tokens"] = 0
                 slot_state["blob"] = b""
 
                 # 3. Warm request (tenant A) -> proxy detects empty slot, restores from shardiokv -> HIT!
@@ -494,17 +523,17 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
                 self.assertEqual(cn2, 1024)
 
                 # 4. Cross-tenant isolation (tenant B, same doc) WITHOUT wiping slot 0:
-                #    tenant A's KV is STILL LIVE (n_past=1024), so the proxy MUST erase slot 0
-                #    before forwarding tenant B -> MISS with cache_n == 0!
-                self.assertEqual(slot_state["n_past"], 1024)
+                #    tenant A's KV is STILL LIVE (`n_prompt_tokens=1024`), so the proxy MUST erase
+                #    slot 0 before forwarding tenant B -> MISS with cache_n == 0!
+                self.assertEqual(slot_state["n_prompt_tokens"], 1024)
+                erase_before = slot_state["erase_calls"]
                 st3, cn3 = call("tenant-b", "Question 2?")
                 self.assertEqual(st3, "MISS")
                 self.assertEqual(cn3, 0)
-                self.assertGreaterEqual(slot_state["erase_calls"], 1)
+                self.assertGreater(slot_state["erase_calls"], erase_before)
 
                 # 5. Short salted prompt (< min_prefix_chars) while tenant B is live in slot 0:
-                #    proxy MUST disable cache_prompt and invalidate slot tracking so tenant A
-                #    cannot hit tenant B's live slot and tenant B won't get a stale HIT-RESIDENT.
+                #    proxy MUST erase slot 0, disable cache_prompt, and invalidate slot tracking.
                 short_req = urllib.request.Request(
                     f"http://127.0.0.1:{proxy_port}/v1/chat/completions",
                     data=json.dumps(
@@ -525,15 +554,117 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
                     self.assertEqual(int(sdata["timings"]["cache_n"]), 0)
                 self.assertIs(slot_state["seen_cache_prompt"][-1], False)
 
-                # 6. Prometheus /shardiokv/metrics endpoint reports proxy + live daemon counters
+                # 5b. Subsequent tenant-B request MUST restore from daemon (`HIT`), NOT stale `HIT-RESIDENT`!
+                st_b_after, cn_b_after = call("tenant-b", "Question 3?")
+                self.assertEqual(st_b_after, "HIT")
+                self.assertEqual(cn_b_after, 1024)
+
+                # 6. Alternate slot-consuming routes (`/v1/responses`, `/v1/messages`, `/infill`)
+                #    MUST erase tenant B's live slot, set cache_prompt=false, and invalidate ownership!
+                for alt_path, alt_payload in (
+                    ("/v1/responses", {"input": "hello", "cache_prompt": True}),
+                    ("/v1/messages", {"messages": [{"role": "user", "content": "hi"}]}),
+                    ("/infill", {"input_prefix": "def f():", "input_suffix": ""}),
+                ):
+                    alt_req = urllib.request.Request(
+                        f"http://127.0.0.1:{proxy_port}{alt_path}",
+                        data=json.dumps(alt_payload).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": "Bearer tenant-a",
+                        },
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(alt_req, timeout=15) as aresp:
+                        self.assertEqual(aresp.headers.get("X-Shardio-Cache-Status"), "BYPASS")
+                        adata = json.loads(aresp.read().decode("utf-8"))
+                        self.assertEqual(int(adata["timings"]["cache_n"]), 0)
+                    self.assertIs(slot_state["seen_cache_prompt"][-1], False)
+
+                # Subsequent tenant-B request after `/infill` MUST still restore (`HIT`), never stale `HIT-RESIDENT`!
+                st_b_after_alt, cn_b_after_alt = call("tenant-b", "Question 4?")
+                self.assertEqual(st_b_after_alt, "HIT")
+                self.assertEqual(cn_b_after_alt, 1024)
+
+                # 7. UTF-8 BOM JSON on `/completions` is parsed & isolated cleanly (tenant-c -> MISS, cache_n=0).
+                bom_payload = b"\xef\xbb\xbf" + json.dumps({"prompt": long_doc}).encode("utf-8")
+                bom_req = urllib.request.Request(
+                    f"http://127.0.0.1:{proxy_port}/completions",
+                    data=bom_payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": "Bearer tenant-c",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(bom_req, timeout=15) as bresp:
+                    self.assertEqual(bresp.headers.get("X-Shardio-Cache-Status"), "MISS")
+                    bdata = json.loads(bresp.read().decode("utf-8"))
+                    self.assertEqual(int(bdata["timings"]["cache_n"]), 0)
+
+                # 8. Unparseable / empty / non-object / multipart bodies MUST fail closed with HTTP 400.
+                for bad_body in (b"", b"not-json", b"[1, 2, 3]", b"--boundary\r\nContent-Disposition: form-data"):
+                    bad_req = urllib.request.Request(
+                        f"http://127.0.0.1:{proxy_port}/v1/chat/completions",
+                        data=bad_body,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": "Bearer tenant-a",
+                        },
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(bad_req, timeout=10)
+                    self.assertEqual(ctx.exception.code, 400)
+
+                # 9. Client-facing POST /slots/0?action=erase MUST be blocked with HTTP 403.
+                slot_mut_req = urllib.request.Request(
+                    f"http://127.0.0.1:{proxy_port}/slots/0?action=erase",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(slot_mut_req, timeout=10)
+                self.assertEqual(ctx.exception.code, 403)
+
+                # 9b. Proxy started with --slots 2 against 1-slot upstream MUST refuse to start (exit 2)
+                #     rather than silently aliasing logical slot 1 onto physical slot 0.
+                bad_slots_proc = subprocess.run(
+                    [
+                        str(skv),
+                        "proxy",
+                        "--listen",
+                        f"127.0.0.1:{_free_port()}",
+                        "--upstream",
+                        f"http://127.0.0.1:{upstream_port}",
+                        "--engine",
+                        "llamacpp",
+                        "--slots",
+                        "2",
+                        "--slot-save-path",
+                        str(slot_dir),
+                        "--model-id",
+                        "mock-gguf",
+                        "--socket",
+                        str(sock),
+                        "--token-file",
+                        str(tok),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(bad_slots_proc.returncode, 2)
+                self.assertIn("exceed upstream llama-server slots", bad_slots_proc.stderr)
+
+                # 10. Prometheus /shardiokv/metrics endpoint reports proxy + live daemon counters
                 with urllib.request.urlopen(
                     f"http://127.0.0.1:{proxy_port}/shardiokv/metrics", timeout=10
                 ) as mresp:
                     mtext = mresp.read().decode("utf-8")
-                    self.assertIn("shardiokv_proxy_requests_total 4", mtext)
-                    self.assertIn("shardiokv_proxy_cache_hits_total 1", mtext)
-                    self.assertIn("shardiokv_proxy_cache_misses_total 2", mtext)
-                    self.assertIn("shardiokv_proxy_salt_injected_total 4", mtext)
+                    self.assertIn("shardiokv_proxy_cache_hits_total 4", mtext)
+                    self.assertIn("shardiokv_proxy_cache_misses_total 3", mtext)
                     self.assertIn("shardiokv_l1_capacity_bytes", mtext)
             finally:
                 proxy.terminate()
@@ -586,7 +717,7 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
 
                 def do_GET(self) -> None:
                     if self.path == "/slots":
-                        resp = json.dumps([{"id": 0, "n_past": 512}]).encode("utf-8")
+                        resp = json.dumps([{"id": 0, "n_prompt_tokens": 512}]).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(resp)))

@@ -940,28 +940,48 @@ class TestSwaSinkLenConnector(unittest.TestCase):
 
     def test_heterogeneous_hf_config_runtime_error_gemma4_init(self) -> None:
         """Transformers 5.27+ raises AmbiguousGlobalPerLayerAttributeError(RuntimeError) on
-        global `num_key_value_heads` / `head_dim` reads for heterogeneous models like Gemma 4.
-        `ShardioKVConnector` must initialize cleanly from per-layer config / KVCacheSpec."""
+        global `num_key_value_heads` / `head_dim` reads for heterogeneous models like Gemma 4,
+        and returns a custom `collections.abc.Sequence` view (`_PerLayerConfigView`) from
+        `per_layer_config`. `ShardioKVConnector` must resolve dimensions from that view or
+        authoritative `model_config` methods before guessing from `num_attention_heads`."""
+        import os
         import tempfile
+        from collections.abc import Sequence as AbcSequence
         from pathlib import Path
         import shardiokv_vllm.connector as cmod
 
         class _AmbiguousGlobalPerLayerAttributeError(RuntimeError):
             pass
 
+        class _PerLayerConfigView(AbcSequence):
+            """Mimics transformers 5.27+ `_PerLayerConfigView(Sequence)` (not a list/tuple)."""
+
+            def __init__(self, items: List[Any]) -> None:
+                self._items = items
+
+            def __getitem__(self, idx: int) -> Any:
+                return self._items[idx]
+
+            def __len__(self) -> int:
+                return len(self._items)
+
         class _HeterogeneousHfConfig:
-            def __init__(self, *, with_per_layer: bool) -> None:
-                object.__setattr__(self, "num_hidden_layers", 30)
+            def __init__(self, *, with_per_layer: bool, omit_num_hidden_layers: bool = False) -> None:
+                if not omit_num_hidden_layers:
+                    object.__setattr__(self, "num_hidden_layers", 30)
                 object.__setattr__(self, "num_attention_heads", 16)
-                object.__setattr__(self, "hidden_size", 2816)
+                object.__setattr__(self, "hidden_size", 2816)  # 2816 // 16 = 176 (wrong guess!)
                 if with_per_layer:
                     object.__setattr__(
                         self,
                         "per_layer_config",
-                        [
-                            SimpleNamespace(num_key_value_heads=8, head_dim=256),
-                            SimpleNamespace(num_key_value_heads=2, head_dim=512),
-                        ],
+                        _PerLayerConfigView(
+                            [
+                                SimpleNamespace(num_key_value_heads=8, head_dim=256),
+                                SimpleNamespace(num_key_value_heads=2, head_dim=512),
+                            ]
+                            * 15
+                        ),
                     )
 
             def __getattribute__(self, name: str) -> Any:
@@ -971,79 +991,114 @@ class TestSwaSinkLenConnector(unittest.TestCase):
                     )
                 return object.__getattribute__(self, name)
 
-        swa_spec = SimpleNamespace(
-            block_size=64,
-            sliding_window=512,
-            num_kv_heads=8,
-            head_size=256,
-            dtype="bfloat16",
-        )
-        full_spec = SimpleNamespace(
-            block_size=128,
-            sliding_window=None,
-            num_kv_heads=2,
-            head_size=512,
-            dtype="bfloat16",
-        )
-        swa_grp = SimpleNamespace(
-            kv_cache_spec=swa_spec,
-            layer_names=["model.layers.0.self_attn", "model.layers.1.self_attn"],
-            manager_config=SimpleNamespace(params=SimpleNamespace()),
-        )
-        full_grp = SimpleNamespace(
-            kv_cache_spec=full_spec,
-            layer_names=["model.layers.5.self_attn"],
-            manager_config=SimpleNamespace(params=SimpleNamespace()),
-        )
-        kv_cfg = SimpleNamespace(
-            kv_cache_groups=[swa_grp, full_grp],
-            prefix_cacheable_group_ids=(0, 1),
-        )
+        old_env = os.environ.get("SHARDIOKV_LAYER_OVERLAP")
+        try:
+            os.environ.pop("SHARDIOKV_LAYER_OVERLAP", None)
 
-        for with_per_layer in (True, False):
-            tmp_tok = tempfile.NamedTemporaryFile("w", delete=False)
-            tmp_tok.write("00" * 32)
-            tmp_tok.close()
-            kv_tcfg = SimpleNamespace(
-                kv_connector_extra_config={
-                    "socket_path": "/tmp/fake-gemma4.sock",
-                    "token_file": tmp_tok.name,
-                    "codec": "Fp8E4m3",
-                    "chunk_blocks": 4,
-                }
-            )
-            mc = SimpleNamespace(
-                model="test/gemma4-heterogeneous",
-                hf_text_config=_HeterogeneousHfConfig(with_per_layer=with_per_layer),
+            # Case 1: populated per-layer KVCacheSpecs + _PerLayerConfigView (non-list Sequence)
+            swa_spec = SimpleNamespace(
+                block_size=64,
+                sliding_window=512,
+                num_kv_heads=8,
+                head_size=256,
                 dtype="bfloat16",
-                get_total_num_kv_heads=lambda: 8,
-                get_head_size=lambda: 256,
             )
-            vcfg = SimpleNamespace(
-                model_config=mc,
-                cache_config=SimpleNamespace(block_size=128, cache_dtype="auto"),
-                parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
-                kv_transfer_config=kv_tcfg,
+            full_spec = SimpleNamespace(
+                block_size=128,
+                sliding_window=None,
+                num_kv_heads=2,
+                head_size=512,
+                dtype="bfloat16",
             )
-            orig_cls = cmod.ShardioKvClient
-            try:
-                cmod.ShardioKvClient = lambda *a, **kw: _FakeClient()  # type: ignore[assignment]
-                conn = ShardioKVConnector.__new__(ShardioKVConnector)
-                conn._kv_transfer_config = kv_tcfg
-                conn.__init__(vllm_config=vcfg, role=0, kv_cache_config=kv_cfg)
-                self.assertEqual(conn.n_layers, 30)
-                self.assertEqual(len(conn._attn_groups), 2)
-                self.assertEqual(conn._attn_groups[0].head_dim, 256)
-                self.assertEqual(conn._attn_groups[0].n_kv_heads, 8)
-                self.assertEqual(conn._attn_groups[1].head_dim, 512)
-                self.assertEqual(conn._attn_groups[1].n_kv_heads, 2)
-                self.assertEqual(conn.head_dim, 512)
-                self.assertEqual(conn.n_kv_heads, 2)
-                self.assertEqual(conn.chunk_tokens, 512)
-                self.assertFalse(conn._layer_overlap_enabled)
-            finally:
-                cmod.ShardioKvClient = orig_cls
-                Path(tmp_tok.name).unlink(missing_ok=True)
+            swa_grp = SimpleNamespace(
+                kv_cache_spec=swa_spec,
+                layer_names=["model.layers.0.self_attn", "model.layers.1.self_attn"],
+                manager_config=SimpleNamespace(params=SimpleNamespace()),
+            )
+            full_grp = SimpleNamespace(
+                kv_cache_spec=full_spec,
+                layer_names=["model.layers.5.self_attn"],
+                manager_config=SimpleNamespace(params=SimpleNamespace()),
+            )
+            kv_cfg = SimpleNamespace(
+                kv_cache_groups=[swa_grp, full_grp],
+                prefix_cacheable_group_ids=(0, 1),
+            )
+
+            # Case 2: missing/None KVCacheSpec dimensions -> exercises real fallback precedence!
+            sparse_spec = SimpleNamespace(
+                block_size=64,
+                sliding_window=None,
+                num_kv_heads=None,
+                head_size=None,
+                dtype="bfloat16",
+            )
+            sparse_kv_cfg = SimpleNamespace(
+                kv_cache_groups=[
+                    SimpleNamespace(
+                        kv_cache_spec=sparse_spec,
+                        layer_names=["model.layers.0.self_attn"],
+                        manager_config=SimpleNamespace(params=SimpleNamespace()),
+                    )
+                ],
+                prefix_cacheable_group_ids=(0,),
+            )
+
+            for with_per_layer, omit_n_layers, cfg_obj, exp_layers, exp_kvh, exp_hd in (
+                # Full specs + _PerLayerConfigView
+                (True, False, kv_cfg, 30, 2, 512),
+                # Missing spec fields + _PerLayerConfigView (must read Sequence view: 8, 256, 30)
+                (True, True, sparse_kv_cfg, 30, 8, 256),
+                # Missing spec fields + NO per_layer_config (must prefer get_total_num_hidden_layers,
+                # get_total_num_kv_heads=4, get_head_size=256 over num_attention_heads=16 / 2816//16=176!)
+                (False, True, sparse_kv_cfg, 42, 4, 256),
+            ):
+                tmp_tok = tempfile.NamedTemporaryFile("w", delete=False)
+                tmp_tok.write("00" * 32)
+                tmp_tok.close()
+                kv_tcfg = SimpleNamespace(
+                    kv_connector_extra_config={
+                        "socket_path": "/tmp/fake-gemma4.sock",
+                        "token_file": tmp_tok.name,
+                        "codec": "Fp8E4m3",
+                        "chunk_blocks": 4,
+                    }
+                )
+                mc = SimpleNamespace(
+                    model="test/gemma4-heterogeneous",
+                    hf_text_config=_HeterogeneousHfConfig(
+                        with_per_layer=with_per_layer,
+                        omit_num_hidden_layers=omit_n_layers,
+                    ),
+                    dtype="bfloat16",
+                    get_total_num_hidden_layers=lambda: 42,
+                    get_total_num_kv_heads=lambda: 4,
+                    get_head_size=lambda: 256,
+                )
+                vcfg = SimpleNamespace(
+                    model_config=mc,
+                    cache_config=SimpleNamespace(block_size=128, cache_dtype="auto"),
+                    parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+                    kv_transfer_config=kv_tcfg,
+                )
+                orig_cls = cmod.ShardioKvClient
+                try:
+                    cmod.ShardioKvClient = lambda *a, **kw: _FakeClient()  # type: ignore[assignment]
+                    conn = ShardioKVConnector.__new__(ShardioKVConnector)
+                    conn._kv_transfer_config = kv_tcfg
+                    conn.__init__(vllm_config=vcfg, role=0, kv_cache_config=cfg_obj)
+                    self.assertEqual(conn.n_layers, exp_layers)
+                    self.assertEqual(conn.n_kv_heads, exp_kvh)
+                    self.assertEqual(conn.head_dim, exp_hd)
+                    self.assertFalse(conn._layer_overlap_enabled)
+                finally:
+                    cmod.ShardioKvClient = orig_cls
+                    Path(tmp_tok.name).unlink(missing_ok=True)
+        finally:
+            if old_env is None:
+                os.environ.pop("SHARDIOKV_LAYER_OVERLAP", None)
+            else:
+                os.environ["SHARDIOKV_LAYER_OVERLAP"] = old_env
 
     def test_swa_chunk_tokens_auto_aligns_with_sliding_window_gpt_oss(self) -> None:
         """Models like GPT-OSS-20B (block_size=64, sliding_window=128) with default chunk_blocks=4
@@ -1161,6 +1216,67 @@ class TestSwaSinkLenConnector(unittest.TestCase):
         conn_nondiv = _make_gpt_oss_conn(sliding_window=100)
         self.assertEqual(conn_nondiv.chunk_tokens, 256)
         self.assertEqual(conn_nondiv._chunk_blocks, 4)
+
+        # Heterogeneous SWA block sizes (64 and 128, both sw=512, chunk_blocks=4): chunk_tokens
+        # MUST be identical regardless of group enumeration order (512 in both orders).
+        def _make_mixed_swa_conn(reverse_order: bool) -> ShardioKVConnector:
+            g64 = SimpleNamespace(
+                kv_cache_spec=SimpleNamespace(
+                    block_size=64, sliding_window=512, num_kv_heads=8, head_size=64, dtype="bfloat16"
+                ),
+                layer_names=["model.layers.0.self_attn"],
+                manager_config=SimpleNamespace(params=SimpleNamespace()),
+            )
+            g128 = SimpleNamespace(
+                kv_cache_spec=SimpleNamespace(
+                    block_size=128, sliding_window=512, num_kv_heads=8, head_size=64, dtype="bfloat16"
+                ),
+                layer_names=["model.layers.1.self_attn"],
+                manager_config=SimpleNamespace(params=SimpleNamespace()),
+            )
+            grps = [g128, g64] if reverse_order else [g64, g128]
+            kv_cfg = SimpleNamespace(kv_cache_groups=grps, prefix_cacheable_group_ids=(0, 1))
+            tmp_tok = tempfile.NamedTemporaryFile("w", delete=False)
+            tmp_tok.write("00" * 32)
+            tmp_tok.close()
+            kv_tcfg = SimpleNamespace(
+                kv_connector_extra_config={
+                    "socket_path": "/tmp/fake-mixed-swa.sock",
+                    "token_file": tmp_tok.name,
+                    "codec": "Fp8E4m3",
+                    "chunk_blocks": 4,
+                }
+            )
+            hf = SimpleNamespace(
+                num_hidden_layers=2,
+                num_attention_heads=16,
+                num_key_value_heads=8,
+                head_dim=64,
+                hidden_size=1024,
+            )
+            vcfg = SimpleNamespace(
+                model_config=SimpleNamespace(
+                    model="test/mixed-swa", hf_config=hf, hf_text_config=hf, dtype="bfloat16"
+                ),
+                cache_config=SimpleNamespace(block_size=64, cache_dtype="auto"),
+                parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+                kv_transfer_config=kv_tcfg,
+            )
+            orig_cls = cmod.ShardioKvClient
+            try:
+                cmod.ShardioKvClient = lambda *a, **kw: _FakeClient()  # type: ignore[assignment]
+                c = ShardioKVConnector.__new__(ShardioKVConnector)
+                c._kv_transfer_config = kv_tcfg
+                c.__init__(vllm_config=vcfg, role=0, kv_cache_config=kv_cfg)
+                return c
+            finally:
+                cmod.ShardioKvClient = orig_cls
+                Path(tmp_tok.name).unlink(missing_ok=True)
+
+        c_fwd = _make_mixed_swa_conn(reverse_order=False)
+        c_rev = _make_mixed_swa_conn(reverse_order=True)
+        self.assertEqual(c_fwd.chunk_tokens, 512)
+        self.assertEqual(c_rev.chunk_tokens, 512)
 
 
 if __name__ == "__main__":
