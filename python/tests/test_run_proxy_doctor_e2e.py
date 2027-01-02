@@ -713,6 +713,7 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
                 "cache_prompt": None,
                 "save_calls": 0,
                 "erase_calls": 0,
+                "erase_500": True,
                 "slots_500": False,
                 "responses_calls": 0,
             }
@@ -742,8 +743,12 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
                     body = json.loads(self.rfile.read(length).decode("utf-8"))
                     if self.path.startswith("/slots/0?action=erase"):
                         obs["erase_calls"] += 1
-                        resp = json.dumps({"error": "erase unsupported"}).encode("utf-8")
-                        self.send_response(500)
+                        if obs["erase_500"]:
+                            resp = json.dumps({"error": "erase unsupported"}).encode("utf-8")
+                            self.send_response(500)
+                        else:
+                            resp = json.dumps({"id_slot": 0, "n_erased": 512}).encode("utf-8")
+                            self.send_response(200)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(resp)))
                         self.end_headers()
@@ -827,7 +832,9 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
                 self.assertEqual(obs["save_calls"], 0)
 
                 # When upstream /slots inventory is unavailable (500 -> Unknown), non-completion
-                # slot routes like /v1/responses MUST fail closed with 503 instead of forwarding.
+                # slot routes like /v1/responses MUST fail closed with 503 BEFORE any erase call,
+                # even when erase itself succeeds.
+                obs["erase_500"] = False
                 obs["slots_500"] = True
                 resp_req = urllib.request.Request(
                     f"http://127.0.0.1:{proxy_port}/v1/responses",
@@ -841,6 +848,7 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
                     urllib.request.urlopen(resp_req, timeout=10)
                 self.assertEqual(ctx.exception.code, 503)
+                self.assertEqual(obs["erase_calls"], 1)
                 self.assertEqual(obs["responses_calls"], 0)
             finally:
                 proxy.terminate()

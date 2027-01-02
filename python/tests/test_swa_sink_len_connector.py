@@ -966,12 +966,26 @@ class TestSwaSinkLenConnector(unittest.TestCase):
                 return len(self._items)
 
         class _HeterogeneousHfConfig:
-            def __init__(self, *, with_per_layer: bool, omit_num_hidden_layers: bool = False) -> None:
+            def __init__(
+                self,
+                *,
+                with_per_layer: bool,
+                omit_num_hidden_layers: bool = False,
+                partial_per_layer: bool = False,
+            ) -> None:
                 if not omit_num_hidden_layers:
                     object.__setattr__(self, "num_hidden_layers", 30)
                 object.__setattr__(self, "num_attention_heads", 16)
                 object.__setattr__(self, "hidden_size", 2816)  # 2816 // 16 = 176 (wrong guess!)
-                if with_per_layer:
+                if partial_per_layer:
+                    object.__setattr__(
+                        self,
+                        "per_layer_config",
+                        _PerLayerConfigView(
+                            [SimpleNamespace(num_attention_heads=16, hidden_size=2816)] * 30
+                        ),
+                    )
+                elif with_per_layer:
                     object.__setattr__(
                         self,
                         "per_layer_config",
@@ -1047,10 +1061,11 @@ class TestSwaSinkLenConnector(unittest.TestCase):
                 prefix_cacheable_group_ids=(0,),
             )
 
-            for with_per_layer, omit_n_layers, cfg_obj, exp_layers, exp_by_layer in (
+            for with_per_layer, partial_per_layer, omit_n_layers, cfg_obj, exp_layers, exp_by_layer in (
                 # Full specs + _PerLayerConfigView
                 (
                     True,
+                    False,
                     False,
                     kv_cfg,
                     30,
@@ -1063,6 +1078,7 @@ class TestSwaSinkLenConnector(unittest.TestCase):
                 # layer 1 MUST get (2, 512) from `per_layer_config[layer_idx]`, not layer 0 for both!
                 (
                     True,
+                    False,
                     True,
                     sparse_kv_cfg,
                     30,
@@ -1071,9 +1087,23 @@ class TestSwaSinkLenConnector(unittest.TestCase):
                         "model.layers.1.self_attn": (2, 512),
                     },
                 ),
+                # Partial per_layer_config (only num_attention_heads=16 / hidden_size=2816):
+                # MUST preserve authoritative model_config (4, 256), never override with (16, 176)!
+                (
+                    False,
+                    True,
+                    True,
+                    sparse_kv_cfg,
+                    30,
+                    {
+                        "model.layers.0.self_attn": (4, 256),
+                        "model.layers.1.self_attn": (4, 256),
+                    },
+                ),
                 # Missing spec fields + NO per_layer_config (must prefer get_total_num_hidden_layers=42,
                 # get_total_num_kv_heads=4, get_head_size=256 over num_attention_heads=16 / 2816//16=176!)
                 (
+                    False,
                     False,
                     True,
                     sparse_kv_cfg,
@@ -1100,6 +1130,7 @@ class TestSwaSinkLenConnector(unittest.TestCase):
                     hf_text_config=_HeterogeneousHfConfig(
                         with_per_layer=with_per_layer,
                         omit_num_hidden_layers=omit_n_layers,
+                        partial_per_layer=partial_per_layer,
                     ),
                     dtype="bfloat16",
                     get_total_num_hidden_layers=lambda: 42,

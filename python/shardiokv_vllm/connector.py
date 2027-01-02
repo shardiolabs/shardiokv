@@ -359,7 +359,12 @@ def _resolve_layer_hf_dims(
     fallback_kvh: int,
     fallback_hd: int,
 ) -> Tuple[int, int]:
-    """Resolve per-layer `(num_kv_heads, head_dim)` from `hf.per_layer_config[layer_idx]` when available."""
+    """Resolve explicit per-layer `(num_kv_heads, head_dim)` from `hf.per_layer_config[layer_idx]`.
+
+    Only explicit `num_key_value_heads` / `head_dim` attributes override the resolved model-level
+    fallbacks so partial per-layer configs (exposing only `num_attention_heads` / `hidden_size`)
+    cannot clobber authoritative dimensions from `model_config`.
+    """
     if per_layer is None:
         return fallback_kvh, fallback_hd
     layer_idx: Optional[int] = None
@@ -370,18 +375,9 @@ def _resolve_layer_hf_dims(
     if layer_idx is None or not (0 <= layer_idx < len(per_layer)):
         return fallback_kvh, fallback_hd
     lc = per_layer[layer_idx]
-    kvh = (
-        _safe_hf_positive_int(lc, "num_key_value_heads")
-        or _safe_hf_positive_int(lc, "num_attention_heads")
-        or fallback_kvh
-    )
-    hd = _safe_hf_positive_int(lc, "head_dim")
-    if hd is None:
-        hs = _safe_hf_positive_int(lc, "hidden_size")
-        ah = _safe_hf_positive_int(lc, "num_attention_heads")
-        if hs is not None and ah is not None and (hs // ah) > 0:
-            hd = hs // ah
-    return kvh, (hd if hd is not None else fallback_hd)
+    kvh = _safe_hf_positive_int(lc, "num_key_value_heads") or fallback_kvh
+    hd = _safe_hf_positive_int(lc, "head_dim") or fallback_hd
+    return kvh, hd
 
 
 def _resolve_hf_dims(
