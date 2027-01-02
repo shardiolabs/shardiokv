@@ -52,7 +52,7 @@ See [examples/systemd/daemon.env.example](../../examples/systemd/daemon.env.exam
 
 ```bash
 # Install a pinned release
-curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.9.1/install.sh | sh -s -- --version v0.9.1
+curl -fsSL https://github.com/shardiolabs/shardiokv/releases/download/v0.9.2/install.sh | sh -s -- --version v0.9.2
 
 # Clean uninstall (removes binaries, library, header, and unit; keeps state dirs)
 curl -fsSL https://github.com/shardiolabs/shardiokv/releases/latest/download/install.sh | sh -s -- --uninstall
@@ -67,7 +67,7 @@ Install into your engine's Python virtual environment (`vllm`, `sglang`, `tensor
 ```bash
 # Install from the pinned GitHub release wheel (Python 3.10+, inside your engine venv)
 python -m pip install --no-deps \
-  https://github.com/shardiolabs/shardiokv/releases/download/v0.9.1/shardiokv-0.9.1-py3-none-any.whl
+  https://github.com/shardiolabs/shardiokv/releases/download/v0.9.2/shardiokv-0.9.2-py3-none-any.whl
 
 # Optional: install KVTC calibration dependencies from a source checkout (numpy, torch, transformers)
 python -m pip install ".[calibrate]"
@@ -93,7 +93,7 @@ docker run --rm shardiokv:local --version
 Or pull a multi-arch (`linux/amd64`, `linux/arm64`) image from GHCR once published:
 
 ```bash
-docker pull ghcr.io/shardiolabs/shardiokv:v0.9.1
+docker pull ghcr.io/shardiolabs/shardiokv:v0.9.2
 ```
 
 Mount shared `0700` runtime and state directories writable by container UID `10001` so host or sidecar engine containers can reach `shardiokv.sock` and `launch.token`. When passing `--token-file` explicitly, pre-create that `0600` token file on the host (omit `--token-file` to let `shardiokv serve` auto-create a `0600` token at its default state path):
@@ -102,7 +102,7 @@ Mount shared `0700` runtime and state directories writable by container UID `100
 docker run --rm \
   -v /run/shardiokv:/run/shardiokv \
   -v /var/lib/shardiokv:/var/lib/shardiokv \
-  ghcr.io/shardiolabs/shardiokv:v0.9.1 \
+  ghcr.io/shardiolabs/shardiokv:v0.9.2 \
   serve \
   --socket /run/shardiokv/shardiokv.sock \
   --token-file /var/lib/shardiokv/launch.token \
