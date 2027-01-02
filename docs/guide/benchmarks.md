@@ -4,7 +4,21 @@
 
 ---
 
-## 0. `v0.9.0`–`v0.9.1` Live GPU Benchmarks (Greedy `FP8M` Packing, GB10 Hybrid ZDR, LMCache Comparison, Inline TurboQuant, Batched RAM-Tiered `--sparse` & Grouped KVTC v2)
+## 0. `v0.9.0`–`v0.9.2` Live GPU Benchmarks (`FULL_AND_PIECEWISE` CUDA Graphs, Gemma 4 / GPT-OSS-20B, `llama-server` Isolation, Greedy `FP8M` Packing, GB10 Hybrid ZDR, LMCache Comparison, Inline TurboQuant, Batched RAM-Tiered `--sparse` & Grouped KVTC v2)
+
+### 0-00. `v0.9.2` RTX PRO 6000 Blackwell Max-Q (`96 GiB`): `FULL_AND_PIECEWISE` Decode CUDA Graphs, Heterogeneous Gemma 4, SWA-128 Alignment & `llama-server` Isolation (`eec6e71`)
+
+Verified live end-to-end on `NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GiB, driver 620.73.04)` with `vLLM 0.36.0` + `transformers 5.27.1` and `llama.cpp v1.2.0` (`7b923e60a`). Receipt: [rtxpro6000-v092-qual.json](../../bench/e2e_before_after/results/rtxpro6000-v092-qual.json).
+
+| Model & Arm | Decode (`tok/s` mean / range) | `PIECEWISE` Override | Post-Eviction Warm TTFT | External Tokens Restored | Recall & Cross-Salt (`T6`) |
+|---|---:|:---:|---:|---:|---|
+| **`GPT-OSS-20B` Baseline** (`1 GiB` BF16 KV) | `256.28` (`255.10–256.68`) | No | `T4/T5/T7`: `0.5011 / 0.5061 / 0.5226 s` | `0 / 0 / 0` | `10/10` passkeys; `T6 = 0.5036 s` |
+| **`GPT-OSS-20B` Shardio KV Standard** (`Fp8E4m3`, `chunk_tokens=128`) | **`255.80`** (`-0.19%`, `255.47–256.29`) | **No** | **`0.1780 / 0.1495 / 0.1517 s`** (`2.82× / 3.39× / 3.44×`) | **`13,824 / 13,824 / 14,208`** (`99.2–99.8%`) | `10/10` passkeys; `T6 = 0.5447 s` (`0` ext hits); `3.17 GiB` daemon RSS |
+| **`GPT-OSS-20B` Shardio KV ZDR** (`--retention memory-only --allow-swap` container test) | **`255.69`** (`-0.23%`, `255.11–256.36`) | **No** | **`0.1682 / 0.0967 / 0.0843 s`** (`2.98× / 5.23× / 6.20×`) | **`14,080 / 14,080 / 14,464`** (`99.3–99.9%`) | `10/10` passkeys; `T6 = 0.5356 s` (`0` ext hits); `3.23 GiB` RSS, `0` swap |
+| **`Gemma-4-26B-A4B-NVFP4` Baseline** (`2 GiB` FP8 KV, 22.4–22.7K tok) | `166.68` (`166.23–167.10`) | No | `T4/T5`: `0.9491 / 0.9494 s` | `0 / 0` | `10/10` passkeys; `T6 = 0.9514 s` |
+| **`Gemma-4-26B-A4B-NVFP4` Shardio KV Standard** (`Fp8E4m3`, 23.3–23.9K tok) | **`167.05`** (`+0.22%`, `166.51–167.68`) | **No** | **`0.1530 / 0.1147 s`** (**`6.20× / 8.28×`**) | **`23,552 / 23,552`** (`99.5–99.6%`) | `10/10` passkeys; `T6 = 1.0525 s` (`0` ext hits); `T7` missed after `E1` was LRU-evicted from 16 GiB L1 |
+
+- **`llama-server` v1.2.0 (`gpt-oss-20b-MXFP4.gguf`, `8,146`-token prompt, same receipt):** `shardiokv run` verified `--cache-ram 0` in `llama-server`'s `/proc/<pid>/cmdline`; `shardiokv proxy --engine llamacpp --salt-from-bearer` verified `T1b` `HIT-RESIDENT` (`8,141/8,146` cached via v1.2.0 `n_prompt_tokens`), cross-tenant live-slot `T6` `MISS` with **`0` cached tokens**, post-eviction `T4` `HIT` (`8,141/8,146` cached), `HTTP 403` on client `POST /slots/0?action=erase`, `HTTP 400` on malformed completion JSON, and `/v1/responses` `BYPASS` followed by `HIT` (`8,141` cached, not stale `HIT-RESIDENT`).
 
 ### 0-0. `v0.9.1` Greedy Compact `FP8M` Bank Packing & `LMCache 0.6.0rc2` MP Comparison (`RTX 4090 Mobile`, `vLLM 0.36.0`, `Qwen/Qwen3-0.6B`, `7,962` Tokens)
 
