@@ -307,6 +307,110 @@ def _is_draft_layer_name(layer_name: str) -> bool:
     return any(tok in low for tok in (".mtp.", "mtp_layers", "draft_model", "dflash", "dspark", "eagle"))
 
 
+def _parse_bool_flag(val: Any) -> bool:
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return bool(val)
+
+
+def _safe_hf_attr(obj: Any, attr: str, default: Any = None) -> Any:
+    """Read a HuggingFace config attribute safely, tolerating heterogeneous-config RuntimeErrors.
+
+    Transformers 5.27+ raises `AmbiguousGlobalPerLayerAttributeError(RuntimeError)` from
+    `__getattribute__` on models with per-layer heterogeneous dimensions (e.g. Gemma 4
+    mixed SWA/global `head_dim` and `num_key_value_heads`). Because that exception subclasses
+    `RuntimeError` rather than `AttributeError`, `getattr(obj, attr, default)` does not catch it.
+    """
+    if obj is None:
+        return default
+    try:
+        val = getattr(obj, attr)
+    except (AttributeError, RuntimeError):
+        return default
+    return default if val is None else val
+
+
+def _safe_hf_positive_int(obj: Any, attr: str) -> Optional[int]:
+    val = _safe_hf_attr(obj, attr, None)
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        return None
+    return iv if iv > 0 else None
+
+
+def _resolve_hf_dims(mc: Any, hf: Any) -> Tuple[int, int, int]:
+    """Resolve fallback `(n_layers, n_kv_heads, head_dim)` without crashing on heterogeneous configs."""
+    per_layer = _safe_hf_attr(hf, "per_layer_config", None)
+    first_layer = (
+        per_layer[0]
+        if isinstance(per_layer, (list, tuple)) and len(per_layer) > 0
+        else None
+    )
+
+    n_layers = _safe_hf_positive_int(hf, "num_hidden_layers")
+    if n_layers is None and isinstance(per_layer, (list, tuple)) and len(per_layer) > 0:
+        n_layers = len(per_layer)
+    if n_layers is None:
+        n_layers = _safe_hf_positive_int(mc, "num_hidden_layers")
+    if n_layers is None and hasattr(mc, "get_num_layers"):
+        try:
+            v = int(mc.get_num_layers(getattr(mc, "parallel_config", None)))
+            if v > 0:
+                n_layers = v
+        except Exception:
+            pass
+    if n_layers is None:
+        n_layers = 1
+
+    n_attn_heads = (
+        _safe_hf_positive_int(hf, "num_attention_heads")
+        or _safe_hf_positive_int(first_layer, "num_attention_heads")
+    )
+    hf_n_kv_heads = (
+        _safe_hf_positive_int(hf, "num_key_value_heads")
+        or _safe_hf_positive_int(first_layer, "num_key_value_heads")
+        or n_attn_heads
+    )
+    if hf_n_kv_heads is None and hasattr(mc, "get_total_num_kv_heads"):
+        try:
+            v = int(mc.get_total_num_kv_heads())
+            if v > 0:
+                hf_n_kv_heads = v
+        except Exception:
+            pass
+    if hf_n_kv_heads is None:
+        hf_n_kv_heads = 1
+
+    hf_head_dim = (
+        _safe_hf_positive_int(hf, "head_dim")
+        or _safe_hf_positive_int(first_layer, "head_dim")
+        or _safe_hf_positive_int(hf, "global_head_dim")
+    )
+    if hf_head_dim is None:
+        hidden_size = (
+            _safe_hf_positive_int(hf, "hidden_size")
+            or _safe_hf_positive_int(first_layer, "hidden_size")
+        )
+        if hidden_size is not None and n_attn_heads is not None:
+            q = hidden_size // n_attn_heads
+            if q > 0:
+                hf_head_dim = q
+    if hf_head_dim is None and hasattr(mc, "get_head_size"):
+        try:
+            v = int(mc.get_head_size())
+            if v > 0:
+                hf_head_dim = v
+        except Exception:
+            pass
+    if hf_head_dim is None:
+        hf_head_dim = 128
+
+    return n_layers, hf_n_kv_heads, hf_head_dim
+
+
 class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
     """Production vLLM V1 KVConnectorBase_V1 (+ HMA hybrid/SWA/FP8/MLA/TP) talking to `shardiokv-daemon`."""
 
@@ -374,11 +478,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             "false",
             "no",
         )
-        self._layer_overlap_enabled: bool = os.environ.get("SHARDIOKV_LAYER_OVERLAP", "1").lower() not in (
-            "0",
-            "false",
-            "no",
-        )
+        self._layer_overlap_enabled: bool = self._resolve_layer_overlap(None)
         self._layer_name_to_id: Dict[str, int] = {}
 
         resolved_tp_size = int(tp_size or 1)
@@ -407,8 +507,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                 self._use_cuda_ipc = bool(extra["use_cuda_ipc"])
             if "gpu_fp8_dequant" in extra:
                 self._use_gpu_fp8_dequant = bool(extra["gpu_fp8_dequant"])
-            if "layer_overlap" in extra:
-                self._layer_overlap_enabled = bool(extra["layer_overlap"])
+            self._layer_overlap_enabled = self._resolve_layer_overlap(extra)
 
             # Resolve real multi-GPU tensor & pipeline parallel world size and rank.
             pc = getattr(vllm_config, "parallel_config", None)
@@ -455,14 +554,12 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
 
             self._block_size = int(vllm_config.cache_config.block_size)
             self._attn_block_size = self._block_size
-            self._chunk_blocks = int(extra.get("chunk_blocks", 4))
+            self._chunk_blocks = max(1, int(extra.get("chunk_blocks", 4)))
 
             mc = vllm_config.model_config
             model_id = str(mc.model)
-            hf = mc.hf_text_config
-            n_layers = int(hf.num_hidden_layers)
-            hf_n_kv_heads = int(getattr(hf, "num_key_value_heads", hf.num_attention_heads))
-            hf_head_dim = int(getattr(hf, "head_dim", hf.hidden_size // hf.num_attention_heads))
+            hf = _safe_hf_attr(mc, "hf_text_config", None) or _safe_hf_attr(mc, "hf_config", None)
+            n_layers, hf_n_kv_heads, hf_head_dim = _resolve_hf_dims(mc, hf)
             cache_kv_dtype_cfg = str(getattr(vllm_config.cache_config, "cache_dtype", "auto"))
             model_dtype_tag = _normalize_dtype_tag(getattr(mc, "dtype", None), "bf16")
             default_kv_dtype = (
@@ -571,8 +668,8 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     l_spec_name = type(l_spec).__name__.lower() if l_spec is not None else spec_name
                     l_is_mla = ("mla" in l_spec_name) or bool(getattr(l_spec, "use_mla", False))
                     l_is_draft = _is_draft_layer_name(ln)
-                    l_kvh = int(getattr(l_spec, "num_kv_heads", hf_n_kv_heads))
-                    l_hd = int(getattr(l_spec, "head_size", hf_head_dim))
+                    l_kvh = int(getattr(l_spec, "num_kv_heads", None) or hf_n_kv_heads)
+                    l_hd = int(getattr(l_spec, "head_size", None) or hf_head_dim)
                     raw_tps = getattr(l_spec, "tokens_per_state", 1)
                     l_tps = (
                         int(raw_tps)
@@ -674,13 +771,25 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             self._attn_layer_names = [ln for g in self._attn_groups for ln in g.layer_names]
 
             # Align chunk_tokens across all attention groups and recurrent groups.
-            base_chunk = self._attn_block_size * self._chunk_blocks
+            min_unit = self._attn_block_size
             for g in self._attn_groups:
                 if g.block_size > 0:
-                    base_chunk = math.lcm(base_chunk, g.block_size)
+                    min_unit = math.lcm(min_unit, g.block_size)
             for _, mbs, _ in self._mamba_groups:
                 if mbs > 0:
-                    base_chunk = math.lcm(base_chunk, mbs)
+                    min_unit = math.lcm(min_unit, mbs)
+
+            base_chunk = math.lcm(self._attn_block_size * self._chunk_blocks, min_unit)
+            # Reduce chunk_tokens when needed so every SWA group whose sliding_window is a
+            # multiple of `min_unit` lands on an exact chunk boundary (`sw % chunk_tokens == 0`).
+            # Otherwise `evict_end = c * chunk_tokens - sw` can never align to a chunk boundary
+            # (e.g. GPT-OSS-20B: block_size=64, sliding_window=128, default chunk_blocks=4 -> 256),
+            # causing the fail-closed SWA guard to reject every external restore.
+            for g in self._attn_groups:
+                sw = g.sliding_window
+                if sw is not None and sw > 0 and (sw % min_unit) == 0 and (sw % base_chunk) != 0:
+                    base_chunk = math.gcd(base_chunk, sw)
+
             self.chunk_tokens = base_chunk
             self._chunk_blocks = max(1, self.chunk_tokens // self._attn_block_size)
             for g in self._attn_groups:
@@ -713,7 +822,7 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
                     self._primary_attn_group.layer_names[0], self._primary_attn_group
                 )
             else:
-                layer_types = getattr(hf, "layer_types", None)
+                layer_types = _safe_hf_attr(hf, "layer_types", None)
                 if layer_types:
                     full_idxs = [i for i, t in enumerate(layer_types) if "full" in str(t) or "attention" == str(t)]
                     self._probe_layer_id = full_idxs[-1] if full_idxs else (n_layers - 1)
@@ -833,22 +942,29 @@ class ShardioKVConnector(KVConnectorBase_V1, SupportsHMA):
             self.register_kv_caches()
 
     @classmethod
-    def requires_piecewise_for_cudagraph(cls, extra_config: Optional[Dict[str, Any]] = None) -> bool:
-        """Require PIECEWISE CUDA graphs when layer-wise overlap (`wait_for_layer_load`) is enabled.
-
-        Full CUDA graph replay skips Python per-layer `wait_for_layer_load()` calls and could read
-        KV blocks before `_copy_stream` finishes loading them. Setting `layer_overlap: false` in
-        `kv_connector_extra_config` (or `SHARDIOKV_LAYER_OVERLAP=0`) disables background layer
-        overlap and allows full CUDA graphs.
-        """
+    def _resolve_layer_overlap(cls, extra_config: Optional[Dict[str, Any]] = None) -> bool:
         cfg = extra_config or {}
         if "layer_overlap" in cfg:
-            return bool(cfg["layer_overlap"])
-        return os.environ.get("SHARDIOKV_LAYER_OVERLAP", "1").lower() not in (
-            "0",
-            "false",
-            "no",
+            return _parse_bool_flag(cfg["layer_overlap"])
+        return os.environ.get("SHARDIOKV_LAYER_OVERLAP", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
         )
+
+    @classmethod
+    def requires_piecewise_for_cudagraph(cls, extra_config: Optional[Dict[str, Any]] = None) -> bool:
+        """Require PIECEWISE CUDA graphs only when opt-in layer-wise overlap is enabled.
+
+        By default (`layer_overlap: false`), `ShardioKVConnector` finishes its batched GPU
+        staging-bank restores synchronously inside `start_load_kv()` before model execution,
+        so vLLM preserves `FULL_AND_PIECEWISE` decode CUDA graphs at full native decode speed.
+        Opting into `layer_overlap: true` in `kv_connector_extra_config` (or
+        `SHARDIOKV_LAYER_OVERLAP=1`) overlaps background layer loads with forward compute and
+        requires `PIECEWISE` CUDA graphs so Python `wait_for_layer_load()` calls are not skipped.
+        """
+        return cls._resolve_layer_overlap(extra_config)
 
     def _record_dma_fence_or_sync(self, stream: Any, device: Any) -> Optional[Any]:
         """Record a CUDA completion event on `stream`, falling back to `stream.synchronize()`.

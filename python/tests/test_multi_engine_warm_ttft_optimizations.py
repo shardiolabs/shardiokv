@@ -635,12 +635,23 @@ class WarmHitTtftOptimizationTests(unittest.TestCase):
             conn.close()
 
     def test_requires_piecewise_for_cudagraph_tracks_layer_overlap(self) -> None:
-        """`requires_piecewise_for_cudagraph()` returns True when layer_overlap is enabled."""
-        self.assertTrue(ShardioKVConnector.requires_piecewise_for_cudagraph({}))
-        self.assertTrue(ShardioKVConnector.requires_piecewise_for_cudagraph({"layer_overlap": True}))
-        self.assertFalse(ShardioKVConnector.requires_piecewise_for_cudagraph({"layer_overlap": False}))
+        """`requires_piecewise_for_cudagraph()` defaults to False (preserving FULL_AND_PIECEWISE
+        decode CUDA graphs) and returns True only when opt-in layer_overlap is enabled."""
         old_env = os.environ.get("SHARDIOKV_LAYER_OVERLAP")
         try:
+            os.environ.pop("SHARDIOKV_LAYER_OVERLAP", None)
+            self.assertFalse(ShardioKVConnector.requires_piecewise_for_cudagraph({}))
+            self.assertTrue(ShardioKVConnector.requires_piecewise_for_cudagraph({"layer_overlap": True}))
+            self.assertTrue(ShardioKVConnector.requires_piecewise_for_cudagraph({"layer_overlap": "true"}))
+            self.assertFalse(ShardioKVConnector.requires_piecewise_for_cudagraph({"layer_overlap": False}))
+            self.assertFalse(ShardioKVConnector.requires_piecewise_for_cudagraph({"layer_overlap": "false"}))
+
+            os.environ["SHARDIOKV_LAYER_OVERLAP"] = "1"
+            self.assertTrue(ShardioKVConnector.requires_piecewise_for_cudagraph({}))
+            self.assertFalse(
+                ShardioKVConnector.requires_piecewise_for_cudagraph({"layer_overlap": False})
+            )
+
             os.environ["SHARDIOKV_LAYER_OVERLAP"] = "0"
             self.assertFalse(ShardioKVConnector.requires_piecewise_for_cudagraph({}))
             self.assertTrue(

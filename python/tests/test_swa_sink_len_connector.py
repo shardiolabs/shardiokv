@@ -938,6 +938,230 @@ class TestSwaSinkLenConnector(unittest.TestCase):
             c35.unregister_kv_caches()
             c35_rev.unregister_kv_caches()
 
+    def test_heterogeneous_hf_config_runtime_error_gemma4_init(self) -> None:
+        """Transformers 5.27+ raises AmbiguousGlobalPerLayerAttributeError(RuntimeError) on
+        global `num_key_value_heads` / `head_dim` reads for heterogeneous models like Gemma 4.
+        `ShardioKVConnector` must initialize cleanly from per-layer config / KVCacheSpec."""
+        import tempfile
+        from pathlib import Path
+        import shardiokv_vllm.connector as cmod
+
+        class _AmbiguousGlobalPerLayerAttributeError(RuntimeError):
+            pass
+
+        class _HeterogeneousHfConfig:
+            def __init__(self, *, with_per_layer: bool) -> None:
+                object.__setattr__(self, "num_hidden_layers", 30)
+                object.__setattr__(self, "num_attention_heads", 16)
+                object.__setattr__(self, "hidden_size", 2816)
+                if with_per_layer:
+                    object.__setattr__(
+                        self,
+                        "per_layer_config",
+                        [
+                            SimpleNamespace(num_key_value_heads=8, head_dim=256),
+                            SimpleNamespace(num_key_value_heads=2, head_dim=512),
+                        ],
+                    )
+
+            def __getattribute__(self, name: str) -> Any:
+                if name in ("num_key_value_heads", "head_dim", "layer_types"):
+                    raise _AmbiguousGlobalPerLayerAttributeError(
+                        f"Attribute '{name}' differs across layers"
+                    )
+                return object.__getattribute__(self, name)
+
+        swa_spec = SimpleNamespace(
+            block_size=64,
+            sliding_window=512,
+            num_kv_heads=8,
+            head_size=256,
+            dtype="bfloat16",
+        )
+        full_spec = SimpleNamespace(
+            block_size=128,
+            sliding_window=None,
+            num_kv_heads=2,
+            head_size=512,
+            dtype="bfloat16",
+        )
+        swa_grp = SimpleNamespace(
+            kv_cache_spec=swa_spec,
+            layer_names=["model.layers.0.self_attn", "model.layers.1.self_attn"],
+            manager_config=SimpleNamespace(params=SimpleNamespace()),
+        )
+        full_grp = SimpleNamespace(
+            kv_cache_spec=full_spec,
+            layer_names=["model.layers.5.self_attn"],
+            manager_config=SimpleNamespace(params=SimpleNamespace()),
+        )
+        kv_cfg = SimpleNamespace(
+            kv_cache_groups=[swa_grp, full_grp],
+            prefix_cacheable_group_ids=(0, 1),
+        )
+
+        for with_per_layer in (True, False):
+            tmp_tok = tempfile.NamedTemporaryFile("w", delete=False)
+            tmp_tok.write("00" * 32)
+            tmp_tok.close()
+            kv_tcfg = SimpleNamespace(
+                kv_connector_extra_config={
+                    "socket_path": "/tmp/fake-gemma4.sock",
+                    "token_file": tmp_tok.name,
+                    "codec": "Fp8E4m3",
+                    "chunk_blocks": 4,
+                }
+            )
+            mc = SimpleNamespace(
+                model="test/gemma4-heterogeneous",
+                hf_text_config=_HeterogeneousHfConfig(with_per_layer=with_per_layer),
+                dtype="bfloat16",
+                get_total_num_kv_heads=lambda: 8,
+                get_head_size=lambda: 256,
+            )
+            vcfg = SimpleNamespace(
+                model_config=mc,
+                cache_config=SimpleNamespace(block_size=128, cache_dtype="auto"),
+                parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+                kv_transfer_config=kv_tcfg,
+            )
+            orig_cls = cmod.ShardioKvClient
+            try:
+                cmod.ShardioKvClient = lambda *a, **kw: _FakeClient()  # type: ignore[assignment]
+                conn = ShardioKVConnector.__new__(ShardioKVConnector)
+                conn._kv_transfer_config = kv_tcfg
+                conn.__init__(vllm_config=vcfg, role=0, kv_cache_config=kv_cfg)
+                self.assertEqual(conn.n_layers, 30)
+                self.assertEqual(len(conn._attn_groups), 2)
+                self.assertEqual(conn._attn_groups[0].head_dim, 256)
+                self.assertEqual(conn._attn_groups[0].n_kv_heads, 8)
+                self.assertEqual(conn._attn_groups[1].head_dim, 512)
+                self.assertEqual(conn._attn_groups[1].n_kv_heads, 2)
+                self.assertEqual(conn.head_dim, 512)
+                self.assertEqual(conn.n_kv_heads, 2)
+                self.assertEqual(conn.chunk_tokens, 512)
+                self.assertFalse(conn._layer_overlap_enabled)
+            finally:
+                cmod.ShardioKvClient = orig_cls
+                Path(tmp_tok.name).unlink(missing_ok=True)
+
+    def test_swa_chunk_tokens_auto_aligns_with_sliding_window_gpt_oss(self) -> None:
+        """Models like GPT-OSS-20B (block_size=64, sliding_window=128) with default chunk_blocks=4
+        (256 tokens) must auto-align chunk_tokens to gcd(256, 128)=128 so SWA eviction boundaries
+        land on chunk boundaries and external restores match instead of failing closed to 0."""
+        import tempfile
+        from pathlib import Path
+        import shardiokv_vllm.connector as cmod
+
+        def _make_gpt_oss_conn(*, sliding_window: int, reverse_groups: bool = False) -> ShardioKVConnector:
+            full_spec = SimpleNamespace(
+                block_size=64,
+                sliding_window=None,
+                num_kv_heads=8,
+                head_size=64,
+                dtype="bfloat16",
+            )
+            swa_spec = SimpleNamespace(
+                block_size=64,
+                sliding_window=sliding_window,
+                num_kv_heads=8,
+                head_size=64,
+                dtype="bfloat16",
+            )
+            full_grp = SimpleNamespace(
+                kv_cache_spec=full_spec,
+                layer_names=["model.layers.1.self_attn"],
+                manager_config=SimpleNamespace(params=SimpleNamespace()),
+            )
+            swa_grp = SimpleNamespace(
+                kv_cache_spec=swa_spec,
+                layer_names=["model.layers.0.self_attn"],
+                manager_config=SimpleNamespace(params=SimpleNamespace()),
+            )
+            grps = [swa_grp, full_grp] if reverse_groups else [full_grp, swa_grp]
+            kv_cfg = SimpleNamespace(kv_cache_groups=grps, prefix_cacheable_group_ids=(0, 1))
+            tmp_tok = tempfile.NamedTemporaryFile("w", delete=False)
+            tmp_tok.write("00" * 32)
+            tmp_tok.close()
+            kv_tcfg = SimpleNamespace(
+                kv_connector_extra_config={
+                    "socket_path": "/tmp/fake-gpt-oss.sock",
+                    "token_file": tmp_tok.name,
+                    "codec": "Fp8E4m3",
+                    "chunk_blocks": 4,  # 4 * 64 = 256 > sliding_window=128
+                }
+            )
+            hf = SimpleNamespace(
+                num_hidden_layers=24,
+                num_attention_heads=64,
+                num_key_value_heads=8,
+                head_dim=64,
+                hidden_size=4096,
+            )
+            vcfg = SimpleNamespace(
+                model_config=SimpleNamespace(
+                    model="test/gpt-oss-20b",
+                    hf_config=hf,
+                    hf_text_config=hf,
+                    dtype="bfloat16",
+                ),
+                cache_config=SimpleNamespace(block_size=64, cache_dtype="auto"),
+                parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+                kv_transfer_config=kv_tcfg,
+            )
+            orig_cls = cmod.ShardioKvClient
+            try:
+                cmod.ShardioKvClient = lambda *a, **kw: _FakeClient()  # type: ignore[assignment]
+                conn = ShardioKVConnector.__new__(ShardioKVConnector)
+                conn._kv_transfer_config = kv_tcfg
+                conn.__init__(vllm_config=vcfg, role=0, kv_cache_config=kv_cfg)
+                return conn
+            finally:
+                cmod.ShardioKvClient = orig_cls
+                Path(tmp_tok.name).unlink(missing_ok=True)
+
+        # GPT-OSS-20B shape: block_size=64, sliding_window=128, chunk_blocks=4 -> aligned to 128 (cb=2)
+        conn = _make_gpt_oss_conn(sliding_window=128, reverse_groups=False)
+        conn_rev = _make_gpt_oss_conn(sliding_window=128, reverse_groups=True)
+        self.assertEqual(conn.chunk_tokens, 128)
+        self.assertEqual(conn._chunk_blocks, 2)
+        self.assertEqual(conn_rev.chunk_tokens, 128)
+        self.assertEqual(conn_rev._chunk_blocks, 2)
+
+        full_g = next(g for g in conn._attn_groups if g.sliding_window is None)
+        swa_g = next(g for g in conn._attn_groups if g.sliding_window == 128)
+        self.assertEqual(full_g.chunk_blocks, 2)
+        self.assertEqual(swa_g.chunk_blocks, 2)
+
+        # Probe an 8-chunk (1024-token) prompt with all full chunks and only trailing SWA chunk [7]
+        fake: _FakeClient = conn.client  # type: ignore[assignment]
+        token_ids = list(range(1, 1026))
+        salt = b"tenant-gpt-oss"
+        full_lid = conn._attn_layer_id(full_g.layer_names[0], full_g)
+        for k in conn._chunk_keys_hex_for_request(
+            token_ids, cache_salt=salt, layer_group_id=full_lid, max_chunks=8, grp=full_g
+        ):
+            fake.stored[k] = "AttentionKv"
+        swa_lid = conn._attn_layer_id(swa_g.layer_names[0], swa_g)
+        swa_keys = conn._chunk_keys_hex_for_request(
+            token_ids, cache_salt=salt, layer_group_id=swa_lid, max_chunks=8, grp=swa_g
+        )
+        fake.stored[swa_keys[7]] = "AttentionKv"
+
+        req = SimpleNamespace(
+            request_id="req-gpt-oss",
+            prompt_token_ids=token_ids,
+            all_token_ids=token_ids,
+            cache_salt=salt,
+        )
+        matched, _ = conn.get_num_new_matched_tokens(req, num_computed_tokens=0)
+        self.assertEqual(matched, 8 * 128)
+
+        # Non-divisible sliding_window=100 (not a multiple of min_unit=64): keep chunk_tokens=256 safely.
+        conn_nondiv = _make_gpt_oss_conn(sliding_window=100)
+        self.assertEqual(conn_nondiv.chunk_tokens, 256)
+        self.assertEqual(conn_nondiv._chunk_blocks, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

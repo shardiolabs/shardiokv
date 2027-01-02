@@ -92,7 +92,11 @@ pub(crate) fn proxy_usage() -> &'static str {
        --model-id <name>             Logical model identifier for slot cache key scoping (default: default)\n\
        --socket <path>               Daemon Unix domain socket (for --engine llamacpp)\n\
        --token-file <path>           0600 launch token file (for --engine llamacpp)\n\
-       -h, --help                    Print this help message and exit"
+       -h, --help                    Print this help message and exit\n\
+     \n\
+     Note: For --engine llamacpp with multi-tenant isolation, start llama-server with\n\
+     --cache-ram 0 so its unsalted internal RAM prompt cache does not bypass per-salt\n\
+     slot isolation (shardiokv run injects --cache-ram 0 automatically)."
 }
 
 /// Derive a non-reversible 32-hex-char BLAKE3 tenant salt from a raw Bearer token.
@@ -557,6 +561,14 @@ impl LlamaSlotState {
         self.slot_keys.insert(slot_id, key);
         self.touch_slot(slot_id);
     }
+
+    fn clear_slot_key(&mut self, slot_id: u32) {
+        self.slot_keys.remove(&slot_id);
+    }
+
+    fn clear_all_slot_keys(&mut self) {
+        self.slot_keys.clear();
+    }
 }
 
 struct ProxyMetrics {
@@ -737,6 +749,15 @@ fn http_json_call(
     Ok((status, parsed))
 }
 
+fn erase_llama_slot(addr: &str, host_hdr: &str, slot_id: u32) -> Result<(), String> {
+    let erase_path = format!("/slots/{slot_id}?action=erase");
+    match http_json_call(addr, host_hdr, "POST", &erase_path, Some(&json!({}))) {
+        Ok((200, _)) => Ok(()),
+        Ok((code, resp)) => Err(format!("llama-server erase returned {code}: {resp}")),
+        Err(e) => Err(format!("llama-server erase error: {e}")),
+    }
+}
+
 fn llama_slot_is_empty(addr: &str, host_hdr: &str, slot_id: u32) -> bool {
     let Ok((200, Value::Array(slots))) = http_json_call(addr, host_hdr, "GET", "/slots", None)
     else {
@@ -914,15 +935,17 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    // For llama.cpp with a cacheable key, acquire the slot pool lock, select the resident or LRU
-    // slot ID, restore from shardiokv if needed, and stamp `id_slot` + `cache_prompt` into body.
-    let mut llama_guard = if cfg.engine == ProxyEngine::LlamaCpp && llama_key_salt.is_some() {
+    // For llama.cpp completion requests, acquire the slot pool lock so cached slot restore/save
+    // and uncached short completions cannot race or reuse another tenant's resident slot KV.
+    let mut llama_guard = if cfg.engine == ProxyEngine::LlamaCpp && is_comp {
         cfg.llama_state.as_ref().and_then(|m| m.lock().ok())
     } else {
         None
     };
 
     let mut active_slot_id: u32 = 0;
+    let mut llama_cache_prompt = true;
+    let mut llama_erase_failed = false;
     if let (Some(st), Some((key, salt))) = (llama_guard.as_deref_mut(), llama_key_salt.as_ref()) {
         let (chosen_slot, was_resident_key) = st.select_slot_for_key(key);
         active_slot_id = chosen_slot;
@@ -937,38 +960,50 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
                 Ok(Some(blob)) => {
                     let filename = format!("skv_slot_{active_slot_id}.bin");
                     let full_path = st.slot_save_path.join(&filename);
-                    if fs::write(&full_path, &blob).is_ok() {
-                        let restore_path = format!("/slots/{active_slot_id}?action=restore");
-                        match http_json_call(
-                            &cfg.upstream_addr,
-                            &cfg.upstream_host_header,
-                            "POST",
-                            &restore_path,
-                            Some(&json!({ "filename": filename })),
-                        ) {
-                            Ok((200, _)) => {
-                                st.record_slot_key(active_slot_id, *key);
-                                cache_status = "HIT";
-                                cfg.metrics.cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                    match fs::write(&full_path, &blob) {
+                        Ok(()) => {
+                            let restore_path = format!("/slots/{active_slot_id}?action=restore");
+                            match http_json_call(
+                                &cfg.upstream_addr,
+                                &cfg.upstream_host_header,
+                                "POST",
+                                &restore_path,
+                                Some(&json!({ "filename": filename })),
+                            ) {
+                                Ok((200, _)) => {
+                                    st.record_slot_key(active_slot_id, *key);
+                                    cache_status = "HIT";
+                                    cfg.metrics.cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Ok((code, resp)) => {
+                                    eprintln!(
+                                        "shardiokv proxy: llama-server restore returned {code}: {resp}"
+                                    );
+                                    cache_status = "MISS";
+                                    cfg.metrics
+                                        .cache_misses_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    eprintln!("shardiokv proxy: llama-server restore error: {e}");
+                                    cache_status = "MISS";
+                                    cfg.metrics
+                                        .cache_misses_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
                             }
-                            Ok((code, resp)) => {
-                                eprintln!(
-                                    "shardiokv proxy: llama-server restore returned {code}: {resp}"
-                                );
-                                cache_status = "MISS";
-                                cfg.metrics
-                                    .cache_misses_total
-                                    .fetch_add(1, Ordering::Relaxed);
-                            }
-                            Err(e) => {
-                                eprintln!("shardiokv proxy: llama-server restore error: {e}");
-                                cache_status = "MISS";
-                                cfg.metrics
-                                    .cache_misses_total
-                                    .fetch_add(1, Ordering::Relaxed);
-                            }
+                            let _ = fs::remove_file(&full_path);
                         }
-                        let _ = fs::remove_file(&full_path);
+                        Err(e) => {
+                            eprintln!(
+                                "shardiokv proxy: failed writing slot blob {}: {e}",
+                                full_path.display()
+                            );
+                            cache_status = "MISS";
+                            cfg.metrics
+                                .cache_misses_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
                 Ok(None) => {
@@ -985,6 +1020,23 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
                         .fetch_add(1, Ordering::Relaxed);
                 }
             }
+
+            if cache_status == "MISS" {
+                st.clear_slot_key(active_slot_id);
+                if (!slot_empty || !was_resident_key)
+                    && let Err(e) = erase_llama_slot(
+                        &cfg.upstream_addr,
+                        &cfg.upstream_host_header,
+                        active_slot_id,
+                    )
+                {
+                    eprintln!(
+                        "shardiokv proxy: {e}; disabling cache_prompt on slot {active_slot_id} to prevent cross-tenant reuse"
+                    );
+                    llama_cache_prompt = false;
+                    llama_erase_failed = true;
+                }
+            }
         } else {
             cache_status = "HIT-RESIDENT";
             cfg.metrics.cache_hits_total.fetch_add(1, Ordering::Relaxed);
@@ -993,9 +1045,25 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
         if let Some(ref mut json_body) = parsed_json
             && let Some(obj) = json_body.as_object_mut()
         {
-            obj.entry("cache_prompt".to_owned())
-                .or_insert(Value::Bool(true));
+            if llama_cache_prompt {
+                obj.entry("cache_prompt".to_owned())
+                    .or_insert(Value::Bool(true));
+            } else {
+                obj.insert("cache_prompt".to_owned(), Value::Bool(false));
+            }
             obj.insert("id_slot".to_owned(), Value::Number(active_slot_id.into()));
+        }
+    } else if cfg.engine == ProxyEngine::LlamaCpp && is_comp {
+        // Short or non-cacheable completion bypassing slot caching: disable llama-server
+        // prompt-cache reuse and invalidate cached slot-key assumptions while holding
+        // `llama_guard` so another tenant's live slot is never reused or silently clobbered.
+        if let Some(ref mut json_body) = parsed_json
+            && let Some(obj) = json_body.as_object_mut()
+        {
+            obj.insert("cache_prompt".to_owned(), Value::Bool(false));
+        }
+        if let Some(st) = llama_guard.as_deref_mut() {
+            st.clear_all_slot_keys();
         }
     }
 
@@ -1093,6 +1161,7 @@ fn handle_client(mut client_stream: TcpStream, cfg: Arc<ProxyConfig>) {
 
     let need_llama_save = status_code == 200
         && cache_status == "MISS"
+        && !llama_erase_failed
         && llama_guard.is_some()
         && llama_key_salt.is_some();
 
@@ -1365,6 +1434,11 @@ pub(crate) fn run_proxy(args: &[String]) {
         "shardiokv proxy listening on http://{listen} -> http://{upstream_addr} (engine={}, salt_from_bearer={salt_from_bearer})",
         engine.as_str()
     );
+    if engine == ProxyEngine::LlamaCpp && salt_from_bearer {
+        eprintln!(
+            "shardiokv proxy: note: ensure llama-server is started with --cache-ram 0 so its unsalted internal RAM prompt cache does not bypass per-tenant slot isolation"
+        );
+    }
 
     while !SHUTDOWN.load(Ordering::Acquire) {
         match listener.accept() {
@@ -1448,5 +1522,44 @@ mod tests {
         let sp1 = extract_cacheable_prefix(&s1, &[], 2048, 128).unwrap();
         let sp2 = extract_cacheable_prefix(&s2, &[], 2048, 128).unwrap();
         assert_eq!(sp1, sp2);
+    }
+
+    #[test]
+    fn erase_llama_slot_posts_expected_path_and_reports_errors() {
+        let spawn_one_shot = |status_line: &'static str, body: &'static str| {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+            let addr = listener.local_addr().unwrap().to_string();
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let handle = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            });
+            (addr, rx, handle)
+        };
+
+        let (ok_addr, ok_rx, ok_h) = spawn_one_shot("200 OK", r#"{"id_slot":2,"n_erased":512}"#);
+        assert!(erase_llama_slot(&ok_addr, &ok_addr, 2).is_ok());
+        let ok_req = ok_rx.recv().unwrap();
+        assert!(
+            ok_req.starts_with("POST /slots/2?action=erase HTTP/1.1\r\n"),
+            "unexpected erase request: {ok_req:?}"
+        );
+        ok_h.join().unwrap();
+
+        let (err_addr, err_rx, err_h) =
+            spawn_one_shot("500 Internal Server Error", r#"{"error":"busy"}"#);
+        let err = erase_llama_slot(&err_addr, &err_addr, 0).unwrap_err();
+        assert!(err.contains("500"), "unexpected error message: {err}");
+        let err_req = err_rx.recv().unwrap();
+        assert!(err_req.starts_with("POST /slots/0?action=erase HTTP/1.1\r\n"));
+        err_h.join().unwrap();
     }
 }

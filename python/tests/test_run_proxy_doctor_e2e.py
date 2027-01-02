@@ -118,6 +118,27 @@ class TestRunProxyDoctorE2E(unittest.TestCase):
         self.assertEqual(plan["engine"], "llamacpp")
         self.assertIn("--slots", plan["argv"])
         self.assertIn("--slot-save-path", plan["argv"])
+        idx = plan["argv"].index("--cache-ram")
+        self.assertEqual(plan["argv"][idx + 1], "0")
+
+        out_explicit = subprocess.check_output(
+            [
+                str(skv),
+                "run",
+                "--dry-run",
+                "--",
+                "llama-server",
+                "-m",
+                "model.gguf",
+                "--cache-ram",
+                "2048",
+            ],
+            text=True,
+        )
+        plan_explicit = json.loads(out_explicit)
+        self.assertEqual(plan_explicit["argv"].count("--cache-ram"), 1)
+        idx_exp = plan_explicit["argv"].index("--cache-ram")
+        self.assertEqual(plan_explicit["argv"][idx_exp + 1], "2048")
 
         # 4. tensorfold-native
         out = subprocess.check_output(
@@ -337,7 +358,12 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
                 time.sleep(0.05)
             self.assertTrue(sock.exists())
 
-            slot_state: Dict[str, Any] = {"n_past": 0, "blob": b""}
+            slot_state: Dict[str, Any] = {
+                "n_past": 0,
+                "blob": b"",
+                "erase_calls": 0,
+                "seen_cache_prompt": [],
+            }
 
             class MockLlamaServer(http.server.BaseHTTPRequestHandler):
                 def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -367,15 +393,26 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
                         slot_state["blob"] = fpath.read_bytes()
                         slot_state["n_past"] = 1024
                         resp = json.dumps({"n_restored": 1024}).encode("utf-8")
+                    elif self.path.startswith("/slots/0?action=erase"):
+                        slot_state["erase_calls"] += 1
+                        slot_state["n_past"] = 0
+                        slot_state["blob"] = b""
+                        resp = json.dumps({"id_slot": 0, "n_erased": 1024}).encode("utf-8")
                     elif self.path == "/v1/chat/completions":
-                        assert body.get("cache_prompt") is True
-                        assert body.get("id_slot") == 0
-                        cache_n = slot_state["n_past"]
-                        slot_state["n_past"] = 1024
-                        slot_state["blob"] = (
-                            b"LLAMA_SLOT_KV_STATE_BYTES:"
-                            + body["messages"][0]["content"][:64].encode("utf-8") * 128
-                        )
+                        slot_state["seen_cache_prompt"].append(body.get("cache_prompt"))
+                        if body.get("cache_prompt") is False:
+                            cache_n = 0
+                            slot_state["n_past"] = 16
+                            slot_state["blob"] = b"SHORT"
+                        else:
+                            assert body.get("cache_prompt") is True
+                            assert body.get("id_slot") == 0
+                            cache_n = slot_state["n_past"]
+                            slot_state["n_past"] = 1024
+                            slot_state["blob"] = (
+                                b"LLAMA_SLOT_KV_STATE_BYTES:"
+                                + body["messages"][0]["content"][:64].encode("utf-8") * 128
+                            )
                         resp = json.dumps({"timings": {"cache_n": cache_n}}).encode("utf-8")
                     else:
                         self.send_response(404)
@@ -456,23 +493,194 @@ print(json.dumps({"socket": sock, "raw": raw_b, "comp": comp_b, "ok": True}))
                 self.assertEqual(st2, "HIT")
                 self.assertEqual(cn2, 1024)
 
-                # 4. Cross-tenant isolation (tenant B, same doc) -> MISS!
-                slot_state["n_past"] = 0
-                slot_state["blob"] = b""
+                # 4. Cross-tenant isolation (tenant B, same doc) WITHOUT wiping slot 0:
+                #    tenant A's KV is STILL LIVE (n_past=1024), so the proxy MUST erase slot 0
+                #    before forwarding tenant B -> MISS with cache_n == 0!
+                self.assertEqual(slot_state["n_past"], 1024)
                 st3, cn3 = call("tenant-b", "Question 2?")
                 self.assertEqual(st3, "MISS")
                 self.assertEqual(cn3, 0)
+                self.assertGreaterEqual(slot_state["erase_calls"], 1)
 
-                # 5. Prometheus /shardiokv/metrics endpoint reports proxy + live daemon counters
+                # 5. Short salted prompt (< min_prefix_chars) while tenant B is live in slot 0:
+                #    proxy MUST disable cache_prompt and invalidate slot tracking so tenant A
+                #    cannot hit tenant B's live slot and tenant B won't get a stale HIT-RESIDENT.
+                short_req = urllib.request.Request(
+                    f"http://127.0.0.1:{proxy_port}/v1/chat/completions",
+                    data=json.dumps(
+                        {
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "cache_prompt": True,
+                        }
+                    ).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": "Bearer tenant-a",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(short_req, timeout=15) as sresp:
+                    self.assertEqual(sresp.headers.get("X-Shardio-Cache-Status"), "BYPASS")
+                    sdata = json.loads(sresp.read().decode("utf-8"))
+                    self.assertEqual(int(sdata["timings"]["cache_n"]), 0)
+                self.assertIs(slot_state["seen_cache_prompt"][-1], False)
+
+                # 6. Prometheus /shardiokv/metrics endpoint reports proxy + live daemon counters
                 with urllib.request.urlopen(
                     f"http://127.0.0.1:{proxy_port}/shardiokv/metrics", timeout=10
                 ) as mresp:
                     mtext = mresp.read().decode("utf-8")
-                    self.assertIn("shardiokv_proxy_requests_total 3", mtext)
+                    self.assertIn("shardiokv_proxy_requests_total 4", mtext)
                     self.assertIn("shardiokv_proxy_cache_hits_total 1", mtext)
                     self.assertIn("shardiokv_proxy_cache_misses_total 2", mtext)
-                    self.assertIn("shardiokv_proxy_salt_injected_total 3", mtext)
+                    self.assertIn("shardiokv_proxy_salt_injected_total 4", mtext)
                     self.assertIn("shardiokv_l1_capacity_bytes", mtext)
+            finally:
+                proxy.terminate()
+                proxy.wait(timeout=5)
+                httpd.shutdown()
+                httpd.server_close()
+                daemon.terminate()
+                daemon.wait(timeout=5)
+
+    def test_proxy_llamacpp_erase_failure_fails_closed_on_cache_prompt(self) -> None:
+        """If POST /slots/{id}?action=erase fails on a cross-tenant MISS, proxy MUST force
+        cache_prompt=false (overriding client cache_prompt=true) and skip saving the slot."""
+        skv = _find_shardiokv_bin()
+        with tempfile.TemporaryDirectory(prefix="skv_proxy_erase_fail_") as tmpdir:
+            tmp = Path(tmpdir)
+            sock = tmp / "s.sock"
+            tok = tmp / "launch.token"
+            tok.write_text("b" * 64 + "\n", encoding="utf-8")
+            os.chmod(tok, 0o600)
+            slot_dir = tmp / "slots"
+            slot_dir.mkdir(mode=0o700)
+
+            daemon = subprocess.Popen(
+                [
+                    str(skv),
+                    "serve",
+                    "--socket",
+                    str(sock),
+                    "--token-file",
+                    str(tok),
+                    "--l1-mib",
+                    "64",
+                    "--codec",
+                    "passthrough",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            for _ in range(100):
+                if sock.exists():
+                    break
+                time.sleep(0.05)
+            self.assertTrue(sock.exists())
+
+            obs: Dict[str, Any] = {"cache_prompt": None, "save_calls": 0, "erase_calls": 0}
+
+            class MockBrokenEraseLlamaServer(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                    return
+
+                def do_GET(self) -> None:
+                    if self.path == "/slots":
+                        resp = json.dumps([{"id": 0, "n_past": 512}]).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(resp)))
+                        self.end_headers()
+                        self.wfile.write(resp)
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    if self.path.startswith("/slots/0?action=erase"):
+                        obs["erase_calls"] += 1
+                        resp = json.dumps({"error": "erase unsupported"}).encode("utf-8")
+                        self.send_response(500)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(resp)))
+                        self.end_headers()
+                        self.wfile.write(resp)
+                        return
+                    if self.path.startswith("/slots/0?action=save"):
+                        obs["save_calls"] += 1
+                        resp = json.dumps({"n_saved": 512}).encode("utf-8")
+                    elif self.path == "/v1/chat/completions":
+                        obs["cache_prompt"] = body.get("cache_prompt")
+                        resp = json.dumps({"timings": {"cache_n": 0}}).encode("utf-8")
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+
+            upstream_port = _free_port()
+            proxy_port = _free_port()
+            httpd = http.server.ThreadingHTTPServer(
+                ("127.0.0.1", upstream_port), MockBrokenEraseLlamaServer
+            )
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+
+            proxy = subprocess.Popen(
+                [
+                    str(skv),
+                    "proxy",
+                    "--listen",
+                    f"127.0.0.1:{proxy_port}",
+                    "--upstream",
+                    f"http://127.0.0.1:{upstream_port}",
+                    "--engine",
+                    "llamacpp",
+                    "--slot-save-path",
+                    str(slot_dir),
+                    "--model-id",
+                    "mock-gguf",
+                    "--salt-from-bearer",
+                    "--socket",
+                    str(sock),
+                    "--token-file",
+                    str(tok),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                _wait_tcp(proxy_port)
+                long_doc = "Sensitive tenant context block. " * 100
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{proxy_port}/v1/chat/completions",
+                    data=json.dumps(
+                        {
+                            "messages": [
+                                {"role": "system", "content": long_doc},
+                                {"role": "user", "content": "Question?"},
+                            ],
+                            "cache_prompt": True,
+                        }
+                    ).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": "Bearer tenant-b",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    self.assertEqual(resp.headers.get("X-Shardio-Cache-Status"), "MISS")
+                    self.assertIsNone(resp.headers.get("X-Shardio-Cache-Saved"))
+                self.assertEqual(obs["erase_calls"], 1)
+                self.assertIs(obs["cache_prompt"], False)
+                self.assertEqual(obs["save_calls"], 0)
             finally:
                 proxy.terminate()
                 proxy.wait(timeout=5)
