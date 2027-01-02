@@ -137,6 +137,7 @@ step_python() {
     SHARDIOKV_DAEMON_BIN="$CARGO_TARGET_DIR/release/shardiokv" "$tmp_venv/bin/python" -m unittest discover -s "$root/python/tests" -p 'test_multi_engine_*.py' -v
     SHARDIOKV_DAEMON_BIN="$CARGO_TARGET_DIR/release/shardiokv" "$tmp_venv/bin/python" -m unittest discover -s "$root/python/tests" -p 'test_run_proxy_doctor_*.py' -v
     SHARDIOKV_DAEMON_BIN="$CARGO_TARGET_DIR/release/shardiokv" "$tmp_venv/bin/python" -m unittest discover -s "$root/python/tests" -p 'test_swa_sink_len_connector.py' -v
+    SHARDIOKV_DAEMON_BIN="$CARGO_TARGET_DIR/release/shardiokv" "$tmp_venv/bin/python" -m unittest discover -s "$root/python/tests" -p 'test_vllm_kernel_block_splitting.py' -v
   )
 }
 step_docs() {
